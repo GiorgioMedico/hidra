@@ -24,11 +24,25 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 <img src="docs/images/pointer.png" width="410" alt="The Pointer and scrolling page, with pointer speed and wheel settings">
 </p>
 
-## Status
+## Install
 
-Early development. The app works, but it has been tested on one computer only, and **there is no package to install yet**: the first release will be packages for Ubuntu, Debian, Fedora, openSUSE and Arch that set everything up, with no manual steps. Until then you can [build it from source](docs/service.md).
+**This is an early version**, tested on one computer only.
 
-Next: packages, more devices (MX Keys S first), profiles per application, Logi Bolt pairing, export and import of settings.
+1. Download the file for your system from the [releases page](https://github.com/GiorgioMedico/hidra/releases). For now only 64-bit Intel and AMD computers are supported.
+2. Double-click it to install it with your software centre, or run one command in the folder of the download:
+
+   | your system | file | command |
+   |---|---|---|
+   | Ubuntu 24.04, Debian 13, or newer | `.deb` | `sudo apt install ./hidra_*_amd64.deb` |
+   | Fedora | `.rpm` | `sudo dnf install ./hidra-*.x86_64.rpm` |
+   | openSUSE Tumbleweed | `.rpm` | `sudo zypper install --allow-unsigned-rpm ./hidra-*.x86_64.rpm` |
+   | Arch Linux | `.pkg.tar.zst` | `sudo pacman -U ./hidra-*-x86_64.pkg.tar.zst` (no double click) |
+
+3. Open Hidra from the menu. It starts what it needs by itself.
+
+To check a download, put `SHA256SUMS` in the same folder and run `sha256sum --check --ignore-missing SHA256SUMS`. You can also [build Hidra from source](docs/service.md).
+
+Next: more devices (MX Keys S first), profiles per application, Logi Bolt pairing, export and import of settings.
 
 ## Supported devices
 
