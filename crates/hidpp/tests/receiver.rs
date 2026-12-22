@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidpp::receiver::{self, Slot};
 use hidpp::{Channel, Error, MockLink};
 use std::time::{Duration, Instant};

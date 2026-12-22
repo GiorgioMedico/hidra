@@ -12,10 +12,13 @@ name = "hidra"
 path = "src/main.rs"
 
 [dependencies]
-hidra-config = { path = "../hidra-config" }
-adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
-gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
-futures-util = "0.3"
-serde_json = "1"
-evdev = "0.13"
-zbus = "5"
+hidra-config.workspace = true
+adw.workspace = true
+gtk.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+evdev.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

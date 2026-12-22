@@ -38,11 +38,12 @@ A pull request must pass the same checks as CI:
 
 ```
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-The code must also build on Rust 1.88, and must not use GTK newer than 4.12 or libadwaita newer than 1.5. The automatic tests never need a device.
+The code must also build on Rust 1.88, and must not use GTK newer than 4.12 or libadwaita newer than 1.5. The automatic tests never need a device. CI also looks for known vulnerabilities in the libraries.
 
 ## Rules for the code
 

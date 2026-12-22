@@ -1,5 +1,7 @@
 //! Startup helpers: conflicting-process detection, config loading, worker reaping.
 
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidra_config::{CONFIG_VERSION, Config};
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;

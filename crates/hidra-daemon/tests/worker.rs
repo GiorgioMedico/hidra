@@ -5,6 +5,8 @@
 //! the worker has reported the expected changes, so a stray worker write hits a
 //! non-empty script and fails the mock instead of a disconnected channel.
 
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use evdev::{EventType, InputEvent, KeyCode};
 use hidpp::features::battery::{Battery, BatteryLevel, Charging};
 use hidpp::features::dpi::DpiRange;

@@ -12,8 +12,11 @@ name = "hidractl"
 path = "src/main.rs"
 
 [dependencies]
-hidpp = { path = "../hidpp" }
-clap = { version = "4", features = ["derive"] }
+hidpp.workspace = true
+clap.workspace = true
 
 [dev-dependencies]
-hidpp = { path = "../hidpp", features = ["mock"] }
+hidpp = { workspace = true, features = ["mock"] }
+
+[lints]
+workspace = true

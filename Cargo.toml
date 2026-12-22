@@ -8,3 +8,31 @@ edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/GiorgioMedico/hidra"
+
+[workspace.dependencies]
+hidpp = { path = "crates/hidpp" }
+hidra-config = { path = "crates/hidra-config" }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+async-io = "2"
+clap = { version = "4", features = ["derive"] }
+evdev = "0.13"
+futures-util = "0.3"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"] }
+# async-io, not tokio: zbus already runs on async-io, so no second runtime is linked.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "ayatana"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+thiserror = "2"
+toml = "0.9"
+zbus = "5"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

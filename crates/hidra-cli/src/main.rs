@@ -45,7 +45,7 @@ enum Cmd {
         #[command(subcommand)]
         setting: Setting,
     },
-    /// Call a feature function: raw <feature_id_hex> <function> [param_hex...].
+    /// Call a feature function: `raw <feature_id_hex> <function> [param_hex...]`.
     /// Writes to the device without any validation (the host switch is refused)
     Raw {
         #[arg(value_parser = parse_u16_hex)]

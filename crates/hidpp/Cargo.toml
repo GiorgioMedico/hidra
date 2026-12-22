@@ -8,10 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-thiserror = "2"
+thiserror.workspace = true
 
 [features]
 mock = []
 
 [dev-dependencies]
 hidpp = { path = ".", features = ["mock"] }
+
+[lints]
+workspace = true

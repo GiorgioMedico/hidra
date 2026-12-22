@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidpp::device::{self, Device};
 use hidpp::{Channel, Error, MockLink, features};
 use std::sync::Arc;

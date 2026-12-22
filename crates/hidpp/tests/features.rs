@@ -3,6 +3,8 @@
 //! cannot produce on demand. Replies the device never sent for a write (set
 //! calls) are hand-written acknowledgements echoing the request parameters.
 
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidpp::device::{Device, SW_ID};
 use hidpp::features::{
     HIRES_WHEEL,

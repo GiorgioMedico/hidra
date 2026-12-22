@@ -3,6 +3,8 @@
 //! writes that must never be tried on the real mouse. A write the script does not
 //! expect panics the mock.
 
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidpp::device::{Device, SW_ID};
 use hidpp::features::smartshift::WheelMode;
 use hidpp::{Channel, Error, MockLink};

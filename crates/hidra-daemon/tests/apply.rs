@@ -1,6 +1,8 @@
 //! Settings engine on a mock MX Master 3S: the recorded open prologue plus
 //! hand-written exchanges. A write the script does not expect fails the mock.
 
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 use hidpp::device::{Device, SW_ID};
 use hidpp::{Channel, Error, MockLink};
 use hidra_config::{Settings, SmartShiftCfg, WheelCfg};

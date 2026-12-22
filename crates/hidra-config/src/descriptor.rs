@@ -291,6 +291,7 @@ y = 0.5
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "changing the environment is unsafe")]
     fn find_descriptor_uses_env_dir() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("hidra-desc-{}", std::process::id()));
@@ -301,6 +302,7 @@ y = 0.5
         unsafe { std::env::set_var("HIDRA_DEVICES_DIR", &root) };
         let found = find_descriptor("Test Mouse");
         let unknown = find_descriptor("No Such Mouse");
+        // SAFETY: as above.
         unsafe { std::env::remove_var("HIDRA_DEVICES_DIR") };
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(found.map(|d| d.dir), Some(sub));

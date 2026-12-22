@@ -4,6 +4,8 @@
 //! given to `tr`, `trf` or `txt`. `Text` can only be made by `txt`, so a constant cannot hide
 //! one, and those three names followed by anything but a literal fail the test, so a variable
 //! cannot either. A bare literal given to one of `SETTERS` fails too.
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+
 // shortcut: a bare literal that gets on screen another way (a variable, `format!`, a constructor, `add_titled`) is not seen; look for those in review.
 
 use std::collections::{BTreeMap, BTreeSet};
