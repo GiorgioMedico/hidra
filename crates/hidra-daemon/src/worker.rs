@@ -139,6 +139,16 @@ struct Worker {
     stop_done: Option<mpsc::Sender<()>>,
 }
 
+/// A worker that panics waits for its setup: it would go on beside the next worker and could
+/// record a handle to this one.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(setup) = self.running.take() {
+            let _ = setup.thread.join(); // its own panic was printed already
+        }
+    }
+}
+
 /// Releases every held key when dropped, so a panicking worker leaves none down.
 struct ReleaseOnDrop(Option<Executor>);
 
@@ -185,11 +195,10 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         // The worker is gone when this fails: nobody is left to tell.
         let _ = forward.send(WorkerMsg::Disconnected);
     });
-    let mut release = ReleaseOnDrop(exec.clone());
     let mut worker = Worker {
         channel,
         state,
-        exec,
+        exec: exec.clone(),
         tx,
         known: HashMap::new(),
         retries: HashMap::new(),
@@ -199,6 +208,8 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         stopping: false,
         stop_done: None,
     };
+    // After the worker, so a panic drops it first: the keys do not wait for a setup.
+    let mut release = ReleaseOnDrop(exec);
     if product == BOLT_PRODUCT_ID
         && let Err(e) = receiver::ensure_wireless_notifications(&worker.channel)
     {
@@ -366,9 +377,10 @@ impl Worker {
         }
     }
 
-    /// Returns true when it gives up.
+    /// Returns true when it gives up. A newer setup of the device that already waits is the
+    /// other attempt.
     fn schedule_retry(&mut self, index: u8, left: u32) -> bool {
-        if self.stopping {
+        if self.stopping || self.queue.iter().any(|(i, _)| *i == index) {
             return false;
         }
         if left == 0 {
@@ -574,9 +586,12 @@ impl Worker {
     }
 
     fn reapply(&mut self, index: u8) {
-        let set_up = self.known.get(&index).and_then(|k| k.set_up);
-        if set_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
-            return;
+        if let Some(k) = self.known.get_mut(&index) {
+            if k.set_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
+                return;
+            }
+            // Perhaps another device by now: its features are read again.
+            k.set_up = None;
         }
         self.set_up(index, MAX_RETRIES);
     }
@@ -591,17 +606,16 @@ impl Worker {
         }
     }
 
-    /// The node is gone. The setup under way ends first, or it would record its device as
-    /// online afterwards; it does so at once, because every request fails now.
+    /// The node is gone. The setup under way ends first, at once, because every request fails
+    /// now. It may still record its device as online, and nobody handles its `Bind` any more:
+    /// the device of a first setup is not in `known`.
     fn all_offline(&mut self) {
-        if let Some(setup) = self.running.take()
-            && let Err(p) = setup.thread.join()
-        {
-            resume_unwind(p);
-        }
+        let setup = self.running.take().map(|s| s.thread.join());
+        let outcome = setup.map(|r| r.unwrap_or_else(|p| resume_unwind(p)));
         let mut state = lock(&self.state);
-        for k in self.known.values() {
-            state.set_offline(&k.id);
+        let known = self.known.values().map(|k| &k.id);
+        for id in known.chain(outcome.iter().filter_map(|o| o.id.as_ref())) {
+            state.set_offline(id);
         }
     }
 }
