@@ -8,10 +8,12 @@ First public version of Hidra, an app to set up Logitech mice on Linux by clicki
 |---|---|
 | Ubuntu 24.04 or newer, Debian 13 or newer, Linux Mint 22 or newer (not tried yet) | `.deb` |
 | Fedora, openSUSE Tumbleweed | `.rpm` |
-| Arch Linux | `.pkg.tar.zst` |
+| Arch Linux | `.pkg.tar.zst`, with `sudo pacman -U ./hidra-*-x86_64.pkg.tar.zst` |
 
-Open the file with your software centre, then open Hidra from the menu. For now only 64-bit Intel and AMD computers are supported.
+Open the file with your software centre, then open Hidra from the menu. On Arch, and where a double click does not work, use the command [for your system](https://github.com/GiorgioMedico/hidra#install). For now only 64-bit Intel and AMD computers are supported.
 
 Close Solaar or logid first if you use them: they control the same mouse. If you installed Hidra from source, [remove that version first](https://github.com/GiorgioMedico/hidra/blob/main/docs/service.md#what-the-packages-install).
+
+Hidra lets the programs you run read the devices on your Logi Bolt receiver, and send keys and clicks: remapping buttons needs both.
 
 `SHA256SUMS` lists the checksums of the files. Hidra is not affiliated with Logitech.
