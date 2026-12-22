@@ -19,6 +19,6 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-    # Its version is the Rust version to test with: 1.88 is the oldest supported one.
+    # Pinned by hand to its one major version; the Rust versions to test with are in ci.yml.
     ignore:
       - dependency-name: dtolnay/rust-toolchain
