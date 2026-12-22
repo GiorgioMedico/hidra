@@ -219,5 +219,6 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
 - The app cannot remove a device from its list.
+- A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
 - A receiver plugged in is found within 3 s, by polling.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.
