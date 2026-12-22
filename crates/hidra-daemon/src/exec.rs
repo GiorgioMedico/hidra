@@ -37,6 +37,7 @@ type Failure = Box<dyn Error>;
 
 struct ExecInner {
     out: Box<dyn Output>,
+    /// Keys held down, once for each button that holds them.
     held: Vec<KeyCode>,
     /// Hi-res scroll not yet turned into a low-res notch, vertical and horizontal.
     remainder: (i32, i32),
@@ -80,14 +81,23 @@ fn parse_keys(names: &[String]) -> Vec<KeyCode> {
 impl ExecInner {
     fn press(&mut self, keys: &[KeyCode]) -> Result<(), Failure> {
         let events: Vec<_> = keys.iter().map(|&k| key_event(k, true)).collect();
-        self.out.emit(&events)?;
+        // Also when the write fails: the release that follows takes them out again.
         self.held.extend(keys);
-        Ok(())
+        Ok(self.out.emit(&events)?)
     }
 
+    /// A key goes up when no other button holds it.
     fn release(&mut self, keys: &[KeyCode]) -> Result<(), Failure> {
-        let events: Vec<_> = keys.iter().rev().map(|&k| key_event(k, false)).collect();
-        self.held.retain(|h| !keys.contains(h));
+        for key in keys {
+            if let Some(i) = self.held.iter().position(|h| h == key) {
+                self.held.remove(i);
+            }
+        }
+        let free = keys.iter().rev().filter(|k| !self.held.contains(k));
+        let events: Vec<_> = free.map(|&k| key_event(k, false)).collect();
+        if events.is_empty() {
+            return Ok(());
+        }
         Ok(self.out.emit(&events)?)
     }
 
@@ -127,8 +137,8 @@ impl ExecInner {
 
     /// Ctrl held around `n` wheel notches, each step its own SYN.
     fn zoom(&mut self, n: i32) -> Result<(), Failure> {
-        let ctrl = KeyCode::KEY_LEFTCTRL;
-        self.out.emit(&[key_event(ctrl, true)])?;
+        let ctrl = [KeyCode::KEY_LEFTCTRL];
+        let pressed = self.press(&ctrl);
         let wheel = [
             rel_event(
                 RelativeAxisCode::REL_WHEEL_HI_RES,
@@ -136,10 +146,10 @@ impl ExecInner {
             ),
             rel_event(RelativeAxisCode::REL_WHEEL, n),
         ];
-        let wheeled = self.out.emit(&wheel);
-        // Ctrl goes up even when the wheel write failed.
-        self.out.emit(&[key_event(ctrl, false)])?;
-        Ok(wheeled?)
+        let wheeled = pressed.and_then(|()| Ok(self.out.emit(&wheel)?));
+        // Ctrl goes up even when a write failed.
+        self.release(&ctrl)?;
+        wheeled
     }
 }
 
@@ -205,10 +215,7 @@ impl Executor {
     /// Releases every held key, also after a panic poisoned the lock.
     pub fn release_all(&self) {
         let mut inner = lock(&self.inner);
-        let held = std::mem::take(&mut inner.held);
-        if held.is_empty() {
-            return;
-        }
+        let held = inner.held.clone();
         if let Err(e) = inner.release(&held) {
             eprintln!("hidrad: cannot release held keys: {e}");
         }
@@ -230,8 +237,9 @@ fn run(inner: &Mutex<ExecInner>, action: &Action, target: &Target) -> Result<(),
         Action::Keys { keys } => {
             let keys = parse_keys(keys);
             let mut inner = lock(inner);
-            inner.press(&keys)?;
-            inner.release(&keys)
+            let pressed = inner.press(&keys);
+            inner.release(&keys)?;
+            pressed
         }
         Action::Scroll {
             vertical,
@@ -382,6 +390,48 @@ mod tests {
         let (ex, log) = rig();
         ex.perform(Intent::Tap(keys(&["KEY_V"])), &target("", None));
         assert_eq!(events(&log), [key(V, true), SYN, key(V, false), SYN]);
+    }
+
+    #[test]
+    fn a_key_two_buttons_hold_goes_up_with_the_last() {
+        let (ex, log) = rig();
+        let t = target("", None);
+        let (ctrl_v, ctrl_c) = (
+            keys(&["KEY_LEFTCTRL", "KEY_V"]),
+            keys(&["KEY_LEFTCTRL", "KEY_C"]),
+        );
+        ex.perform(Intent::Press(ctrl_v.clone()), &t);
+        ex.perform(Intent::Press(ctrl_c.clone()), &t);
+        log.lock().unwrap().clear();
+        ex.perform(Intent::Release(ctrl_v), &t);
+        assert_eq!(events(&log), [key(V, false), SYN]);
+        // Neither a tap nor a zoom step takes the key from the button that still holds it.
+        ex.perform(Intent::Tap(keys(&["KEY_LEFTCTRL", "KEY_V"])), &t);
+        ex.perform(Intent::Zoom(1), &t);
+        assert!(!events(&log).contains(&key(CTRL, false)));
+        log.lock().unwrap().clear();
+        ex.perform(Intent::Release(ctrl_c), &t);
+        assert_eq!(
+            events(&log),
+            [key(KeyCode::KEY_C, false), key(CTRL, false), SYN]
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_held() {
+        struct Broken;
+        impl Output for Broken {
+            fn emit(&mut self, _: &[InputEvent]) -> std::io::Result<()> {
+                Err(std::io::Error::other("gone"))
+            }
+        }
+        let ex = Executor::new(Box::new(Broken));
+        let (t, v) = (target("", None), keys(&["KEY_V"]));
+        ex.perform(Intent::Tap(v.clone()), &t);
+        ex.perform(Intent::Zoom(1), &t);
+        ex.perform(Intent::Press(v.clone()), &t);
+        ex.perform(Intent::Release(v), &t);
+        assert!(lock(&ex.inner).held.is_empty());
     }
 
     #[test]
