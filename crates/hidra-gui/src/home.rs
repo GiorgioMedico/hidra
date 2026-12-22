@@ -23,7 +23,9 @@ const CARD_MARGIN_TOP: i32 = 14;
 const CARD_MARGIN_BOTTOM: i32 = 18;
 const CARD_MARGIN_SIDE: i32 = 14;
 const ICON_SIZE: i32 = 96;
-const NOTHING_NOTE: Text = txt("Connect a supported Logitech mouse.");
+const NOTHING_NOTE: Text = txt(
+    "Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet.",
+);
 
 /// What a card shows; the cards are rebuilt only when one of these changes.
 type CardKey = (String, String, bool, String);

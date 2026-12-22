@@ -77,7 +77,7 @@ name = "Español"
 "Hidra cannot send keys and scrolling, so the button actions do not work. Reinstall Hidra and restart the computer." = "Hidra no puede enviar teclas ni desplazamiento, así que las acciones de los botones no funcionan. Reinstala Hidra y reinicia el equipo."
 
 # Home and device pages
-"Connect a supported Logitech mouse." = "Conecta un ratón Logitech compatible."
+"Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet." = "Conecta un ratón Logitech compatible con un receptor Logi Bolt. El Bluetooth y los receptores Unifying aún no son compatibles."
 "Connected" = "Conectado"
 "Not connected" = "No conectado"
 "Device" = "Dispositivo"
