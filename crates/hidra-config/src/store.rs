@@ -109,11 +109,14 @@ pub fn save(path: &Path, cfg: &Config) -> io::Result<()> {
 }
 
 /// Writes `<name>.tmp` next to `path`, fsyncs it, then renames it over `path`. Creates the
-/// directory if it is not there.
+/// directory if it is not there. A `path` that is a link stays one: its target is written.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    // Fails for a file that is not there yet, and for a link to nothing, which is replaced.
+    let real = fs::canonicalize(path);
+    let path = real.as_deref().unwrap_or(path);
     let mut tmp_name = path.file_name().unwrap_or(OsStr::new(FILE_NAME)).to_owned();
     tmp_name.push(".tmp");
     let tmp = path.with_file_name(tmp_name);
@@ -243,6 +246,17 @@ wheel = { high_res = false, inverted = false }
         assert_eq!(load(&path), LoadOutcome::Loaded(cfg.clone()));
         save(&path, &Config::default()).unwrap();
         assert_eq!(load(&path), LoadOutcome::Loaded(Config::default()));
+    }
+
+    #[test]
+    fn save_writes_through_a_link() {
+        let dir = temp_dir("link");
+        let (real, path) = (dir.join("dotfiles.toml"), dir.join("config.toml"));
+        fs::write(&real, EXAMPLE).unwrap();
+        std::os::unix::fs::symlink("dotfiles.toml", &path).unwrap();
+        save(&path, &Config::default()).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(load(&real), LoadOutcome::Loaded(Config::default()));
     }
 
     fn is_root() -> bool {
