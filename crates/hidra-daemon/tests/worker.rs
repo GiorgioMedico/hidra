@@ -549,8 +549,7 @@ fn no_output_diverts_nothing() {
 #[test]
 fn output_that_comes_later_makes_the_buttons_work() {
     let press = pressed(0x56) + &inject("11 01 09 00 00 00");
-    let divert = example_divert();
-    let again = bring_up_diverting(&apply_1600(), &tail("battery", 2), &divert);
+    let again = set_up_again(&example_divert());
     let script = scan() + &bring_up(&apply_1600()) + &again + &press + &example_undo() + SENTINEL;
     let h = start(&script, example_config(), temp_path("late_output"), false);
     h.expect_changes(1);
@@ -625,12 +624,10 @@ fn apply_sender(h: &Harness) -> mpsc::Sender<WorkerMsg> {
 #[test]
 fn apply_message_reapplies() {
     let path = temp_path("apply_msg");
-    let script = scan() + &bring_up(&apply_1600()) + &bring_up(&apply_1600()) + SENTINEL;
+    let script = scan() + &bring_up(&apply_1600()) + &set_up_again(&undo_all()) + SENTINEL;
     let h = start(&script, known_config(), path, false);
     h.expect_changes(1);
-    apply_sender(&h)
-        .send(WorkerMsg::Apply { index: 1 })
-        .unwrap();
+    apply(&h);
     h.expect_changes(1);
     h.finish();
 }
@@ -836,10 +833,7 @@ fn failed_apply_keeps_caps_for_shutdown_undo() {
     // The Apply bring-up fails reading the control table; the device is still diverted
     // as the first bring-up left it, so Shutdown must undo it with the caps it knew.
     let first_read = request_of(&tail("controls", 2)).to_string();
-    let failed = frames("mx3s_open.trace").concat()
-        + &tail("fw", 2)
-        + &tail("name", 4)
-        + &failing(&first_read);
+    let failed = tail("fw", 2) + &tail("name", 4) + &failing(&first_read);
     let script = scan() + &bring_up(&apply_1600()) + &failed + &undo_all() + SENTINEL;
     let h = start(&script, known_config(), path, false);
     h.expect_changes(1);
@@ -893,4 +887,202 @@ fn worker_started_after_shutdown_does_nothing() {
     }
     worker.join().unwrap();
     assert!(state.lock().unwrap().workers.is_empty());
+}
+
+/// Well under the 2 s a request waits for a silent device.
+const AT_ONCE: Duration = Duration::from_secs(1);
+const LINK_UP_2: &str = "< 10 02 41 10 00 34 B0\n";
+const LINK_UP_3: &str = "< 10 03 41 10 00 34 B0\n";
+const RELEASED: &str = "11 01 09 00";
+
+const ALT: KeyCode = KeyCode::KEY_LEFTALT;
+const LEFT: KeyCode = KeyCode::KEY_LEFT;
+
+/// Waits until `log` has `n` key events; panics when they are not there `within`.
+fn wait_keys(log: &Keys, n: usize, within: Duration) {
+    let begin = std::time::Instant::now();
+    while log.lock().unwrap().len() < n {
+        assert!(begin.elapsed() < within, "only {:?}", log.lock().unwrap());
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The ping that opens the device in slot 2, with no answer.
+fn silent_ping_2() -> String {
+    let open = frames("mx3s_open.trace").concat();
+    request_of(&open).replacen("11 01", "11 02", 1) + "\n"
+}
+
+/// The identity read, first of a setup of a device that is still open, with no answer.
+fn silent_identity() -> String {
+    request_of(&tail("fw", 2)).to_string() + "\n"
+}
+
+/// `bring_up_diverting` of a device that is still open: its features are not read again.
+fn set_up_again(divert: &str) -> String {
+    let again = tail("fw", 2) + &tail("name", 4) + &caps_reads() + &apply_1600();
+    again + &tail("battery", 2) + divert
+}
+
+fn apply(h: &Harness) {
+    let msg = WorkerMsg::Apply { index: 1 };
+    apply_sender(h).send(msg).unwrap();
+}
+
+#[test]
+fn release_does_not_wait_for_a_silent_device() {
+    let during = silent_ping_2() + &inject(RELEASED);
+    let (h, log) = run_example(&(pressed(0x53) + LINK_UP_2 + &during));
+    wait_keys(&log, 2, WAIT);
+    wait_keys(&log, 4, AT_ONCE);
+    let want = [
+        key(ALT, true),
+        key(LEFT, true),
+        key(LEFT, false),
+        key(ALT, false),
+    ];
+    assert_eq!(*log.lock().unwrap(), want);
+    h.expect_changes(1);
+    h.finish();
+}
+
+/// The old bindings are good until all of the new ones are: a key held for the old ones goes
+/// up at the change, and the first press of a newly diverted control finds the new ones.
+#[test]
+fn input_during_a_setup_has_the_old_or_the_new_bindings() {
+    let cids = [0x52, 0x53, 0x56, 0xC3, 0xC4, 0xD7];
+    let [b52, b53, rest @ ..] = [0x23, 0x23, 0x23, 0x33, 0x23, 0xA2];
+    let rest: String = (cids[2..].iter().zip(rest))
+        .map(|(cid, flags)| control_write(*cid, flags))
+        .collect();
+    let thumb = read_of("11 01 10 1B", "11 01 10 1B 01 00");
+    let second = tail("fw", 2)
+        + &pressed(0x53)
+        + &tail("name", 4)
+        + &caps_reads()
+        + &apply_1600()
+        + &tail("battery", 2)
+        + &control_write(0x52, b52)
+        + &inject(RELEASED)
+        + &pressed(0x52)
+        + &inject(RELEASED)
+        + &control_write(0x53, b53)
+        + &rest
+        + &thumb
+        + &tail("hires", 2);
+    let (h, log) = run_example(&second);
+    h.expect_changes(1);
+    let keys = |name: &str| Action::Keys {
+        keys: vec![name.to_string()],
+    };
+    {
+        let mut st = h.state();
+        let buttons = &mut st.config.devices.get_mut(ID).unwrap().default.buttons;
+        buttons.insert("0x0052".into(), keys("KEY_B"));
+        buttons.insert("0x0053".into(), keys("KEY_C"));
+    }
+    apply(&h);
+    h.expect_changes(1);
+    h.finish();
+    let b = KeyCode::KEY_B;
+    let want = [
+        key(ALT, true),
+        key(LEFT, true),
+        key(LEFT, false),
+        key(ALT, false),
+        key(b, true),
+        key(b, false),
+    ];
+    assert_eq!(*log.lock().unwrap(), want);
+}
+
+/// A reconnect that changes no binding does not lose the gesture that woke the mouse up.
+#[test]
+fn gesture_across_a_setup_with_the_same_bindings() {
+    let thumb = read_of("11 01 10 1B", "11 01 10 1B 01 00");
+    let flags = [0x22, 0x23, 0x23, 0x33, 0x23, 0xA2];
+    let writes: String = [0x52, 0x53, 0x56, 0xC3, 0xC4, 0xD7]
+        .iter()
+        .zip(flags)
+        .map(|(cid, f)| control_write(*cid, f))
+        .collect();
+    let second = tail("fw", 2)
+        + &pressed(0xC3)
+        + &tail("name", 4)
+        + &caps_reads()
+        + &apply_1600()
+        + &tail("battery", 2)
+        + &writes
+        + &raw_dy(-60)
+        + &inject(RELEASED)
+        + &thumb
+        + &tail("hires", 2);
+    let (h, log) = run_example(&second);
+    h.expect_changes(1);
+    apply(&h);
+    h.expect_changes(1);
+    h.finish();
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 6, "Ctrl+Shift+T: {log:?}");
+    assert_eq!(log[2], key(KeyCode::KEY_T, true));
+}
+
+#[test]
+fn setting_change_releases_a_held_key_once() {
+    let (h, log) = run_example(&(pressed(0x53) + &silent_identity() + &inject(RELEASED)));
+    wait_keys(&log, 2, WAIT);
+    h.expect_changes(1);
+    apply(&h);
+    wait_keys(&log, 4, AT_ONCE);
+    h.finish();
+    let want = [
+        key(ALT, true),
+        key(LEFT, true),
+        key(LEFT, false),
+        key(ALT, false),
+    ];
+    assert_eq!(*log.lock().unwrap(), want);
+}
+
+/// The key goes up at once, the setup under way ends, the one that waits never starts, and
+/// the device that is up is undone.
+#[test]
+fn stop_during_a_setup_releases_then_undoes() {
+    let during = silent_ping_2() + &pressed(0x53) + &example_undo() + LINK_UP;
+    let (h, log) = run_example(&(LINK_UP_2.to_string() + LINK_UP_3 + &during));
+    h.expect_changes(1);
+    wait_keys(&log, 2, AT_ONCE);
+    let state = h.state.clone();
+    let stop = thread::spawn(move || shutdown(&state, WAIT));
+    wait_keys(&log, 4, AT_ONCE);
+    assert_eq!(stop.join().unwrap(), 1);
+    // Time for a (wrong) setup to start and take the sentinel's place in the script.
+    thread::sleep(Duration::from_millis(300));
+    h.finish();
+    assert_eq!(log.lock().unwrap().len(), 4);
+}
+
+/// The held key goes up at once; the rest of the link-down follows when the setup has ended,
+/// and nothing is tried again.
+#[test]
+fn link_down_during_its_own_setup() {
+    let (h, log) = run_example(&(silent_identity() + &pressed(0x53) + LINK_DOWN));
+    h.expect_changes(1);
+    apply(&h);
+    wait_keys(&log, 4, AT_ONCE);
+    h.expect_changes(1);
+    assert!(!h.state().live[ID].online);
+    // Longer than the delay before another attempt, which would take the sentinel's place.
+    thread::sleep(Duration::from_millis(1300));
+    h.finish();
+}
+
+#[test]
+fn a_panic_in_a_setup_ends_the_worker() {
+    // The second setup writes what the script does not expect: the mock panics.
+    let (h, _log) = run_example("");
+    h.expect_changes(1);
+    apply(&h);
+    let end = h.done.recv_timeout(WAIT);
+    assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
 }

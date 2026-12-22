@@ -1,30 +1,29 @@
-//! One worker per receiver node: bring every online device up (snapshot or
-//! apply its settings), then follow the node's notifications until it goes away.
+//! One worker per receiver node: set every online device up (snapshot or apply its
+//! settings), then follow the node's notifications until it goes away. It never waits for a
+//! device while it runs: setups have a thread of their own, see `setup`.
 
-use crate::apply::{apply, snapshot};
 use crate::divert;
 use crate::exec::{Executor, Target};
 use crate::input::{Bindings, InputState};
-use crate::state::{Live, State};
-use crate::validate::{Caps, sanitize};
+use crate::setup::Setup;
+use crate::state::State;
+use crate::validate::Caps;
 use hidpp::device::Device;
 use hidpp::events::{self, Event, FeatureMap};
-use hidpp::features::battery::{self, Battery};
-use hidpp::features::dpi::{self, DpiRange};
-use hidpp::features::{THUMB_WHEEL, fw, host, name, reprog};
+use hidpp::features::battery::Battery;
 use hidpp::receiver::{self, BOLT_PRODUCT_ID, PING_TIMEOUT, Slot};
 use hidpp::{Channel, Report};
-use hidra_config::{GESTURE_THRESHOLD_DEFAULT, Settings};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::resume_unwind;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// A reconnect often emits both the 0x41 link-up and the 0x1D4B reconfigure
-/// notification: bring the device up once for both.
+/// notification: set the device up once for both.
 pub const REAPPLY_DEBOUNCE: Duration = Duration::from_millis(500);
-/// A bring-up that failed, or left a setting unapplied, is tried again this
+/// A setup that failed, or left a setting unapplied, is tried again this
 /// many times, this long apart (the device is often busy with another program).
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -51,23 +50,27 @@ const DIRECT_INDEX: u8 = 0xFF;
 pub enum WorkerMsg {
     /// A report from the node (the forwarder thread moves them in).
     Report(Report),
-    /// The config changed: bring the device at `index` up again.
+    /// The config changed: set the device at `index` up again.
     Apply { index: u8 },
     /// The virtual input device, for a worker that started without it.
     Output(Executor),
+    /// The setup under way is about to write what the buttons report: this is the device now.
+    Bind(Box<Known>),
+    /// The setup under way is over.
+    SetupEnded,
     /// Undo the diversion of every online device of this worker, then send on `done`.
-    /// Queued behind any bring-up in flight, so it undoes what that bring-up diverted.
+    /// Waits for the setup under way, so it undoes what that setup diverted.
     Shutdown { done: mpsc::Sender<()> },
     /// The node went away; sent by the forwarder after the last report.
     Disconnected,
 }
 
 /// What the worker knows about the device at one index.
-struct Known {
+pub struct Known {
     id: String,
     features: FeatureMap,
-    /// Last successful bring-up; cleared when the link goes down.
-    brought_up: Option<Instant>,
+    /// Last successful setup; cleared when the link goes down or another setup starts.
+    set_up: Option<Instant>,
     caps: Caps,
     bindings: Bindings,
     input: InputState,
@@ -75,55 +78,39 @@ struct Known {
 }
 
 impl Known {
-    /// A device just opened. `previous` is what the worker knew of this index: the same
-    /// device keeps its last good caps and bindings until the new ones are committed,
-    /// because a failed bring-up leaves its diversion as it was and the shutdown undo
-    /// needs those caps.
-    fn new(id: String, dev: &Arc<Device>, previous: Option<Known>) -> Known {
-        let (caps, bindings) = previous.filter(|p| p.id == id).map_or_else(
-            || (Caps::default(), Bindings::none()),
-            |p| (p.caps, p.bindings),
-        );
+    pub(crate) fn new(
+        id: &str,
+        dev: &Arc<Device>,
+        caps: Caps,
+        bindings: Bindings,
+        smartshift_threshold: Option<u8>,
+    ) -> Known {
         Known {
-            id,
+            id: id.to_string(),
             features: FeatureMap::of(dev),
-            brought_up: None,
+            set_up: None,
             caps,
             bindings,
             input: InputState::default(),
             target: Target {
                 dev: dev.clone(),
-                smartshift_threshold: None,
+                smartshift_threshold,
             },
         }
     }
 }
 
-/// What a bring-up wants from the shared state, read under one lock.
-struct Wanted {
-    /// `None`: the device is not in the config yet.
-    settings: Option<Settings>,
-    threshold: u16,
-    battery: Option<Battery>,
-    dpi_range: Option<DpiRange>,
+/// The setup under way.
+struct Running {
+    index: u8,
+    /// Attempts still allowed after this one.
+    left: u32,
+    thread: JoinHandle<hidpp::Result<bool>>,
+    /// Link and battery events of this device, handled when the setup is over.
+    waiting: Vec<Event>,
 }
 
-/// How far a bring-up got: failed steps, and whether another attempt could do better.
-struct Progress {
-    complete: bool,
-    errors: Vec<String>,
-}
-
-impl Progress {
-    /// Logs a failed step. `retry` says that a later attempt may succeed.
-    fn failed(&mut self, id: &str, what: &str, e: &hidpp::Error, retry: bool) {
-        eprintln!("hidrad: {id}: cannot apply {what}: {e}");
-        self.errors.push(format!("{what}: {e}"));
-        self.complete &= !retry;
-    }
-}
-
-/// A bring-up waiting for its next attempt.
+/// A setup waiting for its next attempt.
 struct Retry {
     due: Instant,
     /// Attempts still allowed, this one included.
@@ -139,10 +126,15 @@ struct Worker {
     tx: mpsc::Sender<WorkerMsg>,
     known: HashMap<u8, Known>,
     retries: HashMap<u8, Retry>,
+    /// Setups to do, in order: the device index and the attempts allowed after this one.
+    queue: VecDeque<(u8, u32)>,
+    running: Option<Running>,
     /// Controls already reported as diverted by another program.
     foreign: HashSet<u16>,
-    /// Set by `Shutdown`: nothing is brought up (or diverted) again.
+    /// Set by `Shutdown`: nothing is set up (or diverted) again.
     stopping: bool,
+    /// Answers the `Shutdown` that waits for the setup under way.
+    stop_done: Option<mpsc::Sender<()>>,
 }
 
 /// Releases every held key when dropped, so a panicking worker leaves none down.
@@ -199,8 +191,11 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         tx,
         known: HashMap::new(),
         retries: HashMap::new(),
+        queue: VecDeque::new(),
+        running: None,
         foreign: HashSet::new(),
         stopping: false,
+        stop_done: None,
     };
     if product == BOLT_PRODUCT_ID
         && let Err(e) = receiver::ensure_wireless_notifications(&worker.channel)
@@ -209,6 +204,8 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
     }
     worker.start(product);
     loop {
+        worker.run_due_retries();
+        worker.start_next();
         // Nothing pending: block until a message, so an offline mouse costs nothing.
         let next = match worker.next_retry() {
             None => msgs.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -221,22 +218,24 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
                 release.0 = Some(exec.clone());
                 worker.output_ready(exec);
             }
-            Ok(WorkerMsg::Shutdown { done }) => worker.shutdown(&done),
+            Ok(WorkerMsg::Bind(known)) => worker.bind(*known),
+            Ok(WorkerMsg::SetupEnded) => worker.setup_ended(),
+            Ok(WorkerMsg::Shutdown { done }) => worker.shutdown(done),
             Ok(WorkerMsg::Disconnected) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
-        worker.run_due_retries();
     }
+    drop(release);
     worker.all_offline();
 }
 
 impl Worker {
-    /// Brings every online slot up; a slot whose ping timed out is retried later.
+    /// Sets every online slot up; a slot whose ping timed out is retried later.
     fn start(&mut self, product: u16) {
         let mut silent = Vec::new();
         let online = self.scan_slots(product, &mut silent);
         for index in online {
-            self.bring_up(index);
+            self.set_up(index, MAX_RETRIES);
         }
         for index in silent {
             self.schedule_retry(index, MAX_RETRIES);
@@ -266,23 +265,84 @@ impl Worker {
         }
     }
 
-    fn bring_up(&mut self, index: u8) {
-        self.attempt(index, MAX_RETRIES);
+    /// Asks for a setup, after those already waiting. One that waits for the same device is
+    /// replaced: it would read the same settings. Held keys go up now: the device may have
+    /// forgotten them.
+    fn set_up(&mut self, index: u8, left: u32) {
+        self.release_held(index);
+        self.retries.remove(&index);
+        self.queue.retain(|(i, _)| *i != index);
+        if !self.stopping {
+            self.queue.push_back((index, left));
+        }
     }
 
-    /// One bring-up; when it fails and `left` allows, another is scheduled.
-    fn attempt(&mut self, index: u8, left: u32) {
-        self.retries.remove(&index);
-        if self.stopping {
+    /// Starts the next setup, unless one is under way.
+    fn start_next(&mut self) {
+        if self.running.is_some() {
             return;
         }
-        let complete = self.try_bring_up(index).unwrap_or_else(|e| {
-            eprintln!("hidrad: device {index}: bring-up failed: {e}");
-            false
+        let Some((index, left)) = self.queue.pop_front() else {
+            return;
+        };
+        let known = self.known.get_mut(&index);
+        let open = known.and_then(|k| k.set_up.take().map(|_| k.target.dev.clone()));
+        let setup = Setup {
+            channel: self.channel.clone(),
+            state: self.state.clone(),
+            tx: self.tx.clone(),
+            index,
+            open,
+            has_output: self.exec.is_some(),
+        };
+        self.running = Some(Running {
+            index,
+            left,
+            thread: setup.spawn(),
+            waiting: Vec::new(),
         });
-        if !complete {
-            self.schedule_retry(index, left);
+    }
+
+    fn is_running(&self, index: u8) -> bool {
+        self.running.as_ref().is_some_and(|r| r.index == index)
+    }
+
+    /// The bindings and the capabilities change in one step. Until this message those of the
+    /// last setup are good, also for the undo at the stop.
+    fn bind(&mut self, mut known: Known) {
+        let Some(index) = self.running.as_ref().map(|r| r.index) else {
+            return;
+        };
+        match self.known.get_mut(&index) {
+            // Nothing changes for what is held, nor for a gesture under way.
+            Some(old) if old.id == known.id && old.bindings == known.bindings => {
+                known.input = std::mem::take(&mut old.input);
+            }
+            _ => self.release_held(index),
         }
+        self.known.insert(index, known);
+    }
+
+    /// A failed setup is tried again; then come the events that waited for its end.
+    fn setup_ended(&mut self) {
+        let Some(setup) = self.running.take() else {
+            return;
+        };
+        let index = setup.index;
+        // A panic ends the worker, as one of its own would: the poll loop starts another.
+        let result = setup.thread.join().unwrap_or_else(|p| resume_unwind(p));
+        if let Err(e) = &result {
+            eprintln!("hidrad: device {index}: setup failed: {e}");
+        }
+        if !matches!(result, Ok(true)) {
+            self.schedule_retry(index, setup.left);
+        } else if let Some(k) = self.known.get_mut(&index) {
+            k.set_up = Some(Instant::now());
+        }
+        for event in &setup.waiting {
+            self.handle_event(event);
+        }
+        self.undo_when_idle();
     }
 
     fn schedule_retry(&mut self, index: u8, left: u32) {
@@ -310,82 +370,12 @@ impl Worker {
             .map(|(i, r)| (*i, r.left - 1))
             .collect();
         for (index, left) in due {
-            self.attempt(index, left);
+            self.set_up(index, left);
         }
     }
 
-    /// Device I/O happens with the state unlocked; the lock is only taken to
-    /// read the wanted settings and to record the result. Returns false when a
-    /// setting could not be applied: the device is recorded, but not as brought up.
-    fn try_bring_up(&mut self, index: u8) -> hidpp::Result<bool> {
-        // Keys held for the old bindings go up before they are replaced.
-        self.release_held(index);
-        let dev = Arc::new(Device::open(self.channel.clone(), index)?);
-        let id = fw::identity(&dev)?.unit_id;
-        let previous = self.known.remove(&index);
-        self.known
-            .insert(index, Known::new(id.clone(), &dev, previous));
-        let name = name::get(&dev)?;
-        let wanted = self.wanted(&id);
-        let caps = read_caps(&dev, wanted.dpi_range.clone())?;
-        let mut progress = Progress {
-            complete: true,
-            errors: Vec::new(),
-        };
-        let (clean, snapshot) = settings_phase(&dev, &id, &wanted, &caps, &mut progress)?;
-        // A failed re-read keeps what was known.
-        let battery = battery::status(&dev).ok().or(wanted.battery);
-        let bindings = match (&clean, &self.exec) {
-            (Some(c), Some(_)) => Bindings::compile(c, wanted.threshold),
-            _ => Bindings::none(),
-        };
-        let thumb_cfg = clean.as_ref().and_then(|c| c.thumbwheel.as_ref());
-        for (what, e) in divert::write(&dev, &caps, &bindings, thumb_cfg) {
-            let transient = matches!(e, hidpp::Error::Timeout | hidpp::Error::Io(_));
-            progress.failed(&id, &what, &e, transient);
-        }
-        let threshold = clean.and_then(|c| c.smartshift).map(|s| s.threshold);
-        let live = Live {
-            name,
-            online: true,
-            battery,
-            caps: Some(caps.clone()),
-            errors: progress.errors,
-            handle: Some((self.tx.clone(), index)),
-        };
-        let mut state = lock(&self.state);
-        state.device_up(&id, live, snapshot);
-        if let Some(b) = battery {
-            check_low_battery(&mut state, &id, &b);
-        }
-        drop(state);
-        if let Some(k) = self.known.get_mut(&index) {
-            k.caps = caps;
-            k.bindings = bindings;
-            k.target.smartshift_threshold = threshold;
-            if progress.complete {
-                k.brought_up = Some(Instant::now());
-            }
-        }
-        Ok(progress.complete)
-    }
-
-    fn wanted(&self, id: &str) -> Wanted {
-        let state = lock(&self.state);
-        let device = state.config.devices.get(id);
-        let old = state.live.get(id);
-        Wanted {
-            settings: device.map(|d| d.default.clone()),
-            threshold: device
-                .and_then(|d| d.gesture_threshold)
-                .unwrap_or(GESTURE_THRESHOLD_DEFAULT),
-            battery: old.and_then(|l| l.battery),
-            dpi_range: old.and_then(|l| l.caps.as_ref()?.dpi_range.clone()),
-        }
-    }
-
-    /// Releases the keys the old input state holds. A device that was never brought
-    /// up has nothing held.
+    /// Releases the keys the old input state holds. A device that was never set up has
+    /// nothing held.
     fn release_held(&mut self, index: u8) {
         let (Some(k), Some(exec)) = (self.known.get_mut(&index), &self.exec) else {
             return;
@@ -398,18 +388,20 @@ impl Worker {
     /// A config change: the same path as a reconnect, without the debounce.
     fn apply_requested(&mut self, index: u8) {
         if self.known.contains_key(&index) {
-            self.bring_up(index);
+            self.set_up(index, MAX_RETRIES);
         } else {
             eprintln!("hidrad: apply for unknown device index {index} ignored");
         }
     }
 
-    /// The virtual input device came after this worker: every online device is brought up
-    /// again, now with its buttons. One that is offline gets them when it connects.
+    /// The virtual input device came after this worker: every online device is set up again,
+    /// now with its buttons, and so is one whose setup started without it. One that is
+    /// offline gets them when it connects.
     fn output_ready(&mut self, exec: Executor) {
         self.exec = Some(exec);
-        for index in self.online() {
-            self.bring_up(index);
+        let under_way = self.running.as_ref().map(|r| r.index);
+        for index in self.online().into_iter().chain(under_way) {
+            self.set_up(index, MAX_RETRIES);
         }
     }
 
@@ -424,11 +416,29 @@ impl Worker {
             .collect()
     }
 
-    /// Releases held keys and undoes the diversion of every online device, then
-    /// acknowledges. Offline devices are skipped: a write to them would only time out.
-    fn shutdown(&mut self, done: &mpsc::Sender<()>) {
+    /// Releases every held key at once, drops the setups that wait and undoes the diversion
+    /// when the one under way is over.
+    fn shutdown(&mut self, done: mpsc::Sender<()>) {
         self.stopping = true;
         self.retries.clear();
+        self.queue.clear();
+        let known: Vec<u8> = self.known.keys().copied().collect();
+        for index in known {
+            self.release_held(index);
+        }
+        self.stop_done = Some(done);
+        self.undo_when_idle();
+    }
+
+    /// For the stop, with no setup under way: undoes the diversion of every online device,
+    /// then acknowledges. Offline devices are skipped: a write to them would only time out.
+    fn undo_when_idle(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(done) = self.stop_done.take() else {
+            return;
+        };
         for index in self.online() {
             self.release_held(index);
             if let Some(k) = self.known.get(&index) {
@@ -446,7 +456,25 @@ impl Worker {
         let Some(event) = events::decode(report, |i| known.get(&i).map(|k| k.features)) else {
             return;
         };
-        match event {
+        let input = matches!(
+            event,
+            Event::Buttons { .. } | Event::RawXy { .. } | Event::Thumb { .. }
+        );
+        let setup = self.running.as_mut().filter(|r| r.index == report.device);
+        // Only input is handled during the device's own setup: the rest changes what the
+        // setup is about to record, or asks for another one.
+        if let (false, Some(setup)) = (input, setup) {
+            setup.waiting.push(event);
+            if let Event::Link { online: false, .. } = event {
+                self.release_held(report.device);
+            }
+            return;
+        }
+        self.handle_event(&event);
+    }
+
+    fn handle_event(&mut self, event: &Event) {
+        match *event {
             Event::Link {
                 index,
                 online: true,
@@ -463,12 +491,14 @@ impl Worker {
             }
             Event::Buttons { index, .. }
             | Event::RawXy { index, .. }
-            | Event::Thumb { index, .. } => self.input_event(index, &event),
+            | Event::Thumb { index, .. } => self.input_event(index, event),
         }
     }
 
     /// Button, raw XY and thumb events go through the device's input state to the executor.
     fn input_event(&mut self, index: u8, event: &Event) {
+        // A setup may be about to undivert what it no longer binds: not another program's.
+        let settled = !self.is_running(index);
         let (Some(k), Some(exec)) = (self.known.get_mut(&index), &self.exec) else {
             return;
         };
@@ -481,7 +511,7 @@ impl Worker {
             Event::Buttons { cids, .. } => {
                 for cid in cids
                     .into_iter()
-                    .filter(|c| *c != 0 && !b.buttons.contains_key(c))
+                    .filter(|c| settled && *c != 0 && !b.buttons.contains_key(c))
                 {
                     if first_foreign(&mut self.foreign, cid) {
                         eprintln!(
@@ -495,7 +525,7 @@ impl Worker {
             Event::Thumb {
                 rotation, start, ..
             } => {
-                if b.thumb.is_none() && first_foreign(&mut self.foreign, THUMB_KEY) {
+                if settled && b.thumb.is_none() && first_foreign(&mut self.foreign, THUMB_KEY) {
                     eprintln!(
                         "hidrad: the thumb wheel is diverted by another program (logid or Solaar?): both will act on it"
                     );
@@ -521,71 +551,36 @@ impl Worker {
     }
 
     fn reapply(&mut self, index: u8) {
-        let brought_up = self.known.get(&index).and_then(|k| k.brought_up);
-        if brought_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
+        let set_up = self.known.get(&index).and_then(|k| k.set_up);
+        if set_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
             return;
         }
-        self.bring_up(index);
+        self.set_up(index, MAX_RETRIES);
     }
 
     fn link_down(&mut self, index: u8) {
         self.retries.remove(&index);
+        self.queue.retain(|(i, _)| *i != index);
         self.release_held(index);
         if let Some(k) = self.known.get_mut(&index) {
-            k.brought_up = None;
+            k.set_up = None;
             lock(&self.state).set_offline(&k.id);
         }
     }
 
-    fn all_offline(&self) {
+    /// The node is gone. The setup under way ends first, or it would record its device as
+    /// online afterwards; it does so at once, because every request fails now.
+    fn all_offline(&mut self) {
+        if let Some(setup) = self.running.take()
+            && let Err(p) = setup.thread.join()
+        {
+            resume_unwind(p);
+        }
         let mut state = lock(&self.state);
         for k in self.known.values() {
             state.set_offline(&k.id);
         }
     }
-}
-
-/// Controls, thumb wheel, hosts and DPI range, in that order of device reads. A control
-/// table that cannot be read is an error, not an empty table: that would skip the undo.
-fn read_caps(dev: &Device, old_range: Option<DpiRange>) -> hidpp::Result<Caps> {
-    let controls = match reprog::controls(dev) {
-        Err(hidpp::Error::Unsupported(_)) => Vec::new(),
-        r => r?,
-    };
-    // A failed host or DPI read falls back to the defaults (and the last known range).
-    let hosts = host::current(dev).ok().map(|(count, _)| count);
-    let dpi_range = dpi::supported(dev).ok().or(old_range);
-    Ok(Caps {
-        dpi_range,
-        controls,
-        thumb_wheel: dev.has(THUMB_WHEEL),
-        hosts,
-    })
-}
-
-/// Applies the sanitized settings of a known device, or snapshots a new one. Returns
-/// the clean settings (known device) or the snapshot (new device).
-fn settings_phase(
-    dev: &Device,
-    id: &str,
-    wanted: &Wanted,
-    caps: &Caps,
-    progress: &mut Progress,
-) -> hidpp::Result<(Option<Settings>, Option<Settings>)> {
-    let Some(settings) = &wanted.settings else {
-        return Ok((None, Some(snapshot(dev)?)));
-    };
-    let (clean, skipped) = sanitize(settings, caps);
-    for msg in skipped {
-        eprintln!("hidrad: {id}: skipped {msg}");
-        progress.errors.push(msg);
-    }
-    for (field, e) in apply(dev, &clean) {
-        // A feature the device lacks will not appear on a retry.
-        let retry = !matches!(e, hidpp::Error::Unsupported(_));
-        progress.failed(id, field, &e, retry);
-    }
-    Ok((Some(clean), None))
 }
 
 /// Records the battery, then checks it for low.
@@ -595,7 +590,7 @@ fn battery_observed(state: &mut State, id: &str, battery: &Battery) {
 }
 
 /// Raises the low-battery hook the first time a device turns low.
-fn check_low_battery(state: &mut State, id: &str, battery: &Battery) {
+pub(crate) fn check_low_battery(state: &mut State, id: &str, battery: &Battery) {
     let low = state
         .low_battery
         .entry(id.to_string())
@@ -633,11 +628,10 @@ mod tests {
         let channel = Arc::new(Channel::new(r, w));
         let dev = Arc::new(Device::open(channel.clone(), 1).unwrap());
         let exec = Executor::new(Box::new(Recorder(log)));
-        let mut known = Known::new("ID".into(), &dev, None);
-        known
-            .bindings
-            .buttons
-            .insert(CID, keys(&["KEY_LEFTALT", "KEY_LEFT"]));
+        let mut bindings = Bindings::none();
+        let alt_left = keys(&["KEY_LEFTALT", "KEY_LEFT"]);
+        bindings.buttons.insert(CID, alt_left);
+        let mut known = Known::new("ID", &dev, Caps::default(), bindings, None);
         for intent in known.input.buttons(&known.bindings, [CID, 0, 0, 0]) {
             exec.perform(intent, &known.target);
         }
@@ -654,18 +648,21 @@ mod tests {
             tx: mpsc::channel().0,
             known: HashMap::from([(1, known)]),
             retries: HashMap::new(),
+            queue: VecDeque::new(),
+            running: None,
             foreign: HashSet::new(),
             stopping: false,
+            stop_done: None,
         }
     }
 
     #[test]
-    fn bring_up_releases_keys_held_for_the_old_bindings() {
+    fn asking_for_a_setup_releases_held_keys() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut worker = worker_holding_alt_left(log.clone());
         let down = log.lock().unwrap().len();
         assert!(down > 0, "the press reached the output");
-        worker.release_held(1);
+        worker.set_up(1, 0);
         let events = log.lock().unwrap();
         let released: Vec<u16> = events[down..]
             .iter()
