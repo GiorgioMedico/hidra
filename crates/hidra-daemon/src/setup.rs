@@ -126,26 +126,39 @@ impl Setup {
             battery,
             caps: Some(caps),
             errors: progress.errors,
-            handle: Some((self.tx, self.index)),
+            handle: Some((self.tx.clone(), self.index)),
         };
         let mut state = lock(&self.state);
         state.device_up(&id, live, snapshot);
         if let Some(b) = battery {
             check_low_battery(&mut state, &id, &b);
         }
+        // Saved while this setup ran for a device that still counted as offline: nobody else
+        // asks for it to be applied.
+        if wanted.settings.is_some() && saved(&state, &id) != (wanted.settings, wanted.threshold) {
+            let _ = self.tx.send(WorkerMsg::Apply { index: self.index });
+        }
         Ok(progress.complete)
     }
 }
 
+/// The settings (`None`: not in the config yet) and the gesture distance in the config.
+fn saved(state: &State, id: &str) -> (Option<Settings>, u16) {
+    let device = state.config.devices.get(id);
+    let threshold = device.and_then(|d| d.gesture_threshold);
+    (
+        device.map(|d| d.default.clone()),
+        threshold.unwrap_or(GESTURE_THRESHOLD_DEFAULT),
+    )
+}
+
 fn wanted(state: &Mutex<State>, id: &str) -> Wanted {
     let state = lock(state);
-    let device = state.config.devices.get(id);
+    let (settings, threshold) = saved(&state, id);
     let old = state.live.get(id);
     Wanted {
-        settings: device.map(|d| d.default.clone()),
-        threshold: device
-            .and_then(|d| d.gesture_threshold)
-            .unwrap_or(GESTURE_THRESHOLD_DEFAULT),
+        settings,
+        threshold,
         battery: old.and_then(|l| l.battery),
         dpi_range: old.and_then(|l| l.caps.as_ref()?.dpi_range.clone()),
     }
