@@ -1,0 +1,238 @@
+//! Daemon state shared by the workers and D-Bus: the config plus what is known
+//! about each device right now.
+
+use crate::battery::LowBattery;
+use crate::exec::Executor;
+use crate::validate::Caps;
+use crate::worker::WorkerMsg;
+use hidpp::features::battery::Battery;
+use hidpp::features::dpi::DpiRange;
+use hidra_config::{
+    BatteryView, CapsView, Config, ControlView, DeviceConfig, DeviceView, DpiView,
+    GESTURE_THRESHOLD_DEFAULT, Settings,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+/// The worker that owns the device, and the device's index: send it `WorkerMsg`s.
+pub type DeviceHandle = (mpsc::Sender<WorkerMsg>, u8);
+
+/// Called with (device name, percent) when a device turns low.
+pub type LowBatteryHook = Box<dyn Fn(&str, u8) + Send>;
+
+pub struct Live {
+    pub name: String,
+    pub online: bool,
+    pub battery: Option<Battery>,
+    /// What the device can do, as read at its last bring-up.
+    pub caps: Option<Caps>,
+    /// Config fields skipped or not applied at the last bring-up.
+    pub errors: Vec<String>,
+    /// `None` while offline.
+    pub handle: Option<DeviceHandle>,
+}
+
+pub struct State {
+    pub config: Config,
+    pub config_path: PathBuf,
+    /// The config file was unusable: never write it.
+    pub read_only: bool,
+    /// Key: unit id, as in `config.devices`.
+    pub live: BTreeMap<String, Live>,
+    /// One low-battery monitor per device id.
+    pub low_battery: BTreeMap<String, LowBattery>,
+    /// Set by `shutdown`: no worker starts after it, and every registered one undoes its devices.
+    pub stopping: bool,
+    /// The virtual input device could not be created yet.
+    pub input_no_access: bool,
+    /// Carries out the actions, on the virtual input device. Without it nothing is diverted.
+    pub exec: Option<Executor>,
+    /// HID++ nodes whose last open was refused for lack of permission.
+    denied_nodes: BTreeSet<PathBuf>,
+    // shortcut: a worker that ended leaves its (dead) sender here; a failed send skips it. Prune if replugging in a loop ever matters.
+    /// One sender per worker, registered when it starts.
+    pub workers: Vec<mpsc::Sender<WorkerMsg>>,
+    on_change: Box<dyn Fn(&str) + Send>,
+    on_low_battery: LowBatteryHook,
+}
+
+impl State {
+    pub fn new(
+        config: Config,
+        config_path: PathBuf,
+        read_only: bool,
+        on_change: Box<dyn Fn(&str) + Send>,
+    ) -> State {
+        State {
+            config,
+            config_path,
+            read_only,
+            live: BTreeMap::new(),
+            low_battery: BTreeMap::new(),
+            stopping: false,
+            input_no_access: false,
+            exec: None,
+            denied_nodes: BTreeSet::new(),
+            workers: Vec::new(),
+            on_change,
+            on_low_battery: Box::new(|_, _| {}),
+        }
+    }
+
+    /// The hook runs with the State lock held: it must never block or touch State.
+    pub fn set_on_change(&mut self, f: Box<dyn Fn(&str) + Send>) {
+        self.on_change = f;
+    }
+
+    /// Called with (device name, percent) when a device turns low. Runs with the
+    /// State lock held: it must only queue the event, never block or touch State.
+    pub fn set_on_low_battery(&mut self, f: LowBatteryHook) {
+        self.on_low_battery = f;
+    }
+
+    pub fn low_battery(&self, name: &str, percent: u8) {
+        (self.on_low_battery)(name, percent);
+    }
+
+    pub fn changed(&self, id: &str) {
+        (self.on_change)(id);
+    }
+
+    /// The virtual input device is there: for the workers still to start and for those that
+    /// started without it.
+    pub fn set_output(&mut self, exec: Executor) {
+        for worker in &self.workers {
+            // Fails only for a worker that already ended.
+            let _ = worker.send(WorkerMsg::Output(exec.clone()));
+        }
+        self.exec = Some(exec);
+        self.input_no_access = false;
+    }
+
+    /// Records how opening the node at `path` went.
+    pub fn note_open<T>(&mut self, path: &Path, opened: &hidpp::Result<T>) {
+        if matches!(opened, Err(hidpp::Error::Access(_))) {
+            self.denied_nodes.insert(path.to_path_buf());
+        } else {
+            self.denied_nodes.remove(path);
+        }
+    }
+
+    /// Forgets the nodes that are no longer there.
+    pub fn forget_nodes(&mut self, current: &[PathBuf]) {
+        self.denied_nodes.retain(|path| current.contains(path));
+    }
+
+    pub fn receiver_no_access(&self) -> bool {
+        !self.denied_nodes.is_empty()
+    }
+
+    /// Writes the config file, unless read-only.
+    pub fn save(&self) -> io::Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        hidra_config::save(&self.config_path, &self.config)
+    }
+
+    /// Records a device that was just brought up. `snapshot` is its current
+    /// settings, adopted as its default when the device is not in the config yet.
+    pub fn device_up(&mut self, id: &str, live: Live, snapshot: Option<Settings>) {
+        if let Some(default) = snapshot
+            && !self.config.devices.contains_key(id)
+        {
+            let name = live.name.clone();
+            self.config.devices.insert(
+                id.to_string(),
+                DeviceConfig {
+                    name,
+                    default,
+                    gesture_threshold: None,
+                },
+            );
+            if let Err(e) = self.save() {
+                eprintln!("hidrad: cannot save {}: {e}", self.config_path.display());
+            }
+        }
+        self.live.insert(id.to_string(), live);
+        self.changed(id);
+    }
+
+    pub fn set_offline(&mut self, id: &str) {
+        if let Some(live) = self.live.get_mut(id)
+            && live.online
+        {
+            live.online = false;
+            live.handle = None;
+            self.changed(id);
+        }
+    }
+
+    pub fn set_battery(&mut self, id: &str, battery: Battery) {
+        if let Some(live) = self.live.get_mut(id) {
+            live.battery = Some(battery);
+            self.changed(id);
+        }
+    }
+
+    pub fn view(&self, id: &str) -> Option<DeviceView> {
+        let device = self.config.devices.get(id)?;
+        let live = self.live.get(id);
+        Some(DeviceView {
+            id: id.to_string(),
+            name: live.map_or(&device.name, |l| &l.name).clone(),
+            online: live.is_some_and(|l| l.online),
+            battery: live.and_then(|l| l.battery).map(|b| battery_view(&b)),
+            settings: device.default.clone(),
+            caps: live.and_then(|l| l.caps.as_ref()).map(caps_view),
+            gesture_threshold: device
+                .gesture_threshold
+                .unwrap_or(GESTURE_THRESHOLD_DEFAULT),
+            errors: live.map_or_else(Vec::new, |l| l.errors.clone()),
+        })
+    }
+
+    /// Every device in the config, online or not.
+    pub fn views(&self) -> Vec<DeviceView> {
+        self.config
+            .devices
+            .keys()
+            .filter_map(|id| self.view(id))
+            .collect()
+    }
+}
+
+fn caps_view(caps: &Caps) -> CapsView {
+    CapsView {
+        dpi: caps.dpi_range.as_ref().map(|r| match r {
+            DpiRange::Steps { min, max, step } => DpiView::Steps {
+                min: *min,
+                max: *max,
+                step: *step,
+            },
+            DpiRange::List(list) => DpiView::List { list: list.clone() },
+        }),
+        controls: caps
+            .controls
+            .iter()
+            .map(|c| ControlView {
+                cid: c.cid,
+                divertable: c.divertable(),
+                raw_xy: c.raw_xy(),
+                virtual_: c.virtual_control(),
+            })
+            .collect(),
+        thumb_wheel: caps.thumb_wheel,
+        hosts: caps.hosts,
+    }
+}
+
+pub(crate) fn battery_view(b: &Battery) -> BatteryView {
+    BatteryView {
+        percent: b.percent,
+        level: format!("{:?}", b.level),
+        charging: format!("{:?}", b.charging),
+    }
+}

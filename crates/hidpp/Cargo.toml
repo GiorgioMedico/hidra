@@ -1,0 +1,17 @@
+[package]
+name = "hidpp"
+description = "HID++ 1.0/2.0 protocol library for Logitech mice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[features]
+mock = []
+
+[dev-dependencies]
+hidpp = { path = ".", features = ["mock"] }

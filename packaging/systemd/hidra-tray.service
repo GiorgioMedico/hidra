@@ -1,0 +1,14 @@
+[Unit]
+Description=Hidra top bar icon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/hidra-tray
+Restart=on-failure
+RestartSec=2
+# The app opened from the icon's menu must outlive the icon.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

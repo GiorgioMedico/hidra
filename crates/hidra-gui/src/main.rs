@@ -1,0 +1,46 @@
+mod action_editor;
+mod battery;
+mod buttons;
+mod client;
+mod debounce;
+mod down;
+mod gestures;
+mod home;
+mod keys;
+mod layout;
+mod login_files;
+mod menu;
+mod messages;
+mod nav;
+mod panel;
+mod picture;
+mod pointer;
+mod queue;
+mod rows;
+mod service;
+mod slider;
+mod summary;
+mod timing;
+mod unmanaged;
+mod window;
+
+use adw::glib;
+use adw::prelude::*;
+
+const APP_ID: &str = "io.github.giorgiomedico.Hidra";
+
+fn main() -> glib::ExitCode {
+    timing::start();
+    // Before any GTK call: `--version` must work without a display.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("hidra {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|_| {
+        timing::mark("GTK ready");
+        window::load_css();
+    });
+    app.connect_activate(window::present);
+    app.run()
+}

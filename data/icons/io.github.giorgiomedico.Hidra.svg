@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hidra app icon. GPL-3.0-or-later. A mouse whose cable is a three-headed hydra. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#45455f"/>
+      <stop offset="1" stop-color="#20202b"/>
+    </linearGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#7a7a99"/>
+      <stop offset="1" stop-color="#4a4a60"/>
+    </linearGradient>
+    <linearGradient id="mouse" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dddde4"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="7" width="114" height="114" rx="26" fill="url(#tile)" stroke="url(#edge)" stroke-width="2"/>
+  <g transform="translate(16 15) scale(1.5)">
+    <path fill="#ff7b63" d="M 32 0.55 C 28.85 0.55 27.28 3.7 25.18 8.95 C 23.6 13.15 26.75 15.77 29.11 17.35 L 29.25 17.35 L 29.25 40 L 34.75 40 L 34.75 17.35 L 34.89 17.35 C 37.25 15.77 40.4 13.15 38.82 8.95 C 36.72 3.7 35.15 0.55 32 0.55 z M 10.87 9.87 C 10.66 9.86 10.46 9.86 10.25 9.88 C 6.45 10.35 1.7 14.15 0.75 17 C 0.28 18.9 1.7 19.85 3.6 19.85 L 9.3 20.23 C 11.39 20.52 12.24 21.75 12.24 23.65 L 12.3 23.65 C 12.54 27.81 13.7 31.26 15.71 34.28 C 17.98 37.69 21.17 40.55 25.19 44.07 L 28.81 39.93 C 24.83 36.45 22.02 33.81 20.29 31.22 C 18.68 28.81 17.87 26.45 17.76 22.83 C 17.8 20.26 17.98 17.72 17.38 15.57 C 16.48 12.01 13.92 9.95 10.87 9.87 z M 53.13 9.87 C 50.08 9.95 47.52 12.01 46.62 15.57 C 46.02 17.72 46.2 20.26 46.24 22.83 C 46.13 26.45 45.32 28.81 43.71 31.22 C 41.98 33.81 39.17 36.45 35.19 39.93 L 38.81 44.07 C 42.83 40.55 46.02 37.69 48.29 34.28 C 50.3 31.26 51.46 27.81 51.7 23.65 L 51.76 23.65 C 51.76 21.75 52.61 20.52 54.7 20.23 L 60.4 19.85 C 62.3 19.85 63.73 18.9 63.25 17 C 62.3 14.15 57.55 10.35 53.75 9.88 C 53.54 9.86 53.34 9.86 53.13 9.87 z "/>
+    <g fill="#20202b">
+      <circle cx="12.2" cy="14" r="1.7"/><circle cx="51.8" cy="14" r="1.7"/><circle cx="28.9" cy="10" r="1.6"/><circle cx="35.1" cy="10" r="1.6"/>
+    </g>
+    <rect x="18" y="30" width="28" height="33" rx="14" fill="url(#mouse)"/>
+    <rect x="29.4" y="36" width="5.2" height="11" rx="2.6" fill="#20202b"/>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+[Unit]
+Description=Hidra device service
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/hidrad
+Restart=on-failure
+RestartSec=2
+# Programs started by a `command` action must outlive the daemon.
+KillMode=process
+
+[Install]
+WantedBy=default.target

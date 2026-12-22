@@ -1,0 +1,16 @@
+[Unit]
+Description=Hidra device service
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=io.github.giorgiomedico.Hidra.Daemon
+ExecStart=/usr/bin/hidrad
+Restart=on-failure
+RestartSec=2
+# Programs started by a `command` action must outlive the daemon.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

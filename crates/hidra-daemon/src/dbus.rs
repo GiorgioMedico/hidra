@@ -1,0 +1,834 @@
+//! D-Bus API of `hidrad`: list devices, read one, change its settings, and the
+//! `DeviceChanged` signal. Payloads are JSON (`DeviceView`, `Settings`).
+
+use crate::startup::{self, PROC_DIR};
+use crate::state::{DeviceHandle, State};
+use crate::validate::{self, Caps};
+use crate::worker::{WorkerMsg, lock};
+use hidra_config::{Action, Config, INTERFACE, OBJECT_PATH, Settings};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use zbus::blocking::Connection;
+use zbus::blocking::connection::Builder;
+use zbus::fdo::RequestNameFlags;
+use zbus::object_server::SignalEmitter;
+use zbus::{DBusError, interface};
+
+/// Accepted gesture distance in raw XY units, for `SetGestureThreshold`.
+const GESTURE_THRESHOLD_RANGE: std::ops::RangeInclusive<u16> = 10..=500;
+
+#[derive(Debug, PartialEq, DBusError)]
+#[zbus(prefix = "io.github.giorgiomedico.Hidra1.Error")]
+pub enum ApiError {
+    BadJson(String),
+    UnknownDevice(String),
+    Invalid(String),
+    Io(String),
+}
+
+/// The API without D-Bus, so it can be tested without a bus.
+pub struct HidraApi {
+    state: Arc<Mutex<State>>,
+}
+
+impl HidraApi {
+    pub fn new(state: Arc<Mutex<State>>) -> HidraApi {
+        HidraApi { state }
+    }
+
+    /// JSON array of `DeviceView`, one per device in the config.
+    pub fn list_devices(&self) -> String {
+        serde_json::to_string(&lock(&self.state).views()).expect(SERIALIZES)
+    }
+
+    /// Codes, never text: see `startup::problems`.
+    pub fn list_problems(&self) -> Vec<String> {
+        startup::problems(&self.state, Path::new(PROC_DIR))
+    }
+
+    pub fn get_device(&self, id: &str) -> Result<String, ApiError> {
+        let view = lock(&self.state).view(id);
+        view.map(|v| serde_json::to_string(&v).expect(SERIALIZES))
+            .ok_or_else(|| ApiError::UnknownDevice(id.to_string()))
+    }
+
+    /// Merges `json` over the device's saved settings, validates the result and saves it,
+    /// then asks the device's worker to apply it if the device is online. It never
+    /// touches the device itself; what could not be applied shows in the device view's
+    /// `errors` and a `DeviceChanged` signal. Nothing is written when validation fails.
+    ///
+    /// Fields you send replace the saved ones; fields you leave out are kept; `buttons`
+    /// merge per control; send `{"type":"default"}` to unbind a control (the key is
+    /// removed from the saved settings). Saved fields the device cannot take are dropped.
+    pub fn set_settings(&self, id: &str, json: &str) -> Result<(), ApiError> {
+        let over: Settings =
+            serde_json::from_str(json).map_err(|e| ApiError::BadJson(e.to_string()))?;
+        let handle = self.store(id, &over)?;
+        self.apply_and_notify(id, handle)
+    }
+
+    /// Saves the device's gesture distance (10..=500 raw XY units) and re-applies, so the
+    /// running device picks it up. Nothing is written when the value is out of range.
+    pub fn set_gesture_threshold(&self, id: &str, value: u16) -> Result<(), ApiError> {
+        if !GESTURE_THRESHOLD_RANGE.contains(&value) {
+            return Err(ApiError::Invalid(format!(
+                "gesture threshold {value} is outside {}..={}",
+                GESTURE_THRESHOLD_RANGE.start(),
+                GESTURE_THRESHOLD_RANGE.end()
+            )));
+        }
+        let mut state = lock(&self.state);
+        let mut config = state.config.clone();
+        let Some(device) = config.devices.get_mut(id) else {
+            return Err(ApiError::UnknownDevice(id.to_string()));
+        };
+        device.gesture_threshold = Some(value);
+        Self::write_config(&mut state, config)?;
+        let handle = state
+            .live
+            .get(id)
+            .filter(|l| l.online)
+            .and_then(|l| l.handle.clone());
+        drop(state);
+        self.apply_and_notify(id, handle)
+    }
+
+    /// Asks the worker to apply the saved config (if online), then signals the change.
+    fn apply_and_notify(&self, id: &str, handle: Option<DeviceHandle>) -> Result<(), ApiError> {
+        let sent = handle.map_or(Ok(()), |(worker, index)| {
+            worker
+                .send(WorkerMsg::Apply { index })
+                .map_err(|_| ApiError::Io("saved, but the device worker is gone".to_string()))
+        });
+        lock(&self.state).changed(id);
+        sent
+    }
+
+    /// Saves `config`, then adopts it, so a failed write leaves memory and disk in agreement.
+    fn write_config(state: &mut State, config: Config) -> Result<(), ApiError> {
+        if state.read_only {
+            return Err(ApiError::Io(READ_ONLY.to_string()));
+        }
+        hidra_config::save(&state.config_path, &config).map_err(|e| {
+            ApiError::Io(format!("cannot save {}: {e}", state.config_path.display()))
+        })?;
+        state.config = config;
+        Ok(())
+    }
+
+    /// Merge, check and save under one lock; returns the handle when online.
+    fn store(&self, id: &str, over: &Settings) -> Result<Option<DeviceHandle>, ApiError> {
+        let mut state = lock(&self.state);
+        let Some(device) = state.config.devices.get(id) else {
+            return Err(ApiError::UnknownDevice(id.to_string()));
+        };
+        let caps = state.live.get(id).and_then(|l| l.caps.as_ref());
+        // Saved fields the device cannot take are dropped, so the user can always
+        // recover with a SetSettings; only what the request adds can be rejected.
+        let (current, dropped) = caps.map_or_else(
+            || (device.default.clone(), Vec::new()),
+            |caps| validate::sanitize(&device.default, caps),
+        );
+        let mut merged = current.merged(over);
+        merged
+            .buttons
+            .retain(|key, _| over.buttons.get(key) != Some(&Action::Default));
+        check_merged(id, &current, &merged, caps)?;
+        let mut config = state.config.clone();
+        if let Some(device) = config.devices.get_mut(id) {
+            device.default = merged;
+        }
+        Self::write_config(&mut state, config)?;
+        for msg in &dropped {
+            eprintln!("hidrad: {id}: dropped saved {msg}");
+        }
+        if let Some(live) = state.live.get_mut(id) {
+            live.errors
+                .extend(dropped.iter().map(|m| format!("dropped saved {m}")));
+        }
+        let live = state.live.get(id).filter(|l| l.online);
+        Ok(live.and_then(|l| l.handle.clone()))
+    }
+}
+
+/// Without caps (device not seen since start) only fields that cannot reach the device
+/// may change: an unchecked DPI or binding would be written at every reconnect.
+fn check_merged(
+    id: &str,
+    current: &Settings,
+    merged: &Settings,
+    caps: Option<&Caps>,
+) -> Result<(), ApiError> {
+    match caps {
+        Some(caps) => {
+            if caps.dpi_range.is_none() {
+                check_dpi_unchecked(id, current, merged)?;
+            }
+            validate::check(merged, caps).map_err(ApiError::Invalid)
+        }
+        None if merged.dpi != current.dpi
+            || merged.buttons != current.buttons
+            || merged.thumbwheel != current.thumbwheel =>
+        {
+            Err(ApiError::Invalid(format!(
+                "capabilities of {id} unknown: connect the device first"
+            )))
+        }
+        None => merged.validate(None).map_err(ApiError::Invalid),
+    }
+}
+
+/// `dpi::supported` failed at bring-up: `validate` cannot range-check any DPI value.
+fn check_dpi_unchecked(id: &str, current: &Settings, merged: &Settings) -> Result<(), ApiError> {
+    let buttons_changed = merged.buttons != current.buttons;
+    let thumb_changed = merged.thumbwheel != current.thumbwheel;
+    let dpi_in_buttons = buttons_changed && merged.buttons.values().any(uses_dpi);
+    let dpi_in_thumb = thumb_changed
+        && merged
+            .thumbwheel
+            .as_ref()
+            .is_some_and(|t| [&t.left, &t.right].into_iter().flatten().any(uses_dpi));
+    if merged.dpi != current.dpi || dpi_in_buttons || dpi_in_thumb {
+        return Err(ApiError::Invalid(format!(
+            "DPI range of {id} unknown: connect the device first"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `action`, or anything nested in it, sets or cycles the DPI.
+fn uses_dpi(action: &Action) -> bool {
+    match action {
+        Action::Dpi { .. } | Action::DpiCycle { .. } => true,
+        Action::Sequence { steps } => steps.iter().any(|s| uses_dpi(&s.action)),
+        Action::Gestures(g) => [&g.none, &g.up, &g.down, &g.left, &g.right]
+            .into_iter()
+            .flatten()
+            .any(|a| uses_dpi(a)),
+        _ => false,
+    }
+}
+
+const READ_ONLY: &str =
+    "config is read-only (the config file was unusable at startup); settings not saved";
+
+const SERIALIZES: &str = "a DeviceView has only string keys and plain values";
+
+/// The object served at `OBJECT_PATH`.
+pub struct Hidra1(pub HidraApi);
+
+// Must be `INTERFACE`; the macro takes only a literal.
+#[interface(name = "io.github.giorgiomedico.Hidra1")]
+impl Hidra1 {
+    fn list_devices(&self) -> String {
+        self.0.list_devices()
+    }
+
+    /// What keeps the devices from working as the user chose: `receiver-no-access`,
+    /// `input-no-access`, `conflict:logid`, `conflict:solaar`. Empty when all is well.
+    fn list_problems(&self) -> Vec<String> {
+        self.0.list_problems()
+    }
+
+    fn get_device(&self, id: &str) -> Result<String, ApiError> {
+        self.0.get_device(id)
+    }
+
+    /// Fields you send replace the saved ones; fields you leave out are kept; `buttons`
+    /// merge per control; send `{"type":"default"}` to unbind a control.
+    fn set_settings(&self, id: &str, json: &str) -> Result<(), ApiError> {
+        self.0.set_settings(id, json)
+    }
+
+    /// Gesture distance in raw XY units, 10..=500.
+    fn set_gesture_threshold(&self, id: &str, value: u16) -> Result<(), ApiError> {
+        self.0.set_gesture_threshold(id, value)
+    }
+
+    /// Declared for introspection; emitted by `emit_changes`.
+    #[zbus(signal)]
+    async fn device_changed(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
+}
+
+/// Serves the API under `name` on the session bus and routes `State::changed`
+/// to the `DeviceChanged` signal. Fails with `NameTaken` when `name` is owned.
+/// `on_owned` runs once `name` is ours, before any call that reads the state is answered.
+pub fn serve(
+    state: &Arc<Mutex<State>>,
+    name: &str,
+    on_owned: impl FnOnce(&mut State),
+) -> zbus::Result<Connection> {
+    let iface = Hidra1(HidraApi::new(state.clone()));
+    let conn = Builder::session()?.serve_at(OBJECT_PATH, iface)?.build()?;
+    let (tx, rx) = mpsc::channel::<String>();
+    {
+        let mut state = lock(state);
+        // Without AllowReplacement and ReplaceExisting, zbus's defaults: a second hidrad
+        // would take the name over.
+        conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())?;
+        // The hook runs with the State lock held: it only queues the id.
+        state.set_on_change(Box::new(move |id| {
+            // Fails only if the emitter thread is gone; it runs for the whole process.
+            let _ = tx.send(id.to_string());
+        }));
+        on_owned(&mut state);
+    }
+    let emitter = conn.clone();
+    thread::spawn(move || emit_changes(&emitter, &rx));
+    Ok(conn)
+}
+
+fn emit_changes(conn: &Connection, ids: &Receiver<String>) {
+    for id in ids {
+        if let Err(e) = conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "DeviceChanged", &id) {
+            eprintln!("hidrad: cannot emit DeviceChanged for {id}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Live;
+    use crate::validate::mx3s_caps;
+    use hidra_config::{
+        Action, BUS_NAME, Config, DeviceConfig, DeviceView, LoadOutcome, SmartShiftCfg,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use std::{fs, process};
+
+    const ID: &str = "12345678";
+    struct Fixture {
+        api: HidraApi,
+        path: PathBuf,
+        changes: Arc<AtomicUsize>,
+        /// What `HidraApi` sends to the online device's worker.
+        worker: Receiver<WorkerMsg>,
+    }
+
+    fn temp_config(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hidra-daemon-{}-{test}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    fn initial_settings() -> Settings {
+        Settings {
+            dpi: Some(1000),
+            ..Settings::default()
+        }
+    }
+
+    /// One known device, online or not, config saved to disk.
+    fn fixture(test: &str, online: bool, read_only: bool) -> Fixture {
+        let path = temp_config(test);
+        let mut config = Config::default();
+        let default = initial_settings();
+        let name = "MX Master 3S".to_string();
+        config.devices.insert(
+            ID.into(),
+            DeviceConfig {
+                name,
+                default,
+                gesture_threshold: None,
+            },
+        );
+        hidra_config::save(&path, &config).unwrap();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let counter = changes.clone();
+        let hook = Box::new(move |_: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut state = State::new(config, path.clone(), read_only, hook);
+        let (sender, worker) = mpsc::channel();
+        let live = Live {
+            name: "MX Master 3S".into(),
+            online,
+            battery: None,
+            caps: Some(mx3s_caps()),
+            errors: Vec::new(),
+            handle: online.then_some((sender, 1)),
+        };
+        state.live.insert(ID.into(), live);
+        let api = HidraApi::new(Arc::new(Mutex::new(state)));
+        Fixture {
+            api,
+            path,
+            changes,
+            worker,
+        }
+    }
+
+    fn saved(path: &Path) -> Settings {
+        match hidra_config::load(path) {
+            LoadOutcome::Loaded(c) => c.devices[ID].default.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn dpi(dpi: u16) -> Settings {
+        Settings {
+            dpi: Some(dpi),
+            ..Settings::default()
+        }
+    }
+
+    /// Replaces the saved settings, in memory and on disk.
+    fn seed(f: &Fixture, settings: Settings) {
+        let mut state = lock(&f.api.state);
+        let mut config = state.config.clone();
+        config.devices.get_mut(ID).unwrap().default = settings;
+        hidra_config::save(&f.path, &config).unwrap();
+        state.config = config;
+    }
+
+    fn smartshift(threshold: u8) -> Option<SmartShiftCfg> {
+        Some(SmartShiftCfg {
+            enabled: true,
+            threshold,
+        })
+    }
+
+    const BACK: &str = "0x0053";
+
+    #[test]
+    fn served_interface_has_the_shared_name() {
+        let served = <Hidra1 as zbus::object_server::Interface>::name();
+        assert_eq!(served.as_str(), INTERFACE);
+    }
+
+    #[test]
+    fn partial_set_settings_keeps_other_fields() {
+        let f = fixture("partial", true, false);
+        let both = Settings {
+            smartshift: smartshift(10),
+            ..initial_settings()
+        };
+        seed(&f, both.clone());
+        assert_eq!(f.api.set_settings(ID, r#"{"dpi":1600}"#), Ok(()));
+        let expected = Settings {
+            dpi: Some(1600),
+            ..both
+        };
+        assert_eq!(saved(&f.path), expected);
+        let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(view.settings, expected);
+    }
+
+    #[test]
+    fn set_settings_binds_and_unbinds_button() {
+        let f = fixture("bind", false, false);
+        let bind = format!(
+            r#"{{"buttons":{{"{BACK}":{{"type":"keys","keys":["KEY_LEFTALT","KEY_LEFT"]}}}}}}"#
+        );
+        assert_eq!(f.api.set_settings(ID, &bind), Ok(()));
+        assert_eq!(
+            saved(&f.path).buttons[BACK],
+            Action::Keys {
+                keys: vec!["KEY_LEFTALT".into(), "KEY_LEFT".into()]
+            }
+        );
+        let unbind = format!(r#"{{"buttons":{{"{BACK}":{{"type":"default"}}}}}}"#);
+        assert_eq!(f.api.set_settings(ID, &unbind), Ok(()));
+        let after = saved(&f.path);
+        assert!(!after.buttons.contains_key(BACK));
+        assert_eq!(after.dpi, Some(1000));
+    }
+
+    #[test]
+    fn set_settings_rejects_buttons_without_caps() {
+        let f = fixture("buttons_no_caps", false, false);
+        without_range(&f);
+        let before = fs::read(&f.path).unwrap();
+        let bind = format!(r#"{{"buttons":{{"{BACK}":{{"type":"pan"}}}}}}"#);
+        let thumb = r#"{"thumbwheel":{"inverted":true}}"#;
+        for json in [bind.as_str(), thumb] {
+            let r = f.api.set_settings(ID, json);
+            assert!(
+                matches!(&r, Err(ApiError::Invalid(m)) if m.contains("unknown")),
+                "{r:?}"
+            );
+        }
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+    }
+
+    const LEFT_CLICK_KEY: &str = "0x0050";
+
+    /// A hand-edited file with a binding on left click: never valid.
+    fn seed_bad_binding(f: &Fixture) {
+        let mut s = initial_settings();
+        s.buttons.insert(
+            LEFT_CLICK_KEY.into(),
+            Action::Keys {
+                keys: vec!["KEY_A".into()],
+            },
+        );
+        seed(f, s);
+    }
+
+    #[test]
+    fn saved_bad_binding_does_not_lock_out_set_settings() {
+        let f = fixture("saved_bad", true, false);
+        seed_bad_binding(&f);
+        assert_eq!(f.api.set_settings(ID, r#"{"dpi":1600}"#), Ok(()));
+        assert_eq!(saved(&f.path), dpi(1600));
+        let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert!(
+            view.errors.iter().any(|e| e.contains(LEFT_CLICK_KEY)),
+            "{:?}",
+            view.errors
+        );
+    }
+
+    #[test]
+    fn default_removes_a_saved_bad_binding() {
+        let f = fixture("default_removes", false, false);
+        seed_bad_binding(&f);
+        let json = format!(r#"{{"buttons":{{"{LEFT_CLICK_KEY}":{{"type":"default"}}}}}}"#);
+        assert_eq!(f.api.set_settings(ID, &json), Ok(()));
+        assert_eq!(saved(&f.path), initial_settings());
+    }
+
+    #[test]
+    fn saved_bad_binding_does_not_excuse_a_bad_new_field() {
+        let f = fixture("new_bad", false, false);
+        seed_bad_binding(&f);
+        let before = fs::read(&f.path).unwrap();
+        let bad = r#"{"buttons":{"0x0053":{"type":"keys","keys":["KEY_NOPE"]}}}"#;
+        let r = f.api.set_settings(ID, bad);
+        assert!(
+            matches!(&r, Err(ApiError::Invalid(m)) if m.contains("0x0053") && !m.contains(LEFT_CLICK_KEY)),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+    }
+
+    #[test]
+    fn list_devices_json() {
+        let f = fixture("list", false, false);
+        let views: Vec<DeviceView> = serde_json::from_str(&f.api.list_devices()).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, ID);
+        assert!(!views[0].online);
+        assert_eq!(views[0].settings, initial_settings());
+        let one: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(one, views[0]);
+        assert_eq!(
+            f.api.get_device("nope"),
+            Err(ApiError::UnknownDevice("nope".into()))
+        );
+    }
+
+    #[test]
+    fn set_settings_rejects_invalid() {
+        let f = fixture("invalid", false, false);
+        let before = fs::read(&f.path).unwrap();
+        let zero = Settings {
+            smartshift: Some(SmartShiftCfg {
+                enabled: true,
+                threshold: 0,
+            }),
+            ..Settings::default()
+        };
+        let zero = serde_json::to_string(&zero).unwrap();
+        let off_grid = serde_json::to_string(&dpi(1525)).unwrap();
+        let left_click = r#"{"buttons":{"0x0050":{"type":"keys","keys":["KEY_A"]}}}"#;
+        let bad_key = r#"{"buttons":{"0x0053":{"type":"keys","keys":["KEY_NOPE"]}}}"#;
+        let r = |id: &str, json: &str| f.api.set_settings(id, json);
+        assert!(matches!(r(ID, "{dpi"), Err(ApiError::BadJson(_))));
+        assert!(matches!(r(ID, r#"{"dpii":1}"#), Err(ApiError::BadJson(_))));
+        assert!(matches!(r("nope", &zero), Err(ApiError::UnknownDevice(_))));
+        assert!(matches!(r(ID, &zero), Err(ApiError::Invalid(_))));
+        assert!(matches!(r(ID, &off_grid), Err(ApiError::Invalid(_))));
+        assert!(matches!(r(ID, left_click), Err(ApiError::Invalid(_))));
+        assert!(matches!(r(ID, bad_key), Err(ApiError::Invalid(_))));
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+    }
+
+    /// The device was not seen since startup (or `dpi::supported` failed).
+    fn without_range(f: &Fixture) {
+        lock(&f.api.state).live.get_mut(ID).unwrap().caps = None;
+    }
+
+    #[test]
+    fn set_settings_rejects_dpi_without_range() {
+        let f = fixture("no_range", false, false);
+        without_range(&f);
+        let before = fs::read(&f.path).unwrap();
+        for value in [0, 1600, u16::MAX] {
+            let json = serde_json::to_string(&dpi(value)).unwrap();
+            let r = f.api.set_settings(ID, &json);
+            assert!(matches!(r, Err(ApiError::Invalid(_))), "{value}: {r:?}");
+        }
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+    }
+
+    /// Caps are known but `dpi::supported` failed at bring-up.
+    fn without_dpi_range(f: &Fixture) {
+        lock(&f.api.state)
+            .live
+            .get_mut(ID)
+            .unwrap()
+            .caps
+            .as_mut()
+            .unwrap()
+            .dpi_range = None;
+    }
+
+    #[test]
+    fn set_settings_rejects_dpi_with_caps_but_no_range() {
+        let f = fixture("caps_no_range", false, false);
+        without_dpi_range(&f);
+        let before = fs::read(&f.path).unwrap();
+        let r = f.api.set_settings(ID, r#"{"dpi":1600}"#);
+        assert!(
+            matches!(&r, Err(ApiError::Invalid(m)) if m.contains("unknown")),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        // Same DPI and fields that never reach the range are still fine.
+        assert_eq!(f.api.set_settings(ID, r#"{"dpi":1000}"#), Ok(()));
+        let ss = r#"{"smartshift":{"enabled":true,"threshold":10}}"#;
+        assert_eq!(f.api.set_settings(ID, ss), Ok(()));
+        let key = r#"{"buttons":{"0x0053":{"type":"keys","keys":["KEY_A"]}}}"#;
+        assert_eq!(f.api.set_settings(ID, key), Ok(()));
+    }
+
+    #[test]
+    fn set_settings_rejects_dpi_actions_without_range() {
+        let f = fixture("dpi_actions", false, false);
+        without_dpi_range(&f);
+        let before = fs::read(&f.path).unwrap();
+        let dpi_button = r#"{"buttons":{"0x0053":{"type":"dpi","dpi":1600}}}"#;
+        let cycle = r#"{"buttons":{"0x0053":{"type":"dpi_cycle","values":[800,1600]}}}"#;
+        let in_gesture =
+            r#"{"buttons":{"0x00C3":{"type":"gestures","up":{"type":"dpi","dpi":800}}}}"#;
+        let in_sequence = r#"{"buttons":{"0x0053":{"type":"sequence","steps":[{"action":{"type":"dpi_cycle","values":[800]}}]}}}"#;
+        let in_thumb = r#"{"thumbwheel":{"inverted":false,"left":{"type":"dpi","dpi":800}}}"#;
+        for json in [dpi_button, cycle, in_gesture, in_sequence, in_thumb] {
+            let r = f.api.set_settings(ID, json);
+            assert!(
+                matches!(&r, Err(ApiError::Invalid(m)) if m.contains("unknown")),
+                "{json}: {r:?}"
+            );
+        }
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn set_settings_allows_same_dpi_without_range() {
+        let f = fixture("same_dpi", false, false);
+        without_range(&f);
+        let mut wanted = initial_settings();
+        wanted.smartshift = Some(SmartShiftCfg {
+            enabled: true,
+            threshold: 10,
+        });
+        let json = serde_json::to_string(&wanted).unwrap();
+        assert_eq!(f.api.set_settings(ID, &json), Ok(()));
+        assert_eq!(saved(&f.path), wanted);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn set_settings_read_only_writes_nothing() {
+        let f = fixture("read_only", false, true);
+        let before = fs::read(&f.path).unwrap();
+        let json = serde_json::to_string(&dpi(1600)).unwrap();
+        assert!(matches!(
+            f.api.set_settings(ID, &json),
+            Err(ApiError::Io(_))
+        ));
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(view.settings, initial_settings());
+        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn set_settings_saves_offline_device() {
+        let f = fixture("offline", false, false);
+        let json = serde_json::to_string(&dpi(1600)).unwrap();
+        assert_eq!(f.api.set_settings(ID, &json), Ok(()));
+        assert_eq!(saved(&f.path), dpi(1600));
+        let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(view.settings, dpi(1600));
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn set_settings_online_sends_apply() {
+        let f = fixture("online", true, false);
+        let json = serde_json::to_string(&dpi(1600)).unwrap();
+        assert_eq!(f.api.set_settings(ID, &json), Ok(()));
+        assert_eq!(saved(&f.path), dpi(1600));
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+        let first = f.worker.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(first, WorkerMsg::Apply { index: 1 }));
+        assert!(f.worker.try_recv().is_err(), "exactly one message");
+    }
+
+    #[test]
+    fn set_settings_reports_a_gone_worker_but_keeps_config() {
+        let f = fixture("gone_worker", true, false);
+        let Fixture {
+            api, path, worker, ..
+        } = f;
+        drop(worker);
+        let json = serde_json::to_string(&dpi(1600)).unwrap();
+        assert!(matches!(api.set_settings(ID, &json), Err(ApiError::Io(_))));
+        assert_eq!(saved(&path), dpi(1600));
+    }
+
+    #[test]
+    fn device_view_has_caps() {
+        let f = fixture("caps", false, false);
+        let json: serde_json::Value = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(
+            json["caps"]["dpi"],
+            serde_json::json!({"min": 200, "max": 8000, "step": 50})
+        );
+        let controls = json["caps"]["controls"].as_array().unwrap();
+        assert_eq!(controls.len(), 8);
+        let back = controls.iter().find(|c| c["cid"] == 0x0053).unwrap();
+        assert_eq!(back["divertable"], true);
+        assert_eq!(back["virtual"], false);
+        let left = controls.iter().find(|c| c["cid"] == 0x0050).unwrap();
+        assert_eq!(left["divertable"], false);
+        assert_eq!(json["caps"]["thumb_wheel"], true);
+        assert_eq!(json["caps"]["hosts"], 3);
+        assert_eq!(json["gesture_threshold"], 50);
+        let gesture = controls.iter().find(|c| c["cid"] == 0x00C3).unwrap();
+        assert_eq!(gesture["raw_xy"], true);
+
+        without_range(&f);
+        let json: serde_json::Value = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert!(json.as_object().unwrap().contains_key("caps"));
+        assert!(json["caps"].is_null());
+        lock(&f.api.state).live.remove(ID);
+        let json: serde_json::Value = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert!(json["caps"].is_null());
+    }
+
+    #[test]
+    fn set_gesture_threshold_saves_and_rejects_out_of_range() {
+        let f = fixture("threshold", true, false);
+        assert_eq!(f.api.set_gesture_threshold(ID, 80), Ok(()));
+        let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
+        assert_eq!(view.gesture_threshold, 80);
+        match hidra_config::load(&f.path) {
+            LoadOutcome::Loaded(c) => assert_eq!(c.devices[ID].gesture_threshold, Some(80)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+        let first = f.worker.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(first, WorkerMsg::Apply { index: 1 }));
+
+        let before = fs::read(&f.path).unwrap();
+        for bad in [5, 9, 501, 600] {
+            let r = f.api.set_gesture_threshold(ID, bad);
+            assert!(
+                matches!(&r, Err(ApiError::Invalid(m)) if m.contains("10..=500")),
+                "{bad}: {r:?}"
+            );
+        }
+        let r = f.api.set_gesture_threshold("nope", 80);
+        assert!(matches!(r, Err(ApiError::UnknownDevice(_))), "{r:?}");
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert_eq!(f.changes.load(Ordering::SeqCst), 1);
+        assert!(f.worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn set_gesture_threshold_read_only_writes_nothing() {
+        let f = fixture("threshold_ro", false, true);
+        let before = fs::read(&f.path).unwrap();
+        assert!(matches!(
+            f.api.set_gesture_threshold(ID, 80),
+            Err(ApiError::Io(_))
+        ));
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+    }
+
+    /// Calls the served API through a real bus: introspection, `ListDevices`, a
+    /// D-Bus error name, the `DeviceChanged` signal, and a second instance refused.
+    #[test]
+    #[ignore = "needs a session bus: dbus-run-session -- cargo test -p hidra-daemon -- --ignored"]
+    fn bus_roundtrip() {
+        let f = fixture("bus", false, false);
+        seed(
+            &f,
+            Settings {
+                smartshift: smartshift(10),
+                ..initial_settings()
+            },
+        );
+        let client = Connection::session().unwrap();
+        let proxy = zbus::blocking::Proxy::new(&client, BUS_NAME, OBJECT_PATH, INTERFACE).unwrap();
+        // Asks as soon as the name appears, while `on_owned` still runs.
+        let early = proxy.clone();
+        let first_answer = thread::spawn(move || {
+            loop {
+                match early.call::<_, _, Vec<String>>("ListProblems", &()) {
+                    Ok(problems) => return problems,
+                    Err(_) => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+        let _server = serve(&f.api.state, BUS_NAME, |state| {
+            thread::sleep(Duration::from_millis(100));
+            state.input_no_access = true;
+        })
+        .unwrap();
+        let problems = first_answer.join().unwrap();
+        assert!(problems.contains(&"input-no-access".to_string()));
+
+        let xml = proxy.introspect().unwrap();
+        assert!(xml.contains(r#"<signal name="DeviceChanged">"#), "{xml}");
+
+        let json: String = proxy.call("ListDevices", &()).unwrap();
+        let views: Vec<DeviceView> = serde_json::from_str(&json).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, ID);
+
+        match proxy.call::<_, _, ()>("SetSettings", &(ID, "{")) {
+            Err(zbus::Error::MethodError(name, _, _)) => {
+                assert_eq!(
+                    name.as_str(),
+                    "io.github.giorgiomedico.Hidra1.Error.BadJson"
+                );
+            }
+            other => panic!("expected a BadJson method error, got {other:?}"),
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let mut signals = proxy.receive_signal("DeviceChanged").unwrap();
+        thread::spawn(move || {
+            let msg = signals.next().unwrap();
+            tx.send(msg.body().deserialize::<String>().unwrap())
+                .unwrap();
+        });
+        // A partial call: `smartshift` must survive.
+        proxy
+            .call::<_, _, ()>("SetSettings", &(ID, r#"{"dpi":1600}"#))
+            .unwrap();
+        let signal_wait = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(signal_wait).unwrap(), ID);
+        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        let view: DeviceView = serde_json::from_str(&json).unwrap();
+        assert_eq!(view.settings.dpi, Some(1600));
+        assert_eq!(view.settings.smartshift, smartshift(10));
+
+        let second = serve(&f.api.state, BUS_NAME, |_| panic!("the name is not ours"));
+        assert!(matches!(second, Err(zbus::Error::NameTaken)), "{second:?}");
+    }
+}

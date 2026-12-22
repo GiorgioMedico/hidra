@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in Hidra does not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please search the existing issues first.
+        Do not post serial numbers or other personal data.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Say what you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: For example "MX Master 3S", and whether it is connected by receiver or Bluetooth.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and desktop
+      description: For example "Ubuntu 26.04, GNOME".
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Hidra version
+      description: Optional. If you use a terminal, run `hidra --version`.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Service log (optional)
+      description: |
+        Only if you are comfortable with a terminal. Run `journalctl --user -u hidrad -n 50 --no-pager` and paste the result.
+        Remove anything personal first.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Screenshots are welcome.

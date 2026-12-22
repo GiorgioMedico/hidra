@@ -1,0 +1,27 @@
+[package]
+name = "hidra-daemon"
+description = "hidrad: Hidra background service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "hidrad"
+path = "src/main.rs"
+
+[dependencies]
+hidpp = { path = "../hidpp" }
+hidra-config = { path = "../hidra-config" }
+evdev = "0.13"
+serde_json = "1"
+signal-hook = "0.4"
+zbus = "5"
+
+[dev-dependencies]
+hidpp = { path = "../hidpp", features = ["mock"] }
+toml = "0.9"

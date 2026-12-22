@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.giorgiomedico.Hidra.Daemon
+Exec=/usr/bin/hidrad
+SystemdService=hidrad.service

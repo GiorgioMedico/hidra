@@ -1,0 +1,84 @@
+# The one file list of the .deb, the .rpm and the Arch package. build.sh sets the variables.
+name: hidra
+version: ${VERSION}
+release: 1
+arch: amd64
+section: utils
+maintainer: Giorgio Medico <GiorgioMedico@users.noreply.github.com>
+homepage: https://github.com/GiorgioMedico/hidra
+license: GPL-3.0-or-later
+description: |
+  Configure Logitech mice
+  Hidra shows a picture of your mouse: click a button on it and choose what it does.
+  It also sets the pointer speed and the wheel, and shows the battery level.
+  Hidra is not affiliated with Logitech.
+umask: 0o022
+
+contents:
+  - { src: "${BIN_DIR}/hidra", dst: /usr/bin/hidra, expand: true, file_info: { mode: 0755 } }
+  - { src: "${BIN_DIR}/hidrad", dst: /usr/bin/hidrad, expand: true, file_info: { mode: 0755 } }
+  - { src: "${BIN_DIR}/hidra-tray", dst: /usr/bin/hidra-tray, expand: true, file_info: { mode: 0755 } }
+  - { src: "${BIN_DIR}/hidractl", dst: /usr/bin/hidractl, expand: true, file_info: { mode: 0755 } }
+  - { src: packaging/systemd/hidrad.service, dst: /usr/lib/systemd/user/hidrad.service }
+  - { src: packaging/systemd/hidra-tray.service, dst: /usr/lib/systemd/user/hidra-tray.service }
+  - { src: packaging/dbus/io.github.giorgiomedico.Hidra.Daemon.service, dst: /usr/share/dbus-1/services/io.github.giorgiomedico.Hidra.Daemon.service }
+  - { src: data/udev/70-hidra.rules, dst: /usr/lib/udev/rules.d/70-hidra.rules }
+  - { src: data/io.github.giorgiomedico.Hidra.desktop, dst: /usr/share/applications/io.github.giorgiomedico.Hidra.desktop }
+  - { src: data/io.github.giorgiomedico.Hidra.metainfo.xml, dst: /usr/share/metainfo/io.github.giorgiomedico.Hidra.metainfo.xml }
+  - { src: data/icons/io.github.giorgiomedico.Hidra.svg, dst: /usr/share/icons/hicolor/scalable/apps/io.github.giorgiomedico.Hidra.svg }
+  - { src: data/icons/io.github.giorgiomedico.Hidra-symbolic.svg, dst: /usr/share/icons/hicolor/symbolic/apps/io.github.giorgiomedico.Hidra-symbolic.svg }
+  # The folders are named too, so that rpm removes them.
+  - { dst: /usr/share/hidra, type: dir }
+  - { src: devices, dst: /usr/share/hidra/devices, type: tree }
+  - { src: "${BIN_DIR}/copyright", dst: /usr/share/doc/hidra/copyright, expand: true, packager: deb }
+  - { src: "${BIN_DIR}/THIRD-PARTY-NOTICES", dst: /usr/share/doc/hidra/THIRD-PARTY-NOTICES, expand: true, packager: deb }
+  - { dst: /usr/share/licenses/hidra, type: dir, packager: rpm }
+  - { src: LICENSE, dst: /usr/share/licenses/hidra/LICENSE, packager: rpm }
+  - { src: "${BIN_DIR}/THIRD-PARTY-NOTICES", dst: /usr/share/licenses/hidra/THIRD-PARTY-NOTICES, expand: true, packager: rpm }
+  - { src: LICENSE, dst: /usr/share/licenses/hidra/LICENSE, packager: archlinux }
+  - { src: "${BIN_DIR}/THIRD-PARTY-NOTICES", dst: /usr/share/licenses/hidra/THIRD-PARTY-NOTICES, expand: true, packager: archlinux }
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh
+archlinux:
+  packager: Giorgio Medico <GiorgioMedico@users.noreply.github.com>
+  scripts:
+    postupgrade: packaging/scripts/postinstall.sh
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC})
+      - libgcc-s1
+      - libgtk-4-1 (>= 4.12)
+      - libadwaita-1-0 (>= 1.5)
+      - libgdk-pixbuf-2.0-0
+      - librsvg2-common
+    # Not recommended: it would bring GNOME Shell to other desktops.
+    suggests:
+      - gnome-shell-extension-appindicator
+  rpm:
+    # Fedora and openSUSE name the packages differently: libraries by soname, which has no
+    # minor version. A distribution with this glibc has a GTK and a libadwaita new enough.
+    depends:
+      - glibc >= ${GLIBC}
+      - libgcc_s.so.1()(64bit)
+      - libgtk-4.so.1()(64bit)
+      - libadwaita-1.so.0()(64bit)
+      - libgdk_pixbuf-2.0.so.0()(64bit)
+      # Loads the SVG pictures. On openSUSE nothing else asks for it.
+      - glycin-loaders
+    recommends:
+      - (gnome-shell-extension-appindicator if gnome-shell)
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - gtk4
+      - libadwaita
+      - gdk-pixbuf2
+      - librsvg
+    suggests:
+      - "gnome-shell-extension-appindicator: top bar icon on GNOME"

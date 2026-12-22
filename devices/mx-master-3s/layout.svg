@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hidra: MX Master 3S illustration, drawn from scratch. GPL-3.0-or-later.
+     Seen from above, front at the top, thumb side on the left. Fixed colours: it is
+     readable on both the light and the dark window. Hotspots are in device.toml. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 720" width="560" height="720">
+  <defs>
+    <linearGradient id="shell" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0" stop-color="#5a5d63"/>
+      <stop offset="0.35" stop-color="#4a4d53"/>
+      <stop offset="0.75" stop-color="#3a3c42"/>
+      <stop offset="1" stop-color="#26282c"/>
+    </linearGradient>
+    <radialGradient id="palm" cx="0.4" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#7b7f87" stop-opacity="0.5"/>
+      <stop offset="0.6" stop-color="#5a5d63" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#5a5d63" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#3c3e44"/>
+      <stop offset="0.55" stop-color="#2d2f33"/>
+      <stop offset="1" stop-color="#1b1c1f"/>
+    </linearGradient>
+    <linearGradient id="btnL" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0" stop-color="#6b6e76"/>
+      <stop offset="1" stop-color="#484b51"/>
+    </linearGradient>
+    <linearGradient id="btnR" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0" stop-color="#565960"/>
+      <stop offset="1" stop-color="#303237"/>
+    </linearGradient>
+    <linearGradient id="metalV" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6d7076"/>
+      <stop offset="0.45" stop-color="#e4e6ea"/>
+      <stop offset="1" stop-color="#7a7d83"/>
+    </linearGradient>
+    <linearGradient id="metalH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8c8f95"/>
+      <stop offset="0.4" stop-color="#e4e6ea"/>
+      <stop offset="1" stop-color="#6d7076"/>
+    </linearGradient>
+    <linearGradient id="key" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#74777f"/>
+      <stop offset="1" stop-color="#4b4e54"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.3" stop-color="#000" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <ellipse cx="290" cy="395" rx="262" ry="322" fill="url(#shadow)"/>
+
+  <!-- Thumb rest -->
+  <path fill="url(#wing)" d="M196 168C168 214 146 262 124 318C98 376 62 420 56 484C50 552 92 612 160 642C214 664 262 640 270 560L262 220Z"/>
+  <path fill="none" stroke="#6a6d74" stroke-width="2" stroke-opacity="0.7" d="M124 318C98 376 62 420 56 484C50 552 92 612 160 642"/>
+
+  <!-- Shell -->
+  <path fill="url(#shell)" d="M214 66C270 34 372 36 424 74C466 106 486 190 494 290C502 400 486 520 436 606C402 662 346 688 292 684C226 678 186 634 180 560C174 490 206 430 206 350C206 260 178 190 188 112C191 90 200 74 214 66Z"/>
+  <path fill="url(#palm)" d="M206 300C300 330 400 326 494 290C502 400 486 520 436 606C402 662 346 688 292 684C226 678 186 634 180 560C174 490 206 430 206 350Z"/>
+
+  <!-- Main buttons -->
+  <path fill="url(#btnL)" d="M214 66C240 51 274 44 308 43L308 84C296 88 290 96 290 108L290 244C290 262 298 270 306 272L306 312C270 312 236 306 206 296C204 236 180 180 188 112C191 90 200 74 214 66Z"/>
+  <path fill="url(#btnR)" d="M316 43C356 43 396 53 424 74C464 105 484 184 493 282C440 304 378 313 318 312L318 272C328 270 336 262 336 244L336 108C336 96 328 88 316 84Z"/>
+  <path fill="none" stroke="#a9adb5" stroke-opacity="0.55" stroke-width="2" d="M198 92C204 80 212 70 222 64C248 50 278 45 306 44M318 44C354 45 392 54 420 74"/>
+  <path fill="none" stroke="#17181a" stroke-width="3" d="M206 297C300 322 400 320 493 284"/>
+
+  <!-- Wheel -->
+  <rect x="290" y="86" width="46" height="184" rx="22" fill="#141517"/>
+  <rect x="297" y="104" width="32" height="118" rx="14" fill="url(#metalV)"/>
+  <path stroke="#4a4d52" stroke-width="2" stroke-opacity="0.75" d="M299 116H327M298 125H328M298 134H328M298 143H328M298 152H328M298 161H328M298 170H328M298 179H328M298 188H328M298 197H328M298 206H328"/>
+  <!-- Wheel mode button -->
+  <rect x="299" y="232" width="28" height="30" rx="9" fill="url(#key)"/>
+
+  <!-- Thumb wheel -->
+  <g transform="rotate(-76 178 330)">
+    <rect x="122" y="312" width="112" height="36" rx="17" fill="#141517"/>
+    <rect x="130" y="317" width="96" height="26" rx="12" fill="url(#metalH)"/>
+    <path stroke="#4a4d52" stroke-width="2" stroke-opacity="0.75" d="M142 318V342M151 318V342M160 318V342M169 318V342M178 318V342M187 318V342M196 318V342M205 318V342M214 318V342"/>
+  </g>
+
+  <!-- Side buttons: forward, back -->
+  <path fill="url(#key)" stroke="#17181a" stroke-width="3" d="M150 402C162 398 176 400 184 406C182 424 178 440 172 456C160 458 146 454 138 448C140 432 144 416 150 402Z"/>
+  <path fill="url(#key)" stroke="#17181a" stroke-width="3" d="M136 456C146 462 160 466 170 464C166 482 164 500 164 518C152 520 138 516 130 508C130 490 132 472 136 456Z"/>
+
+  <!-- Gesture button on the thumb rest -->
+  <path fill="#3f4147" stroke="#6a6d74" stroke-width="2" d="M100 440C110 444 116 452 114 464C110 492 110 516 114 540C116 552 106 558 96 552C82 540 74 516 76 490C78 468 86 448 100 440Z"/>
+  <path fill="#7f838b" d="M92 490h6v6h-6zM92 502h6v6h-6zM92 478h6v6h-6z"/>
+</svg>

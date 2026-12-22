@@ -1,0 +1,17 @@
+//! HID++ protocol library for Logitech mice on Linux.
+
+mod channel;
+pub mod device;
+pub mod discover;
+mod error;
+pub mod events;
+pub mod features;
+pub mod receiver;
+mod report;
+pub mod trace;
+
+pub use channel::{Channel, DEFAULT_TIMEOUT};
+pub use error::{Error, Result};
+pub use report::Report;
+#[cfg(any(test, feature = "mock"))]
+pub use trace::MockLink;

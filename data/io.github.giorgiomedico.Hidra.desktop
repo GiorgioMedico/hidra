@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Hidra
+Name[de]=Hidra
+Name[es]=Hidra
+Name[fr]=Hidra
+Name[it]=Hidra
+Comment=Configure Logitech mice
+Comment[de]=Logitech-Mäuse einrichten
+Comment[es]=Configura los ratones Logitech
+Comment[fr]=Configurer les souris Logitech
+Comment[it]=Configura i mouse Logitech
+Exec=hidra
+Icon=io.github.giorgiomedico.Hidra
+Terminal=false
+Categories=Settings;HardwareSettings;

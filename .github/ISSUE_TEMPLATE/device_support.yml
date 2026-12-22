@@ -1,0 +1,49 @@
+name: Device support
+description: Ask for a Logitech device to be supported.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Support is added by people who own the device, because it has to be tested on the real hardware.
+        Do not post serial numbers or other personal data.
+  - type: input
+    id: device
+    attributes:
+      label: Device name
+      description: The full name, for example "MX Anywhere 3S".
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: How do you connect it?
+      multiple: true
+      options:
+        - Logitech receiver
+        - Bluetooth
+        - Cable
+    validations:
+      required: true
+  - type: dropdown
+    id: help
+    attributes:
+      label: Can you test changes on this device?
+      options:
+        - "Yes"
+        - "No"
+    validations:
+      required: true
+  - type: textarea
+    id: features
+    attributes:
+      label: What do you want to control?
+      description: For example DPI, buttons, scroll wheel, battery.
+  - type: textarea
+    id: output
+    attributes:
+      label: Device information (optional)
+      description: |
+        Only if you are comfortable with a terminal. Run `hidractl list` and `hidractl features` and paste the result.
+        Remove serial numbers first.
+      render: text

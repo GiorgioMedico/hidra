@@ -1,0 +1,200 @@
+# The Hidra service: technical reference
+
+For developers and for scripting. To use Hidra you do not need anything on this page: the app is meant to do all of it for you.
+
+`hidrad` is the background service that talks to the mouse. The app talks to `hidrad` over D-Bus. `hidractl` is a command-line tool for diagnostics.
+
+## What the packages install
+
+| file | what it is |
+|---|---|
+| `/usr/bin/hidra`, `hidrad`, `hidra-tray`, `hidractl` | the app, the service, the top bar icon, the diagnostics tool |
+| `/usr/lib/systemd/user/hidrad.service`, `hidra-tray.service` | user units, from `packaging/systemd/` |
+| `/usr/share/dbus-1/services/io.github.giorgiomedico.Hidra.Daemon.service` | starts `hidrad.service` when a program calls the service |
+| `/usr/lib/udev/rules.d/70-hidra.rules` | access to the receiver and to `/dev/uinput` for the user at the computer |
+| `/usr/share/hidra/devices/` | device descriptions and pictures |
+| `THIRD-PARTY-NOTICES`, in `/usr/share/doc/hidra/` or `/usr/share/licenses/hidra/` | licences of the libraries compiled into the programs, made by `packaging/third-party.py` |
+
+The package enables nothing. Opening the app starts both units if they are not running. "Start Hidra at login" in the main menu enables or disables both (as `systemctl --user enable hidrad hidra-tray` does), and writes or deletes `~/.config/autostart/io.github.giorgiomedico.Hidra.Login.desktop`; what it shows is the state of `hidrad.service`. `hidra`, `hidrad`, `hidra-tray` and `hidractl` print their version with `--version`.
+
+Both units belong to `graphical-session.target`: they start after the desktop, with its language and its rights on the devices, and stop with it. GNOME and KDE Plasma (started by systemd, its default) reach that target. On a desktop that does not, the autostart file starts the units, if `hidrad.service` is still enabled. A plain window manager that does not read autostart files either (i3, for example) starts nothing at login: the units start when the app is opened, or from that session's own startup file with `systemctl --user start hidrad hidra-tray`.
+
+Files of an installation from source win over the packaged ones. Before you install a package, delete them:
+
+```
+systemctl --user disable --now hidrad hidra-tray
+rm -f ~/.config/systemd/user/hidrad.service ~/.config/systemd/user/hidra-tray.service ~/.config/autostart/io.github.giorgiomedico.Hidra.Tray.desktop
+sudo rm -f /etc/udev/rules.d/70-hidra.rules
+cargo uninstall hidra-daemon hidra-tray
+```
+
+### Building the packages
+
+`packaging/build.sh` makes the three packages in `dist/` (it needs [nfpm](https://nfpm.goreleaser.com)); `packaging/test-install.sh` installs, checks and removes one in a clean container. After a change to `packaging/scripts/`, run `packaging/test-scripts.sh --write` and then `packaging/test-scripts.sh`. A `v*` tag runs all of this on GitHub (`.github/workflows/release.yml`) and leaves a draft release.
+
+## Permissions
+
+`hidractl` needs read/write access to the receiver's `/dev/hidrawN`. Grant it with the udev rule in `data/udev/70-hidra.rules`, which tags Logitech (vendor `046d`) hidraw nodes with `uaccess`; Solaar's udev rules already do this. The rule covers every Logitech device with a hidraw node, keyboards too, and gives access to all programs of the user at the computer, as Solaar's does. It does not cover a mouse connected by Bluetooth, which Hidra does not support yet. From source, install it as `/etc/udev/rules.d/70-hidra.rules`, then reload with `sudo udevadm control --reload && sudo udevadm trigger`, and replug the receiver.
+
+## Running the service from source
+
+1. Install the udev rule:
+
+   ```
+   sudo cp data/udev/70-hidra.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+   ```
+
+2. Install the daemon:
+
+   ```
+   cargo install --path crates/hidra-daemon
+   ```
+
+3. Install and start the user unit:
+
+   ```
+   mkdir -p ~/.config/systemd/user
+   cp data/systemd/hidrad.service ~/.config/systemd/user/
+   systemctl --user enable --now hidrad
+   ```
+
+4. Check that the daemon answers on D-Bus:
+
+   ```
+   busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 ListDevices
+   ```
+
+`SetSettings(id, json)` takes a partial `Settings` JSON and merges it over the saved settings: fields you send replace the saved ones; fields you leave out are kept; `buttons` merge per control; send `{"type":"default"}` to unbind a control. It saves the result and returns; the daemon applies it to the device afterwards, and anything that could not be applied shows in the device's `errors` with a `DeviceChanged` signal. For example, `busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetSettings ss <id> '{"dpi":1600}'` changes only the DPI.
+
+`ListDevices` and `GetDevice` return one JSON `DeviceView` per device: `id`, `name`, `online`, `battery`, `settings`, `errors`, and two fields for apps:
+
+- `caps`: what the device can do, read when `hidrad` last brought it up, or `null` if it has not been seen since `hidrad` started (then do not send settings the daemon would reject). It has `dpi` (`{"min","max","step"}` or `{"list":[...]}`, `null` if unreadable), `controls` (a list of `{"cid","divertable","raw_xy","virtual"}`), `thumb_wheel` and `hosts` (`null` if unknown).
+- `gesture_threshold`: the effective gesture distance in raw movement units (50 when not set in the config).
+
+`SetGestureThreshold(id, value)` (`s`, `q`) saves `gesture_threshold` for the device (10 to 500; anything else is rejected with `Invalid`), applies it and emits `DeviceChanged`. For example, `busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetGestureThreshold sq <id> 80`.
+
+`ListProblems` returns a list of codes (`as`) for what keeps the devices from working, empty when all is well. The app shows them in plain words; there is no signal, so ask again when it matters. The two access codes mean that the udev rule is missing or not active yet.
+
+| code | meaning |
+|---|---|
+| `receiver-no-access` | a Logitech receiver or device is there, but hidrad has no permission to open it |
+| `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every 3 s, and the buttons work as soon as it has access |
+| `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |
+
+> **Warning:** do not run logid or Solaar at the same time as hidrad. They fight over the same device settings, and the mouse ends up with whichever one wrote last.
+
+> **Note:** hidrad rewrites `~/.config/hidra/config.toml` whenever it saves, and comments are not kept. Stop hidrad before editing the file by hand, or the next save overwrites your edit.
+
+## Running the app from source
+
+With `hidrad` running, from the root of the repository (packages to install first: see [CONTRIBUTING.md](../CONTRIBUTING.md)):
+
+```
+HIDRA_DEVICES_DIR=$PWD/devices cargo run --release -p hidra-gui
+```
+
+## Top bar icon
+
+`hidra-tray` is a small program (no GTK, about 6 MB of memory, no polling) that puts the Hidra logo in the top bar with the battery percentage of the lowest connected device beside it, and a menu with one line per device. It only reads from `hidrad`; it never changes a setting. It needs a StatusNotifierItem host: on Ubuntu this is the AppIndicator extension that is on by default; on other GNOME installs add the AppIndicator extension; KDE Plasma and most other desktops have it built in.
+
+The packages install it and its unit. From source:
+
+```
+cargo install --path crates/hidra-tray
+sed 's|/usr/bin|%h/.cargo/bin|' packaging/systemd/hidra-tray.service > ~/.config/systemd/user/hidra-tray.service
+mkdir -p ~/.local/share/icons/hicolor/symbolic/apps
+cp data/icons/io.github.giorgiomedico.Hidra-symbolic.svg ~/.local/share/icons/hicolor/symbolic/apps/
+systemctl --user daemon-reload
+systemctl --user enable --now hidra-tray
+```
+
+The copied file is the logo; to run from the source tree without it, set `HIDRA_ICONS_DIR` to the absolute path of `data/icons`. If the host is not there yet, or `hidrad` is not running, it waits and shows up by itself. "Open Hidra" starts the app, or brings its window to the front if it is already open; it looks for `hidra` next to `hidra-tray` first, then in `PATH`.
+
+## Languages
+
+The app, the top bar icon and the low-battery notification follow the session's language, or the one chosen in the app's main menu (saved in `~/.config/hidra/language`); without a translation they are in English. To add a language, copy `crates/hidra-config/lang/it.toml` to `lang/<code>.toml`, translate the right-hand side, and add its line to `CATALOGUES` in `crates/hidra-config/src/lang.rs`; the tests name every text that is missing.
+
+## Buttons and gestures
+
+hidrad can bind actions to the mouse buttons, the gesture button and the thumb wheel. This replaces logid; stop logid and quit Solaar first, or both programs act on the same press (hidrad warns at start if it sees them running).
+
+### Configuration
+
+Bindings live in `~/.config/hidra/config.toml`, per device, under `default.buttons` (key: the control id as `"0x00C3"`) and `default.thumbwheel`. Key names are evdev names (`KEY_LEFTCTRL`, `KEY_PLAYPAUSE`, `BTN_MIDDLE`), the same ones `logid.cfg` uses. An example (full file: `tests/fixtures/example-config.toml`):
+
+```toml
+[devices.12345678.default.thumbwheel]
+inverted = false
+interval = 2
+left = { type = "keys", keys = ["KEY_VOLUMEDOWN"] }
+right = { type = "keys", keys = ["KEY_VOLUMEUP"] }
+
+[devices.12345678.default.buttons."0x00C4"]
+type = "keys"
+keys = ["KEY_PLAYPAUSE"]
+
+[devices.12345678.default.buttons."0x00C3"]
+type = "gestures"
+none = { type = "keys", keys = ["KEY_LEFTMETA"] }
+up = { type = "keys", keys = ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_T"] }
+down = { type = "keys", keys = ["KEY_LEFTMETA", "KEY_D"] }
+left = { type = "keys", keys = ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_LEFT"] }
+right = { type = "keys", keys = ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_RIGHT"] }
+```
+
+On the MX Master 3S the bindable controls are `0x0052` middle, `0x0053` back, `0x0056` forward, `0x00C3` gesture button and `0x00C4` wheel-mode button. `interval` is how many thumb wheel steps make one action. A thumb wheel with neither `left` nor `right` bound is not diverted and scrolls natively (`{ inverted = true }` just inverts it). `gesture_threshold` (per device, next to `default`; default 50 raw movement units) sets how far the mouse must move while the gesture button is held to count as a swipe.
+
+### Actions
+
+Each binding has a `type`:
+
+| type | fields | what it does |
+|---|---|---|
+| `default` | none | factory behaviour (also unbinds, see below) |
+| `keys` | `keys` | presses the keys, holds them while the button is held |
+| `command` | `command` | runs `sh -c`, detached |
+| `scroll` | `vertical`, `horizontal` | scrolls that many notches (positive is up/right) |
+| `dpi` | `dpi` | sets the DPI |
+| `dpi_cycle` | `values` | next value above the current DPI, wrapping |
+| `smartshift_toggle` | none | switches SmartShift between ratchet and free spin |
+| `host` | `host` | switches to Easy-Switch host 1, 2 or 3 |
+| `sequence` | `steps` (each `delay_ms`, `action`) | runs the steps in order |
+| `gestures` | `preset`, `none`, `up`, `down`, `left`, `right` | swipe actions, see below |
+| `pan` | none | moving the mouse while the button is held scrolls |
+| `zoom` | none | moving the mouse up/down while the button is held zooms (Ctrl + scroll) |
+
+`gestures`, `pan` and `zoom` need a control that reports raw movement (all the bindable ones on the MX Master 3S do). `none` is the action for a click without a swipe. A `preset` fills the directions you leave out, so a preset with one direction set is a customised preset:
+
+| preset | click | up | down | left | right |
+|---|---|---|---|---|---|
+| `media` | `KEY_PLAYPAUSE` | `KEY_VOLUMEUP` | `KEY_VOLUMEDOWN` | `KEY_PREVIOUSSONG` | `KEY_NEXTSONG` |
+| `desktop_nav` | `KEY_LEFTMETA` | `KEY_LEFTMETA` | `KEY_LEFTMETA`+`KEY_D` | `KEY_LEFTCTRL`+`KEY_LEFTALT`+`KEY_LEFT` | `KEY_LEFTCTRL`+`KEY_LEFTALT`+`KEY_RIGHT` |
+| `app_nav` | `KEY_LEFTALT`+`KEY_TAB` | `KEY_LEFTCTRL`+`KEY_PAGEUP` | `KEY_LEFTCTRL`+`KEY_PAGEDOWN` | `KEY_LEFTALT`+`KEY_LEFT` | `KEY_LEFTALT`+`KEY_RIGHT` |
+| `zoom` | `KEY_LEFTCTRL`+`KEY_0` | `KEY_LEFTCTRL`+`KEY_KPPLUS` | `KEY_LEFTCTRL`+`KEY_KPMINUS` | none | none |
+
+The presets use the GNOME shortcuts.
+
+### Changing bindings over D-Bus
+
+`SetSettings` merges `buttons` per control, so you can bind or unbind one button without sending the rest; send `{"type":"default"}` to unbind (the control is removed from the saved settings). Saved bindings the device cannot take (for example a hand-edited `"0x0050"`) are dropped by the next `SetSettings` and listed in `errors`, so a bad file never blocks changes. The merge rules are in "Running the service from source" above. For example:
+
+```
+busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetSettings ss <id> '{"buttons":{"0x0053":{"type":"keys","keys":["KEY_LEFTALT","KEY_LEFT"]}}}'
+```
+
+A bad binding (unknown key name, a control that cannot be diverted, gestures on a control without raw movement, `host = 9`) is skipped with a log line and listed in the device's `errors`; the rest is applied and the config file is not rewritten.
+
+### Safety
+
+- Left and right click are never diverted, and the cursor is never diverted, except for the raw movement of a gesture/pan/zoom button while it is held.
+- At every start, and every time the mouse reconnects, hidrad writes the diversion state of every divertable control, so anything left diverted by logid, Solaar or a crashed hidrad is undone.
+- SIGTERM and SIGINT (for example `systemctl --user stop hidrad`) undo the diversion of every online device before exit, within 3 s.
+- Held keys are released on button release, when the link drops, on shutdown and if the worker panics.
+- `kill -9` cannot be handled: bound buttons stay dead (the mouse still moves and clicks left and right) until hidrad starts again, which systemd does within about 2 s. A power cycle of the mouse also clears diversion.
+- Without access to `/dev/uinput`, hidrad logs one line naming it and diverts nothing, so every button keeps its factory behaviour until the access is there (it tries again every 3 s). The second line of `data/udev/70-hidra.rules` (`KERNEL=="uinput"`) grants that access, also while the kernel module is not loaded yet (`static_node`); hidrad creates a virtual device named `Hidra virtual input`.
+
+### Debugging input
+
+`HIDRA_TRACE_INPUT=1 hidrad` logs every input event with a millisecond timestamp, every resulting action and how long it took to handle. Handling over 10 ms is logged without it.
+
+Measured on an MX Master 3S: the thumb wheel reports a negative rotation when turned right, and handling a report took at most 0.3 ms in the worst case.

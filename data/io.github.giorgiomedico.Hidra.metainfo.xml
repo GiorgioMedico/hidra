@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.giorgiomedico.Hidra</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Hidra</name>
+  <summary>Configure Logitech mice</summary>
+  <summary xml:lang="de">Logitech-Mäuse einrichten</summary>
+  <summary xml:lang="es">Configura los ratones Logitech</summary>
+  <summary xml:lang="fr">Configurer les souris Logitech</summary>
+  <summary xml:lang="it">Configura i mouse Logitech</summary>
+  <developer id="io.github.giorgiomedico">
+    <name>Giorgio Medico</name>
+  </developer>
+  <description>
+    <p>Hidra shows a picture of your Logitech mouse. Click a button on it and choose what it does: shortcuts, media keys, commands, scrolling, or up to five gestures on one button. You can also set the pointer speed and the wheel, and see the battery level.</p>
+    <p xml:lang="de">Hidra zeigt ein Bild Ihrer Logitech-Maus. Klicken Sie darauf eine Taste an und wählen Sie, was sie tut: Tastenkombinationen, Medientasten, Befehle, Scrollen oder bis zu fünf Gesten auf einer Taste. Außerdem stellen Sie Zeigergeschwindigkeit und Rad ein und sehen den Akkustand.</p>
+    <p xml:lang="es">Hidra muestra una imagen de tu ratón Logitech. Haz clic en uno de sus botones y elige qué hace: atajos, teclas multimedia, comandos, desplazamiento o hasta cinco gestos en un solo botón. También puedes ajustar la velocidad del puntero y la rueda, y ver el nivel de la batería.</p>
+    <p xml:lang="fr">Hidra affiche une image de votre souris Logitech. Cliquez sur un de ses boutons et choisissez ce qu’il fait : raccourcis, touches multimédias, commandes, défilement ou jusqu’à cinq gestes sur un seul bouton. Vous pouvez aussi régler la vitesse du pointeur et la molette, et voir le niveau de la batterie.</p>
+    <p xml:lang="it">Hidra mostra un'immagine del tuo mouse Logitech. Fai clic su un suo pulsante e scegli cosa fa: scorciatoie, tasti multimediali, comandi, scorrimento o fino a cinque gesti su un solo pulsante. Puoi anche regolare la velocità del puntatore e la rotella, e vedere il livello della batteria.</p>
+    <p>Changes apply at once and are saved for you. There is no account and nothing is sent over the network.</p>
+    <p xml:lang="de">Änderungen gelten sofort und werden für Sie gespeichert. Es gibt kein Konto, und nichts wird über das Netz gesendet.</p>
+    <p xml:lang="es">Los cambios se aplican al momento y se guardan solos. No hay cuenta y no se envía nada por la red.</p>
+    <p xml:lang="fr">Les changements s’appliquent aussitôt et sont enregistrés pour vous. Il n’y a pas de compte et rien n’est envoyé sur le réseau.</p>
+    <p xml:lang="it">Le modifiche valgono subito e vengono salvate da sole. Non c'è nessun account e nulla viene inviato in rete.</p>
+    <p>Supported so far: MX Master 3S on a Logi Bolt receiver. Hidra is not affiliated with Logitech.</p>
+    <p xml:lang="de">Bisher unterstützt: MX Master 3S mit Logi-Bolt-Empfänger. Hidra steht in keiner Verbindung zu Logitech.</p>
+    <p xml:lang="es">Compatible por ahora: MX Master 3S con receptor Logi Bolt. Hidra no está afiliado a Logitech.</p>
+    <p xml:lang="fr">Pris en charge pour l’instant : MX Master 3S avec un récepteur Logi Bolt. Hidra n’est pas affilié à Logitech.</p>
+    <p xml:lang="it">Per ora è supportato l'MX Master 3S con ricevitore Logi Bolt. Hidra non è affiliato a Logitech.</p>
+  </description>
+  <launchable type="desktop-id">io.github.giorgiomedico.Hidra.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Click a button on the picture and choose what it does</caption>
+      <caption xml:lang="de">Klicken Sie auf dem Bild eine Taste an und wählen Sie, was sie tut</caption>
+      <caption xml:lang="es">Haz clic en un botón de la imagen y elige qué hace</caption>
+      <caption xml:lang="fr">Cliquez sur un bouton de l’image et choisissez ce qu’il fait</caption>
+      <caption xml:lang="it">Fai clic su un pulsante dell'immagine e scegli cosa fa</caption>
+      <image>https://raw.githubusercontent.com/GiorgioMedico/hidra/main/docs/images/buttons.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Up to five gestures on one button</caption>
+      <caption xml:lang="de">Bis zu fünf Gesten auf einer Taste</caption>
+      <caption xml:lang="es">Hasta cinco gestos en un solo botón</caption>
+      <caption xml:lang="fr">Jusqu’à cinq gestes sur un seul bouton</caption>
+      <caption xml:lang="it">Fino a cinque gesti su un solo pulsante</caption>
+      <image>https://raw.githubusercontent.com/GiorgioMedico/hidra/main/docs/images/gestures.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Pointer speed and scrolling</caption>
+      <caption xml:lang="de">Zeigergeschwindigkeit und Scrollen</caption>
+      <caption xml:lang="es">Velocidad del puntero y desplazamiento</caption>
+      <caption xml:lang="fr">Vitesse du pointeur et défilement</caption>
+      <caption xml:lang="it">Velocità del puntatore e scorrimento</caption>
+      <image>https://raw.githubusercontent.com/GiorgioMedico/hidra/main/docs/images/pointer.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/GiorgioMedico/hidra</url>
+  <url type="bugtracker">https://github.com/GiorgioMedico/hidra/issues</url>
+  <url type="vcs-browser">https://github.com/GiorgioMedico/hidra</url>
+  <provides>
+    <binary>hidra</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-22"/>
+  </releases>
+</component>

@@ -1,0 +1,465 @@
+//! Main window: state, D-Bus calls, and the "service not running" page. The home page and a
+//! device's page are in `home` and `nav`.
+
+use crate::battery::BatteryPage;
+use crate::buttons::{ButtonsPage, Callbacks, descriptor_for};
+use crate::client::Client;
+use crate::down::{self, DownPage};
+use crate::home::HomePage;
+use crate::menu::MainMenu;
+use crate::nav::DevicePage;
+use crate::panel::{Host, Panel};
+use crate::pointer::{self, PointerPage, Side};
+use crate::rows::{Kind, build_rows, read_only};
+use crate::service::Systemd;
+use crate::timing;
+use adw::glib;
+use adw::prelude::*;
+use futures_util::StreamExt;
+use gtk::gdk;
+use hidra_config::lang::{Text, load_choice, set_current, tr, txt};
+use hidra_config::{ControlRef, DeviceView};
+use std::cell::RefCell;
+use std::pin::pin;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+const UPDATES_LOST: Text = txt("Updates from the service stopped, trying again…");
+const PRESENCE_LOST: Text = txt("Lost track of the service, trying again…");
+const WINDOW_WIDTH: i32 = 1240;
+const WINDOW_HEIGHT: i32 = 800;
+/// A device page with the panel open: narrower, it would be cut.
+const WINDOW_MIN_WIDTH: i32 = 880;
+
+mod edits;
+mod language;
+mod login;
+mod reads;
+mod shared;
+mod start;
+
+use language::main_menu;
+use reads::{Page, Reads, loading_page};
+use shared::Shared;
+
+pub struct Ui {
+    shared: Rc<Shared>,
+    /// The device whose page is open; `None` on the home page.
+    selected: RefCell<Option<String>>,
+    toasts: adw::ToastOverlay,
+    root: gtk::Stack,
+    down: DownPage,
+    /// On the home page and on the "down" page.
+    menus: [Rc<MainMenu>; 2],
+    nav: adw::NavigationView,
+    home: Rc<HomePage>,
+    device: DevicePage,
+    buttons: Rc<ButtonsPage>,
+    pointer: Rc<PointerPage>,
+    battery_page: BatteryPage,
+    panel: Rc<Panel>,
+    /// The toast with an undo button, so the next one replaces it.
+    last_notice: RefCell<Option<adw::Toast>>,
+    reads: RefCell<Reads>,
+    /// The next try after a failed read of the list; at most one.
+    retry: RefCell<Option<glib::SourceId>>,
+    /// The next look at the problems shown; at most one.
+    recheck: RefCell<Option<glib::SourceId>>,
+    /// Watches the service (`start`) and, while it is there, its devices (`watch`).
+    follower: RefCell<Option<glib::JoinHandle<()>>>,
+    watcher: RefCell<Option<glib::JoinHandle<()>>>,
+}
+
+pub fn load_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(include_str!("style.css"));
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("GTK opened a display at startup"),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+pub fn present(app: &adw::Application) {
+    if let Some(w) = app.active_window() {
+        w.present();
+        return;
+    }
+    set_current(load_choice());
+    let (_, window) = open(app, Rc::default());
+    timing::mark("window built");
+    timing::follow(&window);
+    window.present();
+}
+
+/// A window, not on screen yet, that follows the service. `shared` is what the window it takes
+/// the place of leaves to it.
+fn open(app: &adw::Application, shared: Rc<Shared>) -> (Rc<Ui>, adw::ApplicationWindow) {
+    let ui = Rc::new_cyclic(|me| Ui::new(me, shared));
+    ui.shared.set_current(&ui);
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Hidra")
+        .default_width(WINDOW_WIDTH)
+        .default_height(WINDOW_HEIGHT)
+        .width_request(WINDOW_MIN_WIDTH)
+        .content(&ui.toasts)
+        .build();
+    // The user may have closed the other program, or opened one, while away.
+    let me = Rc::downgrade(&ui);
+    window.connect_is_active_notify(move |window| {
+        if window.is_active()
+            && let Some(ui) = me.upgrade()
+            && ui.reads.borrow().present()
+        {
+            ui.ask_problems();
+        }
+    });
+    let follower = glib::spawn_future_local(start(ui.clone()));
+    ui.follower.replace(Some(follower));
+    (ui, window)
+}
+
+async fn start(ui: Rc<Ui>) {
+    let client = match ui.shared.client.get().cloned() {
+        Some(client) => Ok(client),
+        None => Client::connect().await,
+    };
+    match client {
+        Ok(client) => {
+            let _ = ui.shared.client.set(client.clone());
+            if let Ok(systemd) = Systemd::new(client.connection()).await {
+                for menu in &ui.menus {
+                    menu.set_systemd(systemd.clone());
+                }
+            }
+            run(ui, client).await;
+        }
+        Err(e) => {
+            eprintln!("hidra: session bus: {e}");
+            ui.down
+                .show(down::NOT_CONNECTED.tr(), down::NO_BUS.tr(), false);
+            ui.root.set_visible_child_name(Page::Down.name());
+        }
+    }
+}
+
+/// Follows the service: while it is present, `watch` keeps the devices current.
+/// A failed or ended presence watch is retried, never left silent.
+async fn run(ui: Rc<Ui>, client: Client) {
+    loop {
+        match client.service_presence().await {
+            Ok(presence) => {
+                let mut presence = pin!(presence);
+                while let Some(up) = presence.next().await {
+                    // Aborting also drops a refresh still in flight for the old owner.
+                    if let Some(w) = ui.watcher.take() {
+                        w.abort();
+                    }
+                    ui.service_changed(up);
+                    ui.start_on_opening(up);
+                    if up {
+                        let watcher = glib::spawn_future_local(watch(ui.clone(), client.clone()));
+                        ui.watcher.replace(Some(watcher));
+                    }
+                }
+            }
+            Err(e) => eprintln!("hidra: cannot watch the service: {e}"),
+        }
+        ui.toast(PRESENCE_LOST.tr());
+        glib::timeout_future(RETRY_DELAY).await;
+    }
+}
+
+/// Lives while the service is present: (re)subscribes to `DeviceChanged`, reloads, then
+/// applies changes; if the subscription fails or ends, tells the user and tries again.
+async fn watch(ui: Rc<Ui>, client: Client) {
+    loop {
+        match client.changes().await {
+            // Subscribed first, so a change during the reload is not missed.
+            Ok(changes) => {
+                ui.refresh().await;
+                let mut changes = pin!(changes);
+                while let Some(id) = changes.next().await {
+                    let current = ui.reads.borrow_mut().changed();
+                    match client.device(&id).await {
+                        Ok(device) if current => {
+                            ui.upsert(device);
+                            ui.ask_problems();
+                        }
+                        _ => ui.refresh().await, // removed, or busy: reload everything
+                    }
+                }
+            }
+            Err(e) => eprintln!("hidra: cannot subscribe to DeviceChanged: {e}"),
+        }
+        ui.toast(UPDATES_LOST.tr());
+        glib::timeout_future(RETRY_DELAY).await;
+    }
+}
+
+impl Ui {
+    fn new(me: &Weak<Ui>, shared: Rc<Shared>) -> Ui {
+        let buttons = ButtonsPage::new(buttons_callbacks(me));
+        let pointer = PointerPage::new(pointer_callbacks(me));
+        let battery_page = BatteryPage::new();
+        let panel = Panel::new(panel_host(me, &shared));
+        buttons.set_panel(panel.widget());
+        let device = DevicePage::new(
+            buttons.widget().upcast_ref(),
+            pointer.widget().upcast_ref(),
+            battery_page.widget().upcast_ref(),
+        );
+        let open = me.clone();
+        let menus = [main_menu(me, &shared), main_menu(me, &shared)];
+        let home = HomePage::new(
+            move |id| {
+                if let Some(ui) = open.upgrade() {
+                    ui.open_device(&id);
+                }
+            },
+            menus[0].button(),
+        );
+        let nav = adw::NavigationView::new();
+        nav.replace(&[home.page().clone()]);
+        let starter = me.clone();
+        let me = me.clone();
+        nav.connect_popped(move |_, page| {
+            // A card clicked while the page slid away has already opened it again.
+            let reopened = |ui: &Ui| ui.nav.visible_page().as_ref() == Some(&ui.device.page);
+            if let Some(ui) = me
+                .upgrade()
+                .filter(|ui| *page == ui.device.page && !reopened(ui))
+            {
+                ui.selected.take();
+                ui.panel.close(true);
+                ui.buttons.clear_selection();
+                ui.device.pages.set_visible_child_name("keys");
+            }
+        });
+        let ui = Ui {
+            shared,
+            selected: RefCell::default(),
+            toasts: adw::ToastOverlay::new(),
+            root: gtk::Stack::new(),
+            down: DownPage::new(
+                move || {
+                    if let Some(ui) = starter.upgrade() {
+                        ui.start_service(true);
+                    }
+                },
+                menus[1].button(),
+            ),
+            menus,
+            nav,
+            home,
+            device,
+            buttons,
+            pointer,
+            battery_page,
+            panel,
+            last_notice: RefCell::new(None),
+            reads: RefCell::default(),
+            retry: RefCell::new(None),
+            recheck: RefCell::new(None),
+            follower: RefCell::new(None),
+            watcher: RefCell::new(None),
+        };
+        // The first one is the first frame.
+        ui.root
+            .add_named(&loading_page(), Some(Page::Loading.name()));
+        ui.root.add_named(ui.down.widget(), Some(Page::Down.name()));
+        ui.root.add_named(&ui.nav, Some(Page::Main.name()));
+        ui.toasts.set_child(Some(&ui.root));
+        ui
+    }
+
+    pub fn toast(&self, text: &str) {
+        self.shared.toast(text);
+    }
+
+    /// For pages: a `set` call failed. Show the daemon's text and snap back to its values.
+    pub async fn set_failed(self: &Rc<Self>, error: &str) {
+        self.toast(error);
+        self.refresh().await;
+    }
+
+    fn upsert(&self, device: DeviceView) {
+        let mut devices = self.shared.devices.borrow().clone();
+        match devices.iter_mut().find(|d| d.id == device.id) {
+            Some(slot) => *slot = device,
+            None => devices.push(device),
+        }
+        self.set_devices(devices);
+    }
+
+    /// A device that is gone while its page is open takes the user back to the home page.
+    fn set_devices(&self, devices: Vec<DeviceView>) {
+        let gone = {
+            let mut selected = self.selected.borrow_mut();
+            let open = selected.is_some();
+            selected.take_if(|id| !devices.iter().any(|d| d.id == *id));
+            open && selected.is_none()
+        };
+        self.shared.devices.replace(devices);
+        if gone {
+            self.nav.pop_to_page(self.home.page());
+        }
+        self.render();
+    }
+
+    fn render(&self) {
+        self.home.set_devices(&self.shared.devices.borrow());
+        self.render_device();
+        self.panel.refresh();
+    }
+
+    fn open_view(&self) -> Option<DeviceView> {
+        self.shared.device(self.selected.borrow().as_deref()?)
+    }
+
+    /// The open device's page. With none open it keeps showing the last one, so the page
+    /// does not go blank while it slides away.
+    fn render_device(&self) {
+        let Some(d) = self.open_view() else { return };
+        self.panel.follow(&d.id);
+        self.device.show(&d);
+        self.buttons.set_device(Some(&d));
+        self.pointer.set_device(Some(&d));
+        self.battery_page.set_device(Some(&d));
+    }
+
+    /// A card was clicked: show that device's page.
+    fn open_device(&self, id: &str) {
+        if self.shared.device(id).is_none() {
+            return;
+        }
+        self.selected.replace(Some(id.to_string()));
+        self.render_device();
+        if self.nav.visible_page().as_ref() != Some(&self.device.page) {
+            self.nav.push(&self.device.page);
+        }
+    }
+
+    /// A control was selected on the Buttons page: opens its panel. False when it has none, or
+    /// the device cannot take settings now (the controls are insensitive then too).
+    fn open_panel(&self, control: ControlRef, kind: Kind) -> bool {
+        let Some(view) = self.open_view() else {
+            return false;
+        };
+        if read_only(&view) {
+            return false;
+        }
+        let label = control_label(&view, control);
+        match (control, kind) {
+            (ControlRef::Cid(cid), Kind::Gestures) => {
+                self.panel.open_gestures(&view, &label, cid);
+            }
+            (ControlRef::Cid(cid), _) => self.panel.open_button(&view, &label, cid),
+            (ControlRef::ThumbWheel, _) if has_thumb_wheel(&view) => {
+                self.panel.open_thumb(&view, &label);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The Pointer page asked to edit one thumb wheel side: Buttons shows it in its panel.
+    fn edit_thumb_side(&self, side: Side) {
+        let Some(view) = self.open_view() else {
+            return;
+        };
+        if read_only(&view) || !has_thumb_wheel(&view) {
+            return;
+        }
+        self.device.pages.set_visible_child_name("keys");
+        let label = control_label(&view, ControlRef::ThumbWheel);
+        self.buttons.select(ControlRef::ThumbWheel);
+        self.panel.open_thumb_side(&view, &label, side);
+        self.buttons.show_panel(true);
+    }
+}
+
+fn has_thumb_wheel(view: &DeviceView) -> bool {
+    view.caps.as_ref().is_some_and(|c| c.thumb_wheel)
+}
+
+/// The descriptor's name for a control, or a generic one.
+fn control_label(view: &DeviceView, control: ControlRef) -> String {
+    let rows = build_rows(view, descriptor_for(&view.name).as_deref());
+    rows.into_iter()
+        .find(|r| r.control == control)
+        .map_or_else(|| tr("Button").to_string(), |r| r.label)
+}
+
+fn pointer_callbacks(me: &Weak<Ui>) -> pointer::Callbacks {
+    let (send, edit, side) = (me.clone(), me.clone(), me.clone());
+    pointer::Callbacks {
+        on_send: Box::new(move |id, overlay| {
+            if let Some(ui) = send.upgrade() {
+                ui.shared.enqueue(&id, edits::settings(overlay));
+            }
+        }),
+        on_edit: Box::new(move |id, e| {
+            if let Some(ui) = edit.upgrade() {
+                ui.shared.enqueue(&id, e);
+            }
+        }),
+        on_edit_side: Box::new(move |s| {
+            if let Some(ui) = side.upgrade() {
+                ui.edit_thumb_side(s);
+            }
+        }),
+    }
+}
+
+fn buttons_callbacks(me: &Weak<Ui>) -> Callbacks {
+    let (open, close, pointer, reset) = (me.clone(), me.clone(), me.clone(), me.clone());
+    let escape = me.clone();
+    Callbacks {
+        on_open_panel: Box::new(move |control, kind| {
+            open.upgrade()
+                .is_some_and(|ui| ui.open_panel(control, kind))
+        }),
+        on_close_panel: Box::new(move || {
+            if let Some(ui) = close.upgrade() {
+                ui.panel.close(true);
+            }
+        }),
+        on_open_pointer: Box::new(move || {
+            if let Some(ui) = pointer.upgrade() {
+                ui.device.pages.set_visible_child_name("pointer");
+            }
+        }),
+        on_reset: Box::new(move |id, overlay| {
+            if let Some(ui) = reset.upgrade() {
+                ui.shared.enqueue(&id, edits::settings(overlay));
+            }
+        }),
+        on_escape: Box::new(move || escape.upgrade().is_some_and(|ui| ui.panel.escape())),
+    }
+}
+
+/// What the panel needs from the window: the daemon's view, and the line of edits.
+fn panel_host(me: &Weak<Ui>, shared: &Rc<Shared>) -> Host {
+    let [view, edit, busy, toast] = std::array::from_fn(|_| shared.clone());
+    let (pointer, closed) = (me.clone(), me.clone());
+    Host {
+        view: Box::new(move |id| view.device(id)),
+        edit: Box::new(move |id, e| edit.enqueue(id, e)),
+        busy: Box::new(move || busy.edits.borrow().busy()),
+        toast: Box::new(move |text| toast.toast(text)),
+        open_pointer: Box::new(move || {
+            if let Some(ui) = pointer.upgrade() {
+                ui.device.pages.set_visible_child_name("pointer");
+            }
+        }),
+        closed: Box::new(move || {
+            if let Some(ui) = closed.upgrade() {
+                ui.buttons.clear_selection();
+                ui.buttons.show_panel(false);
+            }
+        }),
+    }
+}

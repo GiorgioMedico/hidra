@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Hidra
+NoDisplay=true
+TryExec=/usr/bin/hidrad
+Exec=sh -c "systemctl --user --quiet is-enabled hidrad.service && systemctl --user start hidrad.service hidra-tray.service"

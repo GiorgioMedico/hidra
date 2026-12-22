@@ -1,0 +1,73 @@
+.dot { font-size: 10px; }
+.dot.online { color: @success_color; }
+.dot.offline { color: alpha(@window_fg_color, 0.35); }
+
+/* Buttons: the area behind the mouse, the dots on it and the labels beside it. */
+.picture-area { background: linear-gradient(to bottom, @view_bg_color, @window_bg_color); }
+.leader-lines { color: @accent_bg_color; }
+
+.hotspot {
+  min-width: 14px;
+  min-height: 14px;
+  padding: 0;
+  border-radius: 9px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: rgba(20, 22, 26, 0.55);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.hotspot:hover { background: @accent_bg_color; }
+.hotspot.selected { background: @accent_bg_color; box-shadow: 0 0 0 4px alpha(@accent_bg_color, 0.45); }
+.hotspot:disabled { border-color: rgba(255, 255, 255, 0.5); background: rgba(255, 255, 255, 0.18); box-shadow: none; }
+
+.hotspot-label { padding: 2px 8px; border-radius: 10px; }
+.hotspot-label.selected { background: alpha(@accent_bg_color, 0.16); box-shadow: inset 0 0 0 2px @accent_bg_color; }
+/* Fixed and read-only controls: no hover, but readable. The small captions are the window
+   foreground at 0.78 (5.8:1 or better on light, 8:1 on dark, also on the selected tint),
+   enabled or not: `dim-label`'s own opacity would leave them at 3.1:1 in light. */
+.hotspot-label:disabled, .hotspot-label:disabled label { opacity: 1; filter: none; color: alpha(@window_fg_color, 0.75); }
+.hotspot-label .dim-label, .hotspot-label:disabled .dim-label { opacity: 1; color: alpha(@window_fg_color, 0.78); }
+
+/* Device page: the menu on the left. */
+.device-side { background: @sidebar_bg_color; }
+.device-menu { background: transparent; padding: 8px 0; }
+.device-menu row { min-height: 44px; padding: 0 14px; margin: 2px 8px; border-radius: 10px; }
+
+/* Home: a card per device. */
+.home-card { padding: 0; border-radius: 20px; background: @card_bg_color; box-shadow: 0 0 0 1px alpha(@window_fg_color, 0.08), 0 2px 8px alpha(black, 0.12); }
+.home-card:hover { background: mix(@card_bg_color, @window_fg_color, 0.05); }
+.home-card.offline { opacity: 0.55; }
+.home-card-art { border-radius: 14px; background: linear-gradient(to bottom, @view_bg_color, @window_bg_color); }
+
+.callout { padding: 4px 10px; }
+.callout.selected { box-shadow: 0 0 0 2px @accent_bg_color; }
+.callout:disabled { opacity: 0.55; }
+
+.keycap {
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 1px solid @borders;
+  background: @card_bg_color;
+  box-shadow: 0 1px alpha(@window_fg_color, 0.2);
+  font-weight: 600;
+}
+.recorder { padding: 16px; }
+.chip { padding: 2px 4px 2px 12px; border-radius: 16px; background: alpha(@accent_bg_color, 0.2); }
+
+/* Side panel on the Buttons page. */
+.action-panel { background: @window_bg_color; }
+.action-panel .threshold { padding: 12px; }
+
+/* Batteria: the ring takes its colour from `color`; red when the battery is low. */
+.battery-ring { color: @accent_color; }
+.battery-ring.low { color: @error_color; }
+.battery-ring.offline { opacity: 0.5; }
+.battery-percent { font-size: 44px; font-weight: 800; }
+.battery-percent.low, .battery-status.low { color: @error_color; }
+.battery-status.low { font-weight: 600; }
+.battery-status, .battery-note { color: alpha(@window_fg_color, 0.72); }
+.battery-note { padding: 14px 16px; }
+
+/* Main menu: the start-at-login row, and the languages. */
+.menu-row { padding: 12px 14px; }
+.menu-choices { padding: 4px; }
+.menu-choices button { padding: 6px 10px; font-weight: normal; }

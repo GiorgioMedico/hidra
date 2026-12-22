@@ -1,0 +1,431 @@
+//! The "Buttons" page: device picture with a dot and a label per control, "Restore defaults",
+//! and the side panel that opens when a control is selected.
+
+use crate::picture::{DevicePicture, Hotspot, load_texture};
+use crate::rows::{Access, Kind, Row, build_rows, read_only, reset_overlay, resettable_keys};
+use adw::glib;
+use adw::prelude::*;
+use gtk::gdk;
+use hidra_config::lang::{Text, tr, trf, txt};
+use hidra_config::{ControlRef, Descriptor, DeviceView, find_descriptor};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+const PICTURE_MIN_WIDTH: i32 = 300;
+const PICTURE_MIN_HEIGHT: i32 = 240;
+const PLAIN_LIST_WIDTH: i32 = 480;
+const PLAIN_MARGIN: i32 = 24;
+const ROW_SPACING: i32 = 8;
+const FOOTER_MARGIN: i32 = 12;
+const FIXED_TIP: Text = txt("Cannot be changed: it always stays the click");
+const OFFLINE_NOTE: Text = txt("The device is not connected: the actions are shown read-only.");
+const NO_CAPS_NOTE: Text =
+    txt("The device's features have not been read yet: the actions are shown read-only.");
+
+/// What the page asks of the window.
+pub struct Callbacks {
+    /// A control was selected: open its panel. False: nothing opened, drop the selection.
+    pub on_open_panel: Box<dyn Fn(ControlRef, Kind) -> bool>,
+    /// The selected control was clicked again.
+    pub on_close_panel: Box<dyn Fn()>,
+    /// Escape was pressed on the page: true if the panel took it (went back or closed).
+    pub on_escape: Box<dyn Fn() -> bool>,
+    pub on_open_pointer: Box<dyn Fn()>,
+    /// Device id and the partial settings that restore the factory buttons.
+    pub on_reset: Box<dyn Fn(String, serde_json::Value)>,
+}
+
+pub struct ButtonsPage {
+    /// The picture area and, beside it, the panel.
+    bin: gtk::Box,
+    /// Shows the panel; closed until a control is selected. The picture area keeps the
+    /// rest of the width, whatever it is.
+    revealer: gtk::Revealer,
+    root: gtk::Box,
+    banner: adw::Banner,
+    body: gtk::Box,
+    reset: gtk::Button,
+    view: RefCell<Option<DeviceView>>,
+    selected: Cell<Option<ControlRef>>,
+    /// Hotspots and callouts of the current render, to move the selection in place.
+    marks: RefCell<Vec<(ControlRef, gtk::Widget)>>,
+    /// The window's key controller is in place (it is added once, the first time the page
+    /// has a window).
+    window_keys: Cell<bool>,
+    callbacks: Callbacks,
+}
+
+impl ButtonsPage {
+    pub fn new(callbacks: Callbacks) -> Rc<ButtonsPage> {
+        let page = Rc::new(ButtonsPage {
+            bin: gtk::Box::new(gtk::Orientation::Horizontal, 0),
+            revealer: gtk::Revealer::builder()
+                .transition_type(gtk::RevealerTransitionType::SlideLeft)
+                // Set, or the panel's own hexpand would claim half the free width.
+                .hexpand(false)
+                .build(),
+            root: gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .hexpand(true)
+                .width_request(PICTURE_MIN_WIDTH)
+                .height_request(PICTURE_MIN_HEIGHT)
+                .css_classes(["picture-area"])
+                .build(),
+            banner: adw::Banner::new(""),
+            body: gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .vexpand(true)
+                .build(),
+            reset: gtk::Button::builder()
+                .label(tr("Restore defaults"))
+                .css_classes(["flat"])
+                .halign(gtk::Align::Start)
+                .margin_top(FOOTER_MARGIN)
+                .margin_bottom(FOOTER_MARGIN)
+                .margin_start(FOOTER_MARGIN)
+                .build(),
+            view: RefCell::new(None),
+            selected: Cell::new(None),
+            marks: RefCell::default(),
+            window_keys: Cell::new(false),
+            callbacks,
+        });
+        page.root.append(&page.banner);
+        page.root.append(&page.body);
+        page.root.append(&page.reset);
+        page.bin.append(&page.root);
+        page.bin.append(&page.revealer);
+        page.on_escape();
+        page.reset.connect_clicked({
+            let page = Rc::downgrade(&page);
+            move |_| {
+                if let Some(page) = page.upgrade() {
+                    page.confirm_reset();
+                }
+            }
+        });
+        page.redraw_on_style_change();
+        page
+    }
+
+    /// Forgets the selected control, e.g. when the device page is left.
+    pub fn clear_selection(&self) {
+        self.selected.set(None);
+        for (_, w) in self.marks.borrow().iter() {
+            w.remove_css_class("selected");
+        }
+    }
+
+    /// A picture that takes the text colour is drawn again when the style changes.
+    /// After a pass of the main loop: the widget's colour is not updated yet when the
+    /// notification arrives.
+    fn redraw_on_style_change(self: &Rc<Self>) {
+        let style = adw::StyleManager::default();
+        let handler = Cell::new(Some(style.connect_dark_notify({
+            let page = Rc::downgrade(self);
+            move |_| {
+                let page = page.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(page) = page.upgrade() {
+                        page.render();
+                    }
+                });
+            }
+        })));
+        // The style manager outlives the window.
+        self.bin.connect_destroy(move |_| {
+            if let Some(handler) = handler.take() {
+                style.disconnect(handler);
+            }
+        });
+    }
+
+    pub fn widget(&self) -> &gtk::Box {
+        &self.bin
+    }
+
+    pub fn set_panel(&self, panel: &impl IsA<gtk::Widget>) {
+        self.revealer.set_child(Some(panel));
+    }
+
+    pub fn show_panel(&self, show: bool) {
+        self.revealer.set_reveal_child(show);
+    }
+
+    /// Escape anywhere on the page belongs to the panel while it is open; with it closed
+    /// the key goes on and leaves the device page. A button that turns insensitive (Save
+    /// after a save) drops the focus to the window, so the key is also caught there.
+    fn on_escape(self: &Rc<Self>) {
+        self.bin.add_controller(self.escape_keys());
+        let weak = Rc::downgrade(self);
+        self.bin.connect_root_notify(move |bin| {
+            let Some(page) = weak.upgrade().filter(|p| !p.window_keys.get()) else {
+                return;
+            };
+            if let Some(root) = bin.root() {
+                page.window_keys.set(true);
+                root.upcast_ref::<gtk::Widget>()
+                    .add_controller(page.escape_keys());
+            }
+        });
+    }
+
+    fn escape_keys(self: &Rc<Self>) -> gtk::EventControllerKey {
+        let keys = gtk::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| match weak.upgrade() {
+            Some(page)
+                if key == gdk::Key::Escape
+                    && page.bin.is_mapped()
+                    && (page.callbacks.on_escape)() =>
+            {
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        keys
+    }
+
+    /// Marks `control` as the selected one, as a click does.
+    pub fn select(&self, control: ControlRef) {
+        self.selected.set(Some(control));
+        for (c, w) in self.marks.borrow().iter() {
+            if *c == control {
+                w.add_css_class("selected");
+            } else {
+                w.remove_css_class("selected");
+            }
+        }
+    }
+
+    /// Shows `view`'s buttons; `None` when no device is selected.
+    pub fn set_device(self: &Rc<Self>, view: Option<&DeviceView>) {
+        let unchanged = match (&*self.view.borrow(), view) {
+            (Some(old), Some(new)) => same_buttons_state(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            if self.view.borrow().as_ref().map(|v| &v.id) != view.map(|v| &v.id) {
+                self.selected.set(None);
+            }
+            *self.view.borrow_mut() = view.cloned();
+            self.render();
+        }
+    }
+
+    fn render(self: &Rc<Self>) {
+        while let Some(child) = self.body.first_child() {
+            self.body.remove(&child);
+        }
+        self.marks.borrow_mut().clear();
+        let view = self.view.borrow();
+        let Some(view) = view.as_ref() else {
+            self.banner.set_revealed(false);
+            self.reset.set_sensitive(false);
+            return;
+        };
+        let desc = descriptor_for(&view.name);
+        let rows = build_rows(view, desc.as_deref());
+        self.banner.set_title(if !view.online {
+            OFFLINE_NOTE.tr()
+        } else {
+            NO_CAPS_NOTE.tr()
+        });
+        self.banner.set_revealed(read_only(view));
+        self.reset
+            .set_sensitive(!resettable_keys(view, &rows).is_empty());
+        let texture = desc.as_deref().and_then(|d| self.texture(d));
+        match texture {
+            Some(t) if rows.iter().any(|r| r.pos.is_some()) => self.body_with_picture(&t, &rows),
+            _ => self.body_plain(&rows),
+        }
+    }
+
+    /// The descriptor's picture in the widget's current text colour, or `None`.
+    fn texture(&self, d: &Descriptor) -> Option<gdk::Texture> {
+        load_texture(d.picture.as_deref()?, &self.root.color()).ok()
+    }
+
+    /// The picture over the whole area, with a label beside it for every control.
+    fn body_with_picture(self: &Rc<Self>, texture: &gdk::Texture, rows: &[Row]) {
+        let (index, spots): (Vec<usize>, Vec<Hotspot>) = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, self.hotspot(r)?)))
+            .unzip();
+        let weak = Rc::downgrade(self);
+        let owned: Vec<Row> = index.iter().map(|&i| rows[i].clone()).collect();
+        let picture = DevicePicture::new(texture, &spots, move |n| {
+            if let Some(page) = weak.upgrade() {
+                page.activate(&owned[n]);
+            }
+        });
+        let mut marks = self.marks.borrow_mut();
+        for (n, &i) in index.iter().enumerate() {
+            let control = rows[i].control;
+            marks.push((control, picture.dots[n].clone().upcast()));
+            marks.push((control, picture.labels[n].clone().upcast()));
+        }
+        drop(marks);
+        picture
+            .widget
+            .set_size_request(PICTURE_MIN_WIDTH, PICTURE_MIN_HEIGHT);
+        self.body.append(&picture.widget);
+    }
+
+    fn body_plain(self: &Rc<Self>, rows: &[Row]) {
+        let rows: Vec<&Row> = rows.iter().collect();
+        self.body.append(&self.grid(&rows));
+    }
+
+    fn hotspot(&self, r: &Row) -> Option<Hotspot> {
+        let (x, y) = r.pos?;
+        Some(Hotspot {
+            x,
+            y,
+            name: r.label.clone(),
+            action: r.summary.clone(),
+            tooltip: trf(
+                "{control}: {action}",
+                &[("control", &r.label), ("action", &r.summary)],
+            ),
+            selected: self.selected.get() == Some(r.control),
+            sensitive: r.access == Access::Editable,
+        })
+    }
+
+    /// The plain list: one callout per row, for devices without a picture.
+    fn grid(self: &Rc<Self>, rows: &[&Row]) -> adw::Clamp {
+        let grid = gtk::Grid::builder().row_spacing(ROW_SPACING).build();
+        for (i, r) in rows.iter().enumerate() {
+            grid.attach(&self.callout(r), 0, i as i32, 1, 1);
+        }
+        adw::Clamp::builder()
+            .maximum_size(PLAIN_LIST_WIDTH)
+            .valign(gtk::Align::Start)
+            .margin_top(PLAIN_MARGIN)
+            .margin_start(PLAIN_MARGIN)
+            .margin_end(PLAIN_MARGIN)
+            .child(&grid)
+            .build()
+    }
+
+    fn callout(self: &Rc<Self>, r: &Row) -> gtk::Button {
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.append(
+            &gtk::Label::builder()
+                .label(&r.label)
+                .css_classes(["caption", "dim-label"])
+                .xalign(0.0)
+                .build(),
+        );
+        text.append(
+            &gtk::Label::builder()
+                .label(&r.summary)
+                .css_classes(["heading"])
+                .xalign(0.0)
+                .wrap(true)
+                .build(),
+        );
+        let b = gtk::Button::builder()
+            .child(&text)
+            .css_classes(["card", "callout"])
+            .hexpand(true)
+            .sensitive(r.access == Access::Editable)
+            .build();
+        if r.access == Access::Fixed {
+            b.set_tooltip_text(Some(FIXED_TIP.tr()));
+        }
+        if self.selected.get() == Some(r.control) {
+            b.add_css_class("selected");
+        }
+        self.marks
+            .borrow_mut()
+            .push((r.control, b.clone().upcast()));
+        let (weak, row) = (Rc::downgrade(self), r.clone());
+        b.connect_clicked(move |_| {
+            if let Some(page) = Weak::upgrade(&weak) {
+                page.activate(&row);
+            }
+        });
+        b
+    }
+
+    /// A hotspot or callout was clicked. The same control again closes its panel; the
+    /// main wheel has no panel and goes to the Pointer page.
+    fn activate(self: &Rc<Self>, r: &Row) {
+        if r.control == ControlRef::Wheel {
+            self.clear_selection();
+            (self.callbacks.on_close_panel)();
+            (self.callbacks.on_open_pointer)();
+        } else if self.selected.get() == Some(r.control) {
+            self.clear_selection();
+            (self.callbacks.on_close_panel)();
+        } else {
+            // In place: rebuilding would drop the keyboard focus.
+            self.select(r.control);
+            if (self.callbacks.on_open_panel)(r.control, r.kind) {
+                self.show_panel(true);
+            } else {
+                self.clear_selection();
+            }
+        }
+    }
+
+    fn confirm_reset(self: &Rc<Self>) {
+        let Some((id, keys)) = self.view.borrow().as_ref().map(|v| {
+            let rows = build_rows(v, descriptor_for(&v.name).as_deref());
+            (v.id.clone(), resettable_keys(v, &rows))
+        }) else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let dialog = adw::AlertDialog::builder()
+            .heading(tr("Restore the defaults?"))
+            .body(tr(
+                "All buttons go back to their factory function. The thumb wheel stays as it is.",
+            ))
+            .close_response("cancel")
+            .default_response("cancel")
+            .build();
+        dialog.add_responses(&[("cancel", tr("Cancel")), ("reset", tr("Restore"))]);
+        dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
+        let (page, parent) = (Rc::downgrade(self), self.reset.clone());
+        glib::spawn_future_local(async move {
+            if dialog.choose_future(Some(&parent)).await != "reset" {
+                return;
+            }
+            if let Some(page) = page.upgrade() {
+                (page.callbacks.on_reset)(id, reset_overlay(&keys));
+            }
+        });
+    }
+}
+
+/// Battery and the like change often and do not concern this page.
+fn same_buttons_state(a: &DeviceView, b: &DeviceView) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.online == b.online
+        && a.caps == b.caps
+        && a.settings.buttons == b.settings.buttons
+        && a.settings.thumbwheel == b.settings.thumbwheel
+}
+
+thread_local! {
+    /// `find_descriptor` logs every malformed file each time, so look each model up once.
+    static DESCRIPTORS: RefCell<HashMap<String, Option<Rc<Descriptor>>>> = RefCell::default();
+}
+
+pub fn descriptor_for(model: &str) -> Option<Rc<Descriptor>> {
+    DESCRIPTORS.with(|c| {
+        c.borrow_mut()
+            .entry(model.to_string())
+            .or_insert_with(|| find_descriptor(model).map(Rc::new))
+            .clone()
+    })
+}

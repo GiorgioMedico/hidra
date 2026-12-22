@@ -1,0 +1,67 @@
+# Made by test-scripts.sh --write from scripts/: do not edit.
+
+post_install() {
+# As root, after an installation or an upgrade. The arguments differ (deb: "configure [OLD]",
+# rpm: 1 or 2, Arch: "NEW [OLD]") but the work does not: only units that are running are
+# restarted, and after a first installation there are none. Nothing is started or enabled.
+# No step may fail the installation: a chroot or a container has no systemd, udev or users,
+# and a user who is logging out has no manager that answers.
+
+export SYSTEMD_BUS_TIMEOUT=15s
+
+# The devices that are already there get the rights at once, with no replug.
+if udevadm control --reload 2>/dev/null; then
+    # A module that is not loaded has no device to trigger.
+    modprobe uinput 2>/dev/null
+    for node in /sys/class/hidraw/*; do
+        case $(readlink -f "$node/device") in
+            *:046D:*) udevadm trigger "$node" ;;
+        esac
+    done
+    [ -e /sys/class/misc/uinput ] && udevadm trigger /sys/class/misc/uinput
+fi
+
+for uid in $(systemctl list-units --no-legend 'user@*.service' 2>/dev/null |
+    sed -n 's/.*user@\([0-9]*\)\.service.*/\1/p'); do
+    systemctl --user -M "$uid@" daemon-reload 2>/dev/null
+    systemctl --user -M "$uid@" try-restart hidrad.service hidra-tray.service 2>/dev/null
+done
+:
+}
+
+pre_remove() {
+# As root, before a removal; deb and rpm run it before an upgrade too, where the services go
+# on (postinstall.sh restarts them). deb: "remove" or "upgrade NEW"; rpm: 0 or 1; Arch: "OLD".
+# No step may fail the removal: a chroot or a container has no systemd or users.
+
+export SYSTEMD_BUS_TIMEOUT=15s
+
+case $1 in
+    upgrade | failed-upgrade | deconfigure | 1) ;;
+    *)
+        for uid in $(systemctl list-units --no-legend 'user@*.service' 2>/dev/null |
+            sed -n 's/.*user@\([0-9]*\)\.service.*/\1/p'); do
+            systemctl --user -M "$uid@" disable --now hidrad.service hidra-tray.service
+        done
+        ;;
+esac
+:
+}
+
+post_remove() {
+# As root, after a removal; deb and rpm run it during an upgrade too, where it does no harm.
+# No step may fail the removal: a chroot or a container has no systemd, udev or users.
+
+export SYSTEMD_BUS_TIMEOUT=15s
+
+udevadm control --reload 2>/dev/null
+for uid in $(systemctl list-units --no-legend 'user@*.service' 2>/dev/null |
+    sed -n 's/.*user@\([0-9]*\)\.service.*/\1/p'); do
+    systemctl --user -M "$uid@" daemon-reload 2>/dev/null
+done
+:
+}
+
+post_upgrade() {
+    post_install "$@"
+}

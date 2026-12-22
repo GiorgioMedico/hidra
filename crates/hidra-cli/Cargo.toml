@@ -1,0 +1,19 @@
+[package]
+name = "hidra-cli"
+description = "hidractl: command-line tool for Hidra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hidractl"
+path = "src/main.rs"
+
+[dependencies]
+hidpp = { path = "../hidpp" }
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+hidpp = { path = "../hidpp", features = ["mock"] }
