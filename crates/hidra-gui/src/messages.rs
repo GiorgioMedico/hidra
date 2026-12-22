@@ -44,10 +44,11 @@ const BY_TEXT: [(&str, Text); 4] = [
     ),
 ];
 
+/// The step that is the whole setup of a device.
+const SETUP: &str = "setup";
 /// What a failed step was, as the daemon names it in `"{what}: {cause}"`.
 const WHATS: [(&str, Text); 6] = [
-    // All of them: the device could not be set up.
-    ("setup", txt("Settings")),
+    (SETUP, txt("Settings")),
     ("dpi", txt("DPI")),
     ("smartshift", txt("SmartShift")),
     ("wheel", txt("Wheel")),
@@ -57,17 +58,16 @@ const WHATS: [(&str, Text); 6] = [
 const CONTROL_PREFIX: &str = "control ";
 const A_KEY: Text = txt("Button");
 
+const NO_REPLY: &str = "timed out waiting";
+const REFUSAL: &str = "HID++";
 /// The cause of a failed step (`hidpp::Error`'s text), by a part of it.
 const CAUSES: [(&str, Text); 6] = [
-    (
-        "timed out waiting",
-        txt("{setting}: the device did not answer."),
-    ),
+    (NO_REPLY, txt("{setting}: the device did not answer.")),
     (
         "device disconnected",
         txt("{setting}: the device disconnected."),
     ),
-    ("HID++", txt("{setting}: the device refused the value.")),
+    (REFUSAL, txt("{setting}: the device refused the value.")),
     (
         "feature 0x",
         txt("{setting}: the device does not support this feature."),
@@ -148,6 +148,12 @@ fn step_failure(text: &str) -> Option<String> {
     } else {
         WHATS.iter().find(|(w, _)| *w == what)?.1
     };
+    // A setup fails while it reads the device: there is no value that could be refused.
+    let cause = if text.starts_with(SETUP) && cause.contains(REFUSAL) {
+        NO_REPLY
+    } else {
+        cause
+    };
     let sentence = CAUSES.iter().find(|(part, _)| cause.contains(part))?.1;
     Some(sentence.trf(&[("setting", &what.tr())]))
 }
@@ -215,6 +221,11 @@ mod tests {
         );
         assert_eq!(
             plain(None, "setup: timed out waiting for the device"),
+            "Settings: the device did not answer."
+        );
+        // No value was sent.
+        assert_eq!(
+            plain(None, "setup: HID++ 2.0 error code 0x05"),
             "Settings: the device did not answer."
         );
         assert_eq!(
