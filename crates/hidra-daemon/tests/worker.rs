@@ -834,9 +834,12 @@ fn failed_apply_keeps_caps_for_shutdown_undo() {
     // as the first bring-up left it, so Shutdown must undo it with the caps it knew.
     let first_read = request_of(&tail("controls", 2)).to_string();
     let failed = tail("fw", 2) + &tail("name", 4) + &failing(&first_read);
-    let script = scan() + &bring_up(&apply_1600()) + &failed + &undo_all() + SENTINEL;
+    // The battery event is handled when the first setup is over: a stop would drop an Apply
+    // that still waits for that.
+    let first = bring_up(&apply_1600()) + BATTERY_LOW;
+    let script = scan() + &first + &failed + &undo_all() + SENTINEL;
     let h = start(&script, known_config(), path, false);
-    h.expect_changes(1);
+    h.expect_changes(2);
     let sender = apply_sender(&h);
     sender.send(WorkerMsg::Apply { index: 1 }).unwrap();
     let (done, acked) = mpsc::channel();
@@ -956,12 +959,14 @@ fn input_during_a_setup_has_the_old_or_the_new_bindings() {
         .map(|(cid, flags)| control_write(*cid, flags))
         .collect();
     let thumb = read_of("11 01 10 1B", "11 01 10 1B 01 00");
+    // The battery read has no answer: time for the press before the bindings change.
     let second = tail("fw", 2)
-        + &pressed(0x53)
         + &tail("name", 4)
         + &caps_reads()
         + &apply_1600()
-        + &tail("battery", 2)
+        + request_of(&tail("battery", 2))
+        + "\n"
+        + &pressed(0x53)
         + &control_write(0x52, b52)
         + &inject(RELEASED)
         + &pressed(0x52)
@@ -1029,19 +1034,23 @@ fn gesture_across_a_setup_with_the_same_bindings() {
 
 #[test]
 fn setting_change_releases_a_held_key_once() {
-    let (h, log) = run_example(&(pressed(0x53) + &silent_identity() + &inject(RELEASED)));
+    // The other button shows that the release before it was handled.
+    let during = silent_identity() + &inject(RELEASED) + &pressed(0xC4);
+    let (h, log) = run_example(&(pressed(0x53) + &during));
     wait_keys(&log, 2, WAIT);
     h.expect_changes(1);
     apply(&h);
-    wait_keys(&log, 4, AT_ONCE);
-    h.finish();
+    wait_keys(&log, 5, AT_ONCE);
+    let play = KeyCode::KEY_PLAYPAUSE;
     let want = [
         key(ALT, true),
         key(LEFT, true),
         key(LEFT, false),
         key(ALT, false),
+        key(play, true),
     ];
     assert_eq!(*log.lock().unwrap(), want);
+    h.finish();
 }
 
 /// The key goes up at once, the setup under way ends, the one that waits never starts, and
