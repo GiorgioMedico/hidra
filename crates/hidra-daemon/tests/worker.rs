@@ -1086,3 +1086,37 @@ fn a_panic_in_a_setup_ends_the_worker() {
     let end = h.done.recv_timeout(WAIT);
     assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
 }
+
+/// Four attempts, 1 s apart.
+#[test]
+fn setup_given_up_is_an_error_until_the_next_success() {
+    let ping = failing(request_of(&frames("mx3s_open.trace").concat()));
+    let given_up = failing(request_of(&tail("fw", 2))) + &ping.repeat(3);
+    let script = scan() + &bring_up(&apply_1600()) + &given_up + &bring_up(&apply_1600());
+    let path = temp_path("given_up");
+    let h = start(&(script + SENTINEL), known_config(), path, false);
+    h.expect_changes(1);
+    apply(&h);
+    h.expect_changes(1);
+    let errors = |h: &Harness| h.state().view(ID).unwrap().errors;
+    assert_eq!(errors(&h), ["setup: HID++ 2.0 error code 0x05"]);
+    apply(&h);
+    h.expect_changes(1);
+    assert!(errors(&h).is_empty());
+    h.finish();
+}
+
+/// It answers, so it is there, but it was never brought up: the app shows why.
+#[test]
+fn first_setup_given_up_is_an_error_too() {
+    let open = frames("mx3s_open.trace").concat() + &tail("fw", 2);
+    let attempt = open + &failing(request_of(&tail("name", 4)));
+    let script = scan() + &attempt.repeat(4) + SENTINEL;
+    let path = temp_path("first_given_up");
+    let h = start(&script, known_config(), path, false);
+    h.expect_changes(1);
+    let view = h.state().view(ID).unwrap();
+    assert_eq!(view.errors, ["setup: HID++ 2.0 error code 0x05"]);
+    assert_eq!((view.name.as_str(), view.online), (NAME, false));
+    h.finish();
+}

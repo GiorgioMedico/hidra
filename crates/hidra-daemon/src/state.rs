@@ -28,7 +28,7 @@ pub struct Live {
     pub battery: Option<Battery>,
     /// What the device can do, as read at its last bring-up.
     pub caps: Option<Caps>,
-    /// Config fields skipped or not applied at the last bring-up.
+    /// Config fields skipped or not applied at the last bring-up, or why it was given up.
     pub errors: Vec<String>,
     /// `None` while offline.
     pub handle: Option<DeviceHandle>,
@@ -157,6 +157,24 @@ impl State {
             }
         }
         self.live.insert(id.to_string(), live);
+        self.changed(id);
+    }
+
+    /// A setup was given up: `error` stays until the next one that works. The device may be
+    /// in the config only, if none worked since the start.
+    pub fn setup_failed(&mut self, id: &str, error: String) {
+        let Some(device) = self.config.devices.get(id) else {
+            return;
+        };
+        let live = self.live.entry(id.to_string()).or_insert_with(|| Live {
+            name: device.name.clone(),
+            online: false,
+            battery: None,
+            caps: None,
+            errors: Vec::new(),
+            handle: None,
+        });
+        live.errors = vec![error];
         self.changed(id);
     }
 

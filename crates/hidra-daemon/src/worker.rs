@@ -5,7 +5,7 @@
 use crate::divert;
 use crate::exec::{Executor, Target};
 use crate::input::{Bindings, InputState};
-use crate::setup::Setup;
+use crate::setup::{Outcome, Setup};
 use crate::state::State;
 use crate::validate::Caps;
 use hidpp::device::Device;
@@ -27,6 +27,8 @@ pub const REAPPLY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// many times, this long apart (the device is often busy with another program).
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// What failed, in the errors of a device whose setup was given up; the app looks for it.
+const SETUP_STEP: &str = "setup";
 /// Handling one input event takes longer than this: it is logged.
 const SLOW_HANDLING: Duration = Duration::from_millis(10);
 
@@ -105,7 +107,7 @@ struct Running {
     index: u8,
     /// Attempts still allowed after this one.
     left: u32,
-    thread: JoinHandle<hidpp::Result<bool>>,
+    thread: JoinHandle<Outcome>,
     /// Link and battery events of this device, handled when the setup is over.
     waiting: Vec<Event>,
 }
@@ -330,14 +332,22 @@ impl Worker {
         };
         let index = setup.index;
         // A panic ends the worker, as one of its own would: the poll loop starts another.
-        let result = setup.thread.join().unwrap_or_else(|p| resume_unwind(p));
-        if let Err(e) = &result {
-            eprintln!("hidrad: device {index}: setup failed: {e}");
-        }
-        if !matches!(result, Ok(true)) {
-            self.schedule_retry(index, setup.left);
-        } else if let Some(k) = self.known.get_mut(&index) {
-            k.set_up = Some(Instant::now());
+        let outcome = setup.thread.join().unwrap_or_else(|p| resume_unwind(p));
+        match outcome.complete {
+            Ok(true) => {
+                if let Some(k) = self.known.get_mut(&index) {
+                    k.set_up = Some(Instant::now());
+                }
+            }
+            Ok(false) => {
+                self.schedule_retry(index, setup.left);
+            }
+            Err(e) => {
+                eprintln!("hidrad: device {index}: setup failed: {e}");
+                if self.schedule_retry(index, setup.left) {
+                    self.report_failure(index, outcome.id, &e);
+                }
+            }
         }
         for event in &setup.waiting {
             self.handle_event(event);
@@ -345,16 +355,29 @@ impl Worker {
         self.undo_when_idle();
     }
 
-    fn schedule_retry(&mut self, index: u8, left: u32) {
-        if self.stopping {
+    /// The last attempt failed: the user finds it in the errors of the device.
+    fn report_failure(&self, index: u8, id: Option<String>, e: &hidpp::Error) {
+        // Without the node there is no device to complain about.
+        if matches!(e, hidpp::Error::Disconnected) {
             return;
+        }
+        if let Some(id) = id.or_else(|| self.known.get(&index).map(|k| k.id.clone())) {
+            lock(&self.state).setup_failed(&id, format!("{SETUP_STEP}: {e}"));
+        }
+    }
+
+    /// Returns true when it gives up.
+    fn schedule_retry(&mut self, index: u8, left: u32) -> bool {
+        if self.stopping {
+            return false;
         }
         if left == 0 {
             eprintln!("hidrad: device {index}: giving up until it reconnects");
-            return;
+            return true;
         }
         let due = Instant::now() + RETRY_DELAY;
         self.retries.insert(index, Retry { due, left });
+        false
     }
 
     fn next_retry(&self) -> Option<Instant> {

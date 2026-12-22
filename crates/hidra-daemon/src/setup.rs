@@ -29,6 +29,14 @@ pub(crate) struct Setup {
     pub has_output: bool,
 }
 
+/// How a setup ended.
+pub(crate) struct Outcome {
+    /// `None`: it failed before the device said who it is.
+    pub id: Option<String>,
+    /// See `Setup::run`.
+    pub complete: hidpp::Result<bool>,
+}
+
 /// Tells the worker that the setup is over, also when it panicked.
 struct EndedOnDrop(mpsc::Sender<WorkerMsg>);
 
@@ -64,23 +72,27 @@ impl Progress {
 }
 
 impl Setup {
-    /// The last message of the thread is `SetupEnded`; what it returns is `run`'s result.
-    pub fn spawn(self) -> JoinHandle<hidpp::Result<bool>> {
+    /// The last message of the thread is `SetupEnded`.
+    pub fn spawn(self) -> JoinHandle<Outcome> {
         thread::spawn(move || {
             let _ended = EndedOnDrop(self.tx.clone());
-            self.run()
+            let mut id = None;
+            let complete = self.run(&mut id);
+            Outcome { id, complete }
         })
     }
 
     /// Device I/O happens with the state unlocked; the lock is only taken to read the wanted
     /// settings and to record the result. Returns false when a setting could not be applied:
-    /// the device is recorded, but another attempt may do better.
-    fn run(self) -> hidpp::Result<bool> {
+    /// the device is recorded, but another attempt may do better. `known_id` is set as soon as
+    /// the device has said who it is.
+    fn run(self, known_id: &mut Option<String>) -> hidpp::Result<bool> {
         let dev = match self.open {
             Some(dev) => dev,
             None => Arc::new(Device::open(self.channel, self.index)?),
         };
         let id = fw::identity(&dev)?.unit_id;
+        *known_id = Some(id.clone());
         let name = name::get(&dev)?;
         let wanted = wanted(&self.state, &id);
         let caps = read_caps(&dev, wanted.dpi_range.clone())?;

@@ -45,7 +45,9 @@ const BY_TEXT: [(&str, Text); 4] = [
 ];
 
 /// What a failed step was, as the daemon names it in `"{what}: {cause}"`.
-const WHATS: [(&str, Text); 5] = [
+const WHATS: [(&str, Text); 6] = [
+    // All of them: the device could not be set up.
+    ("setup", txt("Settings")),
     ("dpi", txt("DPI")),
     ("smartshift", txt("SmartShift")),
     ("wheel", txt("Wheel")),
@@ -207,6 +209,10 @@ mod tests {
         assert_eq!(
             plain(None, "dpi: timed out waiting for the device"),
             "DPI: the device did not answer."
+        );
+        assert_eq!(
+            plain(None, "setup: timed out waiting for the device"),
+            "Settings: the device did not answer."
         );
         assert_eq!(
             plain(None, "control 0x00c3: HID++ 2.0 error code 0x05"),
