@@ -73,7 +73,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
    busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 ListDevices
    ```
 
-`SetSettings(id, json)` takes a partial `Settings` JSON and merges it over the saved settings: fields you send replace the saved ones; fields you leave out are kept; `buttons` merge per control; send `{"type":"default"}` to unbind a control. It saves the result and returns; the daemon applies it to the device afterwards, and anything that could not be applied shows in the device's `errors` with a `DeviceChanged` signal. For example, `busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetSettings ss <id> '{"dpi":1600}'` changes only the DPI.
+`SetSettings(id, json)` takes a partial `Settings` JSON and merges it over the saved settings: fields you send replace the saved ones; fields you leave out are kept; `buttons` merge per control; send `{"type":"default"}` to unbind a control. It saves the result and returns; the daemon applies it to the device afterwards, and anything that could not be applied shows in the device's `errors` with a `DeviceChanged` signal (a device that does not answer is tried four times first). For example, `busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetSettings ss <id> '{"dpi":1600}'` changes only the DPI.
 
 `ListDevices` and `GetDevice` return one JSON `DeviceView` per device: `id`, `name`, `online`, `battery`, `settings`, `errors`, and two fields for apps:
 
@@ -173,6 +173,8 @@ Each binding has a `type`:
 | `pan` | none | moving the mouse while the button is held scrolls |
 | `zoom` | none | moving the mouse up/down while the button is held zooms (Ctrl + scroll) |
 
+What `dpi`, `dpi_cycle` and `smartshift_toggle` change is temporary: it is not saved, and the saved settings come back when the mouse reconnects, `hidrad` starts or a setting is changed. The value chosen in the app is the one to return to.
+
 `gestures`, `pan` and `zoom` need a control that reports raw movement (all the bindable ones on the MX Master 3S do). `none` is the action for a click without a swipe. A `preset` fills the directions you leave out, so a preset with one direction set is a customised preset:
 
 | preset | click | up | down | left | right |
@@ -198,7 +200,8 @@ A bad binding (unknown key name, a control that cannot be diverted, gestures on 
 
 - Left and right click are never diverted, and the cursor is never diverted, except for the raw movement of a gesture/pan/zoom button while it is held.
 - At every start, and every time the mouse reconnects, hidrad writes the diversion state of every divertable control, so anything left diverted by logid, Solaar or a crashed hidrad is undone.
-- SIGTERM and SIGINT (for example `systemctl --user stop hidrad`) undo the diversion of every online device before exit, within 3 s.
+- SIGTERM and SIGINT (for example `systemctl --user stop hidrad`) undo the diversion of every online device before exit, within 3 s. Held keys are released at once.
+- Setting a device up (at start, at a reconnect, after a change) does not hold up the buttons, not even those of the device itself: the old bindings work until all of the new ones take over.
 - Held keys are released on button release, when the link drops, on shutdown and if the worker panics.
 - `kill -9` cannot be handled: bound buttons stay dead (the mouse still moves and clicks left and right) until hidrad starts again, which systemd does within about 2 s. A power cycle of the mouse also clears diversion.
 - Without access to `/dev/uinput`, hidrad logs one line naming it and diverts nothing, so every button keeps its factory behaviour until the access is there (it tries again every 3 s). The second line of `data/udev/70-hidra.rules` (`KERNEL=="uinput"`) grants that access, also while the kernel module is not loaded yet (`static_node`); hidrad creates a virtual device named `Hidra virtual input`.
@@ -208,3 +211,13 @@ A bad binding (unknown key name, a control that cannot be diverted, gestures on 
 `HIDRA_TRACE_INPUT=1 hidrad` logs every input event with a millisecond timestamp, every resulting action and how long it took to handle. Handling over 10 ms is logged without it.
 
 Measured on an MX Master 3S: the thumb wheel reports a negative rotation when turned right, and handling a report took at most 0.3 ms in the worst case.
+
+## Known limits
+
+- A device that stops answering while it is being set up can use up the 3 s that a stop has, so the diversion is not undone everywhere. The next start of `hidrad` clears it.
+- While a device does not answer (2 s for each request), changes and DPI, SmartShift and host actions for the other devices on the same receiver wait. Keys and scrolling do not.
+- A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
+- The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
+- The app cannot remove a device from its list.
+- A receiver plugged in is found within 3 s, by polling.
+- The packages are not signed. `SHA256SUMS` only shows that a download is complete.
