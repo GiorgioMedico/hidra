@@ -5,15 +5,17 @@ use crate::battery::LowBattery;
 use crate::exec::Executor;
 use crate::validate::Caps;
 use crate::worker::WorkerMsg;
+use hidpp::discover::HidNode;
 use hidpp::features::battery::Battery;
 use hidpp::features::dpi::DpiRange;
+use hidpp::receiver::BOLT_PRODUCT_ID;
 use hidra_config::{
     BatteryView, CapsView, Config, ControlView, DeviceConfig, DeviceView, DpiView,
     GESTURE_THRESHOLD_DEFAULT, Settings,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 /// The worker that owns the device, and the device's index: send it `WorkerMsg`s.
@@ -49,7 +51,7 @@ pub struct State {
     pub input_no_access: bool,
     /// Carries out the actions, on the virtual input device. Without it nothing is diverted.
     pub exec: Option<Executor>,
-    /// HID++ nodes whose last open was refused for lack of permission.
+    /// Bolt receivers whose last open was refused for lack of permission.
     denied_nodes: BTreeSet<PathBuf>,
     // shortcut: a worker that ended leaves its (dead) sender here; a failed send skips it. Prune if replugging in a loop ever matters.
     /// One sender per worker, registered when it starts.
@@ -111,12 +113,13 @@ impl State {
         self.input_no_access = false;
     }
 
-    /// Records how opening the node at `path` went.
-    pub fn note_open<T>(&mut self, path: &Path, opened: &hidpp::Result<T>) {
-        if matches!(opened, Err(hidpp::Error::Access(_))) {
-            self.denied_nodes.insert(path.to_path_buf());
+    /// Records how opening `node` went. Only a Bolt receiver counts as denied: the udev rule
+    /// covers no other device, because Hidra supports no other.
+    pub fn note_open<T>(&mut self, node: &HidNode, opened: &hidpp::Result<T>) {
+        if node.product == BOLT_PRODUCT_ID && matches!(opened, Err(hidpp::Error::Access(_))) {
+            self.denied_nodes.insert(node.path.clone());
         } else {
-            self.denied_nodes.remove(path);
+            self.denied_nodes.remove(&node.path);
         }
     }
 

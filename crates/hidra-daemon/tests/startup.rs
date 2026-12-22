@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
 
+use hidpp::discover::HidNode;
+use hidpp::receiver::BOLT_PRODUCT_ID;
 use hidra_config::{CONFIG_VERSION, Config};
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;
@@ -78,11 +80,36 @@ fn problems_lists_conflicts_once_each() {
     );
 }
 
+fn node(n: u32, product: u16) -> HidNode {
+    HidNode {
+        path: format!("/dev/hidraw{n}").into(),
+        bus: 3,
+        vendor: 0x046D,
+        product,
+        name: String::new(),
+    }
+}
+
+fn denied(node: &HidNode) -> hidpp::Result<()> {
+    Err(hidpp::Error::Access(node.path.clone()))
+}
+
+/// The udev rule is for the Bolt receiver only: "reinstall Hidra" would not help here.
+#[test]
+fn a_denied_unsupported_device_is_not_a_problem() {
+    let state = no_state();
+    let unifying = node(1, 0xC52B);
+    state
+        .lock()
+        .unwrap()
+        .note_open(&unifying, &denied(&unifying));
+    assert!(problems(&state, &temp_dir("unsupported")).is_empty());
+}
+
 #[test]
 fn receiver_problem_lasts_while_a_node_is_denied() {
     let proc = temp_dir("receiver");
-    let (a, b) = (PathBuf::from("/dev/hidraw1"), PathBuf::from("/dev/hidraw2"));
-    let denied = |p: &PathBuf| Err::<(), _>(hidpp::Error::Access(p.clone()));
+    let (a, b) = (node(1, BOLT_PRODUCT_ID), node(2, BOLT_PRODUCT_ID));
     let state = no_state();
     state.lock().unwrap().note_open(&a, &denied(&a));
     state.lock().unwrap().note_open(&b, &denied(&b));
@@ -90,7 +117,10 @@ fn receiver_problem_lasts_while_a_node_is_denied() {
     // One opens, the other is unplugged.
     state.lock().unwrap().note_open(&a, &Ok(()));
     assert_eq!(problems(&state, &proc), ["receiver-no-access"]);
-    state.lock().unwrap().forget_nodes(std::slice::from_ref(&a));
+    state
+        .lock()
+        .unwrap()
+        .forget_nodes(std::slice::from_ref(&a.path));
     assert!(problems(&state, &proc).is_empty());
     // Any other failure is not about permission.
     state

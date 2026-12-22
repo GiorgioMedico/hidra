@@ -34,7 +34,16 @@ cargo uninstall hidra-daemon hidra-tray
 
 ## Permissions
 
-`hidractl` needs read/write access to the receiver's `/dev/hidrawN`. Grant it with the udev rule in `data/udev/70-hidra.rules`, which tags Logitech (vendor `046d`) hidraw nodes with `uaccess`; Solaar's udev rules already do this. The rule covers every Logitech device with a hidraw node, keyboards too, and gives access to all programs of the user at the computer, as Solaar's does. It does not cover a mouse connected by Bluetooth, which Hidra does not support yet. From source, install it as `/etc/udev/rules.d/70-hidra.rules`, then reload with `sudo udevadm control --reload && sudo udevadm trigger`, and replug the receiver.
+`hidractl` needs read/write access to the receiver's `/dev/hidrawN`. Grant it with the udev rule in `data/udev/70-hidra.rules`, which tags the hidraw nodes of the Logi Bolt receiver (`046d:c548`) with `uaccess`. It gives access to all programs of the user at the computer: they can read what the devices paired with that receiver send, a keyboard too, and change their settings. The second line does the same for `/dev/uinput`: those programs can send keys and clicks. Solaar and similar tools need the same rights. From source, install it as `/etc/udev/rules.d/70-hidra.rules`, then reload with `sudo udevadm control --reload && sudo udevadm trigger`, and replug the receiver.
+
+The rule covers no other receiver or mouse, because Hidra supports no other. `hidrad` and `hidractl` do try every Logitech device that speaks HID++, so to develop support for one, give yourself access with a rule of your own, for example `/etc/udev/rules.d/71-hidra-dev.rules`, and reload as above:
+
+```
+# By USB, a cable or a receiver: the product id is in the output of lsusb.
+KERNEL=="hidraw*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c52b", TAG+="uaccess"
+# By Bluetooth: 0005 is the bus, B034 the product.
+KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
+```
 
 ## Running the service from source
 
@@ -77,7 +86,7 @@ cargo uninstall hidra-daemon hidra-tray
 
 | code | meaning |
 |---|---|
-| `receiver-no-access` | a Logitech receiver or device is there, but hidrad has no permission to open it |
+| `receiver-no-access` | a Logi Bolt receiver is there, but hidrad has no permission to open it |
 | `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every 3 s, and the buttons work as soon as it has access |
 | `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |
 

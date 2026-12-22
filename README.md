@@ -38,6 +38,8 @@ The MX Master 3S on a Logi Bolt receiver, developed and tested on Ubuntu with GN
 
 Hidra replaces logiops (`logid`) and Solaar for the mouse it manages. Do not run them together: they write the same settings, and the mouse ends up with whatever was written last.
 
+Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
+
 ## For developers
 
 Hidra is written in Rust: `crates/hidpp` (the HID++ protocol), `crates/hidra-daemon` (the service), `crates/hidra-gui` (the app), `crates/hidra-tray` (the top bar icon), `crates/hidra-config` (shared types and translations) and `crates/hidra-cli` (`hidractl`, for diagnostics). The app only talks to the service, over D-Bus.

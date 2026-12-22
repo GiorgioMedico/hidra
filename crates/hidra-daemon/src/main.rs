@@ -52,7 +52,7 @@ fn main() {
     // The app asks for problems as soon as the name appears, before the first poll is over.
     // A scan that fails is logged by that poll.
     for node in discover::scan().unwrap_or_default() {
-        lock(&state).note_open(&node.path, &discover::check_access(&node));
+        lock(&state).note_open(&node, &discover::check_access(&node));
     }
     // After the name is ours: a second hidrad must not make an input device at every restart.
     let bus = serve_or_exit(&state, |state| match output::uinput() {
@@ -180,7 +180,7 @@ impl Poller {
     /// (the udev rule may have been installed meanwhile) but logged once.
     fn spawn(&mut self, node: discover::HidNode, state: &Arc<Mutex<State>>) {
         let opened = discover::open(&node);
-        lock(state).note_open(&node.path, &opened);
+        lock(state).note_open(&node, &opened);
         match opened {
             Ok(channel) => {
                 self.open_failed.remove(&node.path);

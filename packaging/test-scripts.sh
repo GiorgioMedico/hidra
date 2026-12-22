@@ -26,12 +26,12 @@ trap 'rm -rf "$tmp"' EXIT
 python3 -Bm doctest third-party.py
 arch_install | diff - hidra.install || { echo "run packaging/test-scripts.sh --write"; exit 1; }
 
-# A /sys with one Logitech receiver and one other device.
+# A /sys with one Bolt receiver, one Unifying receiver and a device of another maker.
 mkdir -p "$tmp/tools" "$tmp/stubs" "$tmp/broken" "$tmp/sys/class/misc/uinput"
-for id in 0:06CB 1:046D; do
-    device=$tmp/sys/devices/0003:${id#*:}:C548.000${id%:*}
-    mkdir -p "$device" "$tmp/sys/class/hidraw/hidraw${id%:*}"
-    ln -s "$device" "$tmp/sys/class/hidraw/hidraw${id%:*}/device"
+for id in 0:06CB:C548 1:046D:C548 2:046D:C52B; do
+    device=$tmp/sys/devices/0003:${id#*:}.000${id%%:*}
+    mkdir -p "$device" "$tmp/sys/class/hidraw/hidraw${id%%:*}"
+    ln -s "$device" "$tmp/sys/class/hidraw/hidraw${id%%:*}/device"
 done
 for tool in sed readlink; do ln -s "$(command -v $tool)" "$tmp/tools/"; done
 for name in systemctl udevadm modprobe; do

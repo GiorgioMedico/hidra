@@ -15,7 +15,7 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "hidractl", version)]
 struct Cli {
-    /// hidraw node to use (default: the first HID++ node, by hidraw number)
+    /// hidraw node to use (default: the first Bolt receiver, else the first HID++ node)
     #[arg(long)]
     node: Option<PathBuf>,
     /// Device index on the receiver, decimal or 0x-hex (default: the first online
