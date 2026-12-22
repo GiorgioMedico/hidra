@@ -2,7 +2,9 @@
 
 use crate::state::State;
 use crate::worker::{WorkerMsg, lock};
-use hidra_config::{Config, LoadOutcome, PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER};
+use hidra_config::{
+    Config, LoadOutcome, PROBLEM_CONFIG, PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,11 +32,14 @@ pub fn conflicting_processes(proc_dir: &Path) -> Vec<String> {
 /// Codes for what keeps the devices from working as the user chose; processes are looked up
 /// now, the rest is what `state` remembers.
 pub fn problems(state: &Mutex<State>, proc_dir: &Path) -> Vec<String> {
-    let (receiver, input) = {
+    let known = {
         let state = lock(state); // not held while /proc is read: the workers need it
-        (state.receiver_no_access(), state.input_no_access)
+        [
+            (state.receiver_no_access(), PROBLEM_RECEIVER),
+            (state.input_no_access, PROBLEM_INPUT),
+            (state.config_set_aside, PROBLEM_CONFIG),
+        ]
     };
-    let known = [(receiver, PROBLEM_RECEIVER), (input, PROBLEM_INPUT)];
     let mut found: Vec<String> = known
         .iter()
         .filter(|(on, _)| *on)
@@ -47,23 +52,34 @@ pub fn problems(state: &Mutex<State>, proc_dir: &Path) -> Vec<String> {
     found
 }
 
-/// Loads the config; the flag is true when the file is unusable and must not be saved.
-pub fn load_config(path: &Path) -> (Config, bool) {
+/// What became of the config file at the start.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigFile {
+    /// Read, or not there yet.
+    Usable,
+    /// Invalid: moved aside, a new one takes its place.
+    SetAside,
+    /// Still there but unreadable: it must not be saved.
+    Unusable,
+}
+
+/// Loads the config, or the defaults when the file is no use.
+pub fn load_config(path: &Path) -> (Config, ConfigFile) {
     match hidra_config::load(path) {
-        LoadOutcome::Loaded(config) => (config, false),
-        LoadOutcome::Missing => (Config::default(), false),
+        LoadOutcome::Loaded(config) => (config, ConfigFile::Usable),
+        LoadOutcome::Missing => (Config::default(), ConfigFile::Usable),
         LoadOutcome::Corrupt { backup, reason } => {
             eprintln!(
                 "hidrad: config is invalid ({reason}); moved to {}, starting with defaults",
                 backup.display()
             );
-            (Config::default(), false)
+            (Config::default(), ConfigFile::SetAside)
         }
         LoadOutcome::Unusable { reason } => {
             eprintln!(
                 "hidrad: config is unusable ({reason}); running read-only, config will not be saved"
             );
-            (Config::default(), true)
+            (Config::default(), ConfigFile::Unusable)
         }
     }
 }

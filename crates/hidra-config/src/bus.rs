@@ -13,6 +13,8 @@ pub const LANGUAGE_CHANGED: &str = "LanguageChanged";
 pub const PROBLEM_RECEIVER: &str = "receiver-no-access";
 /// No virtual input device, so no action can be carried out.
 pub const PROBLEM_INPUT: &str = "input-no-access";
+/// The config file could not be read and was moved aside: the settings start from new ones.
+pub const PROBLEM_CONFIG: &str = "config-set-aside";
 /// Another program drives the same mouse; followed by its process name.
 pub const PROBLEM_CONFLICT: &str = "conflict:";
 

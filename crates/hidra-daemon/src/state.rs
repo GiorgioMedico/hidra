@@ -41,6 +41,8 @@ pub struct State {
     pub config_path: PathBuf,
     /// The config file was unusable: never write it.
     pub read_only: bool,
+    /// The config file was invalid and moved aside, and the user has changed nothing since.
+    pub config_set_aside: bool,
     /// Key: unit id, as in `config.devices`.
     pub live: BTreeMap<String, Live>,
     /// One low-battery monitor per device id.
@@ -71,6 +73,7 @@ impl State {
             config,
             config_path,
             read_only,
+            config_set_aside: false,
             live: BTreeMap::new(),
             low_battery: BTreeMap::new(),
             stopping: false,

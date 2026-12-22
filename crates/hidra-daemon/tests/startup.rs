@@ -8,8 +8,8 @@ use hidra_config::{CONFIG_VERSION, Config};
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;
 use hidra_daemon::startup::{
-    conflict_warning, conflicting_processes, forget_missing, load_config, problems, reap,
-    scan_error_is_new, should_log_failure, shutdown,
+    ConfigFile, conflict_warning, conflicting_processes, forget_missing, load_config, problems,
+    reap, scan_error_is_new, should_log_failure, shutdown,
 };
 use hidra_daemon::state::State;
 use hidra_daemon::worker::WorkerMsg;
@@ -152,22 +152,30 @@ fn input_problem_is_reported() {
 }
 
 #[test]
+fn a_config_set_aside_is_reported() {
+    let state = no_state();
+    state.lock().unwrap().config_set_aside = true;
+    let found = problems(&state, &temp_dir("set_aside"));
+    assert_eq!(found, ["config-set-aside"]);
+}
+
+#[test]
 fn corrupt_config_starts_with_default() {
     let dir = temp_dir("corrupt");
     let path = dir.join("config.toml");
     fs::write(&path, "this is not toml = = =").unwrap();
-    let (config, read_only) = load_config(&path);
+    let (config, file) = load_config(&path);
     assert_eq!(config, Config::default());
-    assert!(!read_only);
+    assert_eq!(file, ConfigFile::SetAside);
     assert!(!path.exists(), "corrupt file is moved aside");
 }
 
 #[test]
 fn missing_config_starts_with_default() {
     let dir = temp_dir("missing");
-    let (config, read_only) = load_config(&dir.join("config.toml"));
+    let (config, file) = load_config(&dir.join("config.toml"));
     assert_eq!(config, Config::default());
-    assert!(!read_only);
+    assert_eq!(file, ConfigFile::Usable);
 }
 
 #[test]
@@ -175,9 +183,9 @@ fn unusable_config_runs_read_only() {
     let dir = temp_dir("unusable");
     let path = dir.join("config.toml");
     fs::create_dir(&path).unwrap(); // reading a directory fails with a non-NotFound error
-    let (config, read_only) = load_config(&path);
+    let (config, file) = load_config(&path);
     assert_eq!(config, Config::default());
-    assert!(read_only);
+    assert_eq!(file, ConfigFile::Unusable);
     assert!(path.is_dir(), "left untouched");
 }
 
@@ -186,9 +194,9 @@ fn loaded_config_is_kept() {
     let dir = temp_dir("loaded");
     let path = dir.join("config.toml");
     fs::write(&path, format!("version = {CONFIG_VERSION}\n")).unwrap();
-    let (config, read_only) = load_config(&path);
+    let (config, file) = load_config(&path);
     assert_eq!(config.version, CONFIG_VERSION);
-    assert!(!read_only);
+    assert_eq!(file, ConfigFile::Usable);
 }
 
 #[test]

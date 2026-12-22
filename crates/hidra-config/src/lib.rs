@@ -12,8 +12,8 @@ mod store;
 
 pub use action::{Action, Direction, Gestures, Preset, Step, ThumbWheelCfg, preset_action};
 pub use bus::{
-    BUS_NAME, INTERFACE, LANGUAGE_CHANGED, OBJECT_PATH, PROBLEM_CONFLICT, PROBLEM_INPUT,
-    PROBLEM_RECEIVER, retry_delay,
+    BUS_NAME, INTERFACE, LANGUAGE_CHANGED, OBJECT_PATH, PROBLEM_CONFIG, PROBLEM_CONFLICT,
+    PROBLEM_INPUT, PROBLEM_RECEIVER, retry_delay,
 };
 pub use descriptor::{
     ControlDesc, ControlRef, Defaults, Descriptor, descriptor_dirs, find_descriptor,

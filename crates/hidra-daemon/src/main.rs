@@ -7,8 +7,8 @@ use hidra_daemon::dbus;
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output;
 use hidra_daemon::startup::{
-    PROC_DIR, conflict_warning, conflicting_processes, forget_missing, load_config, reap,
-    scan_error_is_new, should_log_failure, shutdown,
+    ConfigFile, PROC_DIR, conflict_warning, conflicting_processes, forget_missing, load_config,
+    reap, scan_error_is_new, should_log_failure, shutdown,
 };
 use hidra_daemon::state::State;
 use hidra_daemon::worker::{self, lock};
@@ -41,14 +41,15 @@ fn main() {
         eprintln!("{}", conflict_warning(&name));
     }
     let config_path = hidra_config::config_path();
-    let (config, read_only) = load_config(&config_path);
+    let (config, file) = load_config(&config_path);
     // `dbus::serve` replaces this no-op hook before any worker starts.
     let state = Arc::new(Mutex::new(State::new(
         config,
         config_path,
-        read_only,
+        file == ConfigFile::Unusable,
         Box::new(|_| {}),
     )));
+    lock(&state).config_set_aside = file == ConfigFile::SetAside;
     // The app asks for problems as soon as the name appears, before the first poll is over.
     // A scan that fails is logged by that poll.
     for node in discover::scan().unwrap_or_default() {

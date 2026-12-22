@@ -75,6 +75,7 @@ name = "Español"
 "{program} is open too and controls the same mouse. Close it to avoid conflicts." = "{program} también está abierto y controla el mismo ratón. Ciérralo para evitar conflictos."
 "Hidra is not allowed to use the receiver. Reinstall Hidra and restart the computer." = "Hidra no tiene permiso para usar el receptor. Reinstala Hidra y reinicia el equipo."
 "Hidra cannot send keys and scrolling, so the button actions do not work. Reinstall Hidra and restart the computer." = "Hidra no puede enviar teclas ni desplazamiento, así que las acciones de los botones no funcionan. Reinstala Hidra y reinicia el equipo."
+"Your saved settings could not be read, so Hidra started with new ones. The old file was kept." = "No se han podido leer los ajustes guardados, así que Hidra ha empezado con ajustes nuevos. El archivo antiguo se ha conservado."
 
 # Home and device pages
 "Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet." = "Conecta un ratón Logitech compatible con un receptor Logi Bolt. El Bluetooth y los receptores Unifying aún no son compatibles."

@@ -115,6 +115,7 @@ impl HidraApi {
             ApiError::Io(format!("cannot save {}: {e}", state.config_path.display()))
         })?;
         state.config = config;
+        state.config_set_aside = false; // the user goes on from here: no need to say it any more
         Ok(())
     }
 
@@ -227,7 +228,7 @@ impl Hidra1 {
     }
 
     /// What keeps the devices from working as the user chose: `receiver-no-access`,
-    /// `input-no-access`, `conflict:logid`, `conflict:solaar`. Empty when all is well.
+    /// `input-no-access`, `config-set-aside`, `conflict:logid`, `conflict:solaar`. Empty when all is well.
     fn list_problems(&self) -> Vec<String> {
         self.0.list_problems()
     }
@@ -657,8 +658,10 @@ mod tests {
     #[test]
     fn set_settings_saves_offline_device() {
         let f = fixture("offline", false, false);
+        lock(&f.api.state).config_set_aside = true;
         let json = serde_json::to_string(&dpi(1600)).unwrap();
         assert_eq!(f.api.set_settings(ID, &json), Ok(()));
+        assert!(!lock(&f.api.state).config_set_aside, "nothing to tell now");
         assert_eq!(saved(&f.path), dpi(1600));
         let view: DeviceView = serde_json::from_str(&f.api.get_device(ID).unwrap()).unwrap();
         assert_eq!(view.settings, dpi(1600));

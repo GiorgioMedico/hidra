@@ -3,7 +3,7 @@
 
 use crate::client::NO_ANSWER;
 use hidra_config::lang::{Text, tr, trf, txt};
-use hidra_config::{PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER};
+use hidra_config::{PROBLEM_CONFIG, PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER};
 
 /// What the daemon's own errors are called (`ApiError`); anything else on the bus is
 /// systemd's, the bus's or zbus's, and its text may carry a path or an address.
@@ -131,6 +131,9 @@ fn problem(code: &str) -> Option<String> {
         ),
         PROBLEM_INPUT => tr(
             "Hidra cannot send keys and scrolling, so the button actions do not work. Reinstall Hidra and restart the computer.",
+        ),
+        PROBLEM_CONFIG => tr(
+            "Your saved settings could not be read, so Hidra started with new ones. The old file was kept.",
         ),
         _ => return None,
     };
@@ -295,6 +298,11 @@ mod tests {
             say(&["input-no-access"]),
             "Hidra cannot send keys and scrolling, so the button actions do not work. Reinstall \
              Hidra and restart the computer."
+        );
+        assert_eq!(
+            say(&["config-set-aside"]),
+            "Your saved settings could not be read, so Hidra started with new ones. The old file \
+             was kept."
         );
         assert_eq!(
             say(&conflicts),

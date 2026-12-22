@@ -88,6 +88,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
 |---|---|
 | `receiver-no-access` | a Logi Bolt receiver is there, but hidrad has no permission to open it |
 | `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every 3 s, and the buttons work as soon as it has access |
+| `config-set-aside` | the config file was not valid, so hidrad moved it to `config.toml.bad-<time>` beside it and started with new settings; gone after the next change or start |
 | `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |
 
 > **Warning:** do not run logid or Solaar at the same time as hidrad. They fight over the same device settings, and the mouse ends up with whichever one wrote last.
