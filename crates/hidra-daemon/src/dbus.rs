@@ -5,7 +5,7 @@ use crate::startup::{self, PROC_DIR};
 use crate::state::{DeviceHandle, State};
 use crate::validate::{self, Caps};
 use crate::worker::{WorkerMsg, lock};
-use hidra_config::{Action, Config, INTERFACE, OBJECT_PATH, Settings};
+use hidra_config::{Action, Config, GESTURE_THRESHOLD_RANGE, INTERFACE, OBJECT_PATH, Settings};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -15,9 +15,6 @@ use zbus::blocking::connection::Builder;
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalEmitter;
 use zbus::{DBusError, interface};
-
-/// Accepted gesture distance in raw XY units, for `SetGestureThreshold`.
-const GESTURE_THRESHOLD_RANGE: std::ops::RangeInclusive<u16> = 10..=500;
 
 #[derive(Debug, PartialEq, DBusError)]
 #[zbus(prefix = "io.github.giorgiomedico.Hidra1.Error")]
@@ -30,7 +27,7 @@ pub enum ApiError {
 
 /// The API without D-Bus, so it can be tested without a bus.
 pub struct HidraApi {
-    state: Arc<Mutex<State>>,
+    pub(crate) state: Arc<Mutex<State>>,
 }
 
 impl HidraApi {
@@ -96,7 +93,11 @@ impl HidraApi {
     }
 
     /// Asks the worker to apply the saved config (if online), then signals the change.
-    fn apply_and_notify(&self, id: &str, handle: Option<DeviceHandle>) -> Result<(), ApiError> {
+    pub(crate) fn apply_and_notify(
+        &self,
+        id: &str,
+        handle: Option<DeviceHandle>,
+    ) -> Result<(), ApiError> {
         let sent = handle.map_or(Ok(()), |(worker, index)| {
             worker
                 .send(WorkerMsg::Apply { index })
@@ -107,7 +108,7 @@ impl HidraApi {
     }
 
     /// Saves `config`, then adopts it, so a failed write leaves memory and disk in agreement.
-    fn write_config(state: &mut State, config: Config) -> Result<(), ApiError> {
+    pub(crate) fn write_config(state: &mut State, config: Config) -> Result<(), ApiError> {
         if state.read_only {
             return Err(ApiError::Io(READ_ONLY.to_string()));
         }
@@ -182,7 +183,11 @@ fn check_merged(
 }
 
 /// `dpi::supported` failed at bring-up: `validate` cannot range-check any DPI value.
-fn check_dpi_unchecked(id: &str, current: &Settings, merged: &Settings) -> Result<(), ApiError> {
+pub(crate) fn check_dpi_unchecked(
+    id: &str,
+    current: &Settings,
+    merged: &Settings,
+) -> Result<(), ApiError> {
     let buttons_changed = merged.buttons != current.buttons;
     let thumb_changed = merged.thumbwheel != current.thumbwheel;
     let dpi_in_buttons = buttons_changed && merged.buttons.values().any(uses_dpi);
@@ -212,7 +217,7 @@ fn uses_dpi(action: &Action) -> bool {
     }
 }
 
-const READ_ONLY: &str =
+pub(crate) const READ_ONLY: &str =
     "config is read-only (the config file was unusable at startup); settings not saved";
 
 const SERIALIZES: &str = "a DeviceView has only string keys and plain values";
@@ -246,6 +251,17 @@ impl Hidra1 {
     /// Gesture distance in raw XY units, 10..=500.
     fn set_gesture_threshold(&self, id: &str, value: u16) -> Result<(), ApiError> {
         self.0.set_gesture_threshold(id, value)
+    }
+
+    /// The whole config as the text of a settings file.
+    fn export_settings(&self) -> Result<String, ApiError> {
+        self.0.export_settings()
+    }
+
+    /// Applies a settings file's text; `replace` or merge. A copy of the config file is kept
+    /// beside it first.
+    fn import_settings(&self, text: &str, replace: bool) -> Result<(), ApiError> {
+        self.0.import_settings(text, replace)
     }
 
     /// Declared for introspection; emitted by `emit_changes`.
@@ -292,101 +308,11 @@ fn emit_changes(conn: &Connection, ids: &Receiver<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Live;
-    use crate::validate::mx3s_caps;
-    use hidra_config::{
-        Action, BUS_NAME, Config, DeviceConfig, DeviceView, LoadOutcome, SmartShiftCfg,
-    };
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::fixture::{Fixture, ID, dpi, fixture, initial_settings, saved, seed, without_range};
+    use hidra_config::{Action, BUS_NAME, DeviceView, LoadOutcome, SmartShiftCfg};
+    use std::fs;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
-    use std::{fs, process};
-
-    const ID: &str = "12345678";
-    struct Fixture {
-        api: HidraApi,
-        path: PathBuf,
-        changes: Arc<AtomicUsize>,
-        /// What `HidraApi` sends to the online device's worker.
-        worker: Receiver<WorkerMsg>,
-    }
-
-    fn temp_config(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hidra-daemon-{}-{test}", process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("config.toml")
-    }
-
-    fn initial_settings() -> Settings {
-        Settings {
-            dpi: Some(1000),
-            ..Settings::default()
-        }
-    }
-
-    /// One known device, online or not, config saved to disk.
-    fn fixture(test: &str, online: bool, read_only: bool) -> Fixture {
-        let path = temp_config(test);
-        let mut config = Config::default();
-        let default = initial_settings();
-        let name = "MX Master 3S".to_string();
-        config.devices.insert(
-            ID.into(),
-            DeviceConfig {
-                name,
-                default,
-                gesture_threshold: None,
-            },
-        );
-        hidra_config::save(&path, &config).unwrap();
-        let changes = Arc::new(AtomicUsize::new(0));
-        let counter = changes.clone();
-        let hook = Box::new(move |_: &str| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        let mut state = State::new(config, path.clone(), read_only, hook);
-        let (sender, worker) = mpsc::channel();
-        let live = Live {
-            name: "MX Master 3S".into(),
-            online,
-            battery: None,
-            caps: Some(mx3s_caps()),
-            errors: Vec::new(),
-            handle: online.then_some((sender, 1)),
-        };
-        state.live.insert(ID.into(), live);
-        let api = HidraApi::new(Arc::new(Mutex::new(state)));
-        Fixture {
-            api,
-            path,
-            changes,
-            worker,
-        }
-    }
-
-    fn saved(path: &Path) -> Settings {
-        match hidra_config::load(path) {
-            LoadOutcome::Loaded(c) => c.devices[ID].default.clone(),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn dpi(dpi: u16) -> Settings {
-        Settings {
-            dpi: Some(dpi),
-            ..Settings::default()
-        }
-    }
-
-    /// Replaces the saved settings, in memory and on disk.
-    fn seed(f: &Fixture, settings: Settings) {
-        let mut state = lock(&f.api.state);
-        let mut config = state.config.clone();
-        config.devices.get_mut(ID).unwrap().default = settings;
-        hidra_config::save(&f.path, &config).unwrap();
-        state.config = config;
-    }
 
     fn smartshift(threshold: u8) -> Option<SmartShiftCfg> {
         Some(SmartShiftCfg {
@@ -551,11 +477,6 @@ mod tests {
         assert!(matches!(r(ID, bad_key), Err(ApiError::Invalid(_))));
         assert_eq!(fs::read(&f.path).unwrap(), before);
         assert_eq!(f.changes.load(Ordering::SeqCst), 0);
-    }
-
-    /// The device was not seen since startup (or `dpi::supported` failed).
-    fn without_range(f: &Fixture) {
-        lock(&f.api.state).live.get_mut(ID).unwrap().caps = None;
     }
 
     #[test]

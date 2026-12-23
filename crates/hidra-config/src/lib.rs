@@ -9,6 +9,7 @@ mod descriptor;
 pub mod lang;
 mod model;
 mod store;
+mod transfer;
 
 pub use action::{Action, Direction, Gestures, Preset, Step, ThumbWheelCfg, preset_action};
 pub use bus::{
@@ -22,6 +23,7 @@ pub use descriptor::{
 pub use model::{
     BATTERY_LOW_PERCENT, BATTERY_REARM_PERCENT, BatteryView, CONFIG_VERSION, CapsView, Config,
     ControlView, DeviceConfig, DeviceView, DpiRangeView, DpiView, GESTURE_THRESHOLD_DEFAULT,
-    Settings, SmartShiftCfg, WheelCfg,
+    GESTURE_THRESHOLD_RANGE, Settings, SmartShiftCfg, WheelCfg,
 };
-pub use store::{LoadOutcome, config_path, load, save};
+pub use store::{LoadOutcome, backup_before_import, config_path, load, save};
+pub use transfer::{IMPORT_MAX_BYTES, ImportError, export_text, parse_import};

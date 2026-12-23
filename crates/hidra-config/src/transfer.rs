@@ -1,0 +1,465 @@
+//! Settings export and import: the file's text, and how a file's devices merge into the config.
+
+use std::collections::BTreeSet;
+
+use crate::action::Action;
+use crate::model::{CONFIG_VERSION, Config, DeviceConfig, GESTURE_THRESHOLD_RANGE, Settings};
+
+/// Import text over this size is refused.
+pub const IMPORT_MAX_BYTES: usize = 1_048_576;
+
+#[derive(Debug, PartialEq)]
+pub enum ImportError {
+    /// Not a Hidra settings file; the text says what is wrong, for the log.
+    NotSettings(String),
+    /// Written by a newer Hidra: this one cannot tell what it means.
+    NewerVersion,
+}
+
+/// Parses and checks a settings file (no device is needed for these checks). A newer version is told apart before the strict parse,
+/// because it may have fields this version rejects.
+pub fn parse_import(text: &str) -> Result<Config, ImportError> {
+    let not_settings = |why: String| ImportError::NotSettings(why);
+    if text.len() > IMPORT_MAX_BYTES {
+        return Err(not_settings(format!("over {IMPORT_MAX_BYTES} bytes")));
+    }
+    let table: toml::Table = toml::from_str(text).map_err(|e| not_settings(e.to_string()))?;
+    if let Some(toml::Value::Integer(v)) = table.get("version")
+        && *v > i64::from(CONFIG_VERSION)
+    {
+        return Err(ImportError::NewerVersion);
+    }
+    let cfg: Config = toml::from_str(text).map_err(|e| not_settings(e.to_string()))?;
+    if cfg.version != CONFIG_VERSION {
+        return Err(not_settings(format!("unsupported version {}", cfg.version)));
+    }
+    if cfg.devices.is_empty() {
+        return Err(not_settings("no devices".to_string()));
+    }
+    for (id, device) in &cfg.devices {
+        // Only what needs no device: DPI is checked against the device's range later.
+        device
+            .default
+            .validate(None)
+            .map_err(|e| not_settings(format!("{id}: {e}")))?;
+        if let Some(t) = device.gesture_threshold
+            && !GESTURE_THRESHOLD_RANGE.contains(&t)
+        {
+            return Err(not_settings(format!(
+                "gesture threshold {t} of {id} is outside {}..={}",
+                GESTURE_THRESHOLD_RANGE.start(),
+                GESTURE_THRESHOLD_RANGE.end()
+            )));
+        }
+    }
+    Ok(cfg)
+}
+
+/// The config as the text of a settings file.
+pub fn export_text(cfg: &Config) -> Result<String, toml::ser::Error> {
+    toml::to_string(cfg)
+}
+
+impl Config {
+    /// `self` with the file's devices applied, and the local ids that changed or were added.
+    /// Devices the file does not mention stay as they are. Replace makes a device's `default`
+    /// and `gesture_threshold` the file's; merge overlays the file on them. The local `name`
+    /// is kept, and a button that is `default` in the file ends up not saved.
+    pub fn imported(&self, file: &Config, replace: bool) -> (Config, Vec<String>) {
+        let mut out = self.clone();
+        let mut changed = Vec::new();
+        for (file_id, theirs) in &file.devices {
+            let id = self.local_id(file, file_id, theirs);
+            let mut device = match self.devices.get(&id) {
+                None => theirs.clone(),
+                Some(mine) if replace => DeviceConfig {
+                    name: mine.name.clone(),
+                    default: theirs.default.clone(),
+                    gesture_threshold: theirs.gesture_threshold,
+                },
+                Some(mine) => DeviceConfig {
+                    name: mine.name.clone(),
+                    default: mine.default.merged(&theirs.default),
+                    gesture_threshold: theirs.gesture_threshold.or(mine.gesture_threshold),
+                },
+            };
+            device
+                .default
+                .buttons
+                .retain(|key, _| theirs.default.buttons.get(key) != Some(&Action::Default));
+            if self.devices.get(&id) != Some(&device) {
+                changed.push(id.clone());
+            }
+            out.devices.insert(id, device);
+        }
+        out.extra.extend(file.extra.clone());
+        (out, changed)
+    }
+
+    /// The local id a file device is applied under. Another mouse of the same model: an id
+    /// unknown here, whose name is that of exactly one local device the file does not mention,
+    /// and the only such file device with that name.
+    fn local_id(&self, file: &Config, file_id: &str, theirs: &DeviceConfig) -> String {
+        if self.devices.contains_key(file_id) {
+            return file_id.to_string();
+        }
+        let named = |name: &str| theirs.name == name;
+        let local: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|(id, d)| !file.devices.contains_key(*id) && named(&d.name))
+            .collect();
+        let same_name_in_file = file
+            .devices
+            .iter()
+            .filter(|(id, d)| !self.devices.contains_key(*id) && named(&d.name))
+            .count();
+        match local.as_slice() {
+            [(id, _)] if same_name_in_file == 1 => (*id).clone(),
+            _ => file_id.to_string(),
+        }
+    }
+
+    /// Every shell command the config would run, anywhere in its actions, in order, once each.
+    pub fn commands(&self) -> Vec<&str> {
+        let mut found = Vec::new();
+        for device in self.devices.values() {
+            settings_commands(&device.default, &mut found);
+        }
+        let mut seen = BTreeSet::new();
+        found.retain(|c| seen.insert(*c));
+        found
+    }
+}
+
+fn settings_commands<'a>(s: &'a Settings, out: &mut Vec<&'a str>) {
+    for action in s.buttons.values() {
+        action_commands(action, out);
+    }
+    if let Some(tw) = &s.thumbwheel {
+        for action in [&tw.left, &tw.right].into_iter().flatten() {
+            action_commands(action, out);
+        }
+    }
+}
+
+fn action_commands<'a>(action: &'a Action, out: &mut Vec<&'a str>) {
+    match action {
+        Action::Command { command } => out.push(command),
+        Action::Sequence { steps } => steps.iter().for_each(|s| action_commands(&s.action, out)),
+        Action::Gestures(g) => [&g.none, &g.up, &g.down, &g.left, &g.right]
+            .into_iter()
+            .flatten()
+            .for_each(|a| action_commands(a, out)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{Gestures, Step, ThumbWheelCfg};
+    fn cfg(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    fn device(name: &str, settings: Settings) -> DeviceConfig {
+        DeviceConfig {
+            name: name.into(),
+            default: settings,
+            gesture_threshold: None,
+        }
+    }
+
+    fn config(devices: &[(&str, DeviceConfig)]) -> Config {
+        Config {
+            devices: devices
+                .iter()
+                .map(|(id, d)| ((*id).to_string(), d.clone()))
+                .collect(),
+            ..Config::default()
+        }
+    }
+
+    fn dpi(dpi: u16) -> Settings {
+        Settings {
+            dpi: Some(dpi),
+            ..Settings::default()
+        }
+    }
+
+    fn keys(k: &str) -> Action {
+        Action::Keys {
+            keys: vec![k.into()],
+        }
+    }
+
+    fn command(c: &str) -> Action {
+        Action::Command { command: c.into() }
+    }
+
+    fn buttons(list: &[(&str, Action)]) -> Settings {
+        Settings {
+            buttons: list
+                .iter()
+                .map(|(k, a)| ((*k).to_string(), a.clone()))
+                .collect(),
+            ..Settings::default()
+        }
+    }
+
+    const MX: &str = "MX Master 3S";
+
+    #[test]
+    fn replace_takes_the_files_default_and_threshold() {
+        let mut mine = device(MX, dpi(1000));
+        mine.default.wheel = Some(crate::model::WheelCfg {
+            high_res: true,
+            inverted: false,
+        });
+        mine.gesture_threshold = Some(80);
+        let local = config(&[("A", mine)]);
+        let file = config(&[("A", device("Other name", dpi(1600)))]);
+        let (out, changed) = local.imported(&file, true);
+        assert_eq!(changed, ["A"]);
+        let got = &out.devices["A"];
+        assert_eq!(got.name, MX);
+        assert_eq!(got.default, dpi(1600));
+        assert_eq!(got.gesture_threshold, None);
+    }
+
+    #[test]
+    fn merge_keeps_what_the_file_leaves_unmanaged() {
+        let mut mine = device(MX, dpi(1000));
+        mine.default.buttons.insert("0x0053".into(), keys("KEY_A"));
+        mine.gesture_threshold = Some(80);
+        let local = config(&[("A", mine)]);
+        let theirs = buttons(&[("0x0056", keys("KEY_B"))]);
+        let file = config(&[("A", device(MX, theirs))]);
+        let (out, changed) = local.imported(&file, false);
+        assert_eq!(changed, ["A"]);
+        let got = &out.devices["A"];
+        assert_eq!(got.default.dpi, Some(1000));
+        assert_eq!(got.default.buttons.len(), 2);
+        assert_eq!(got.gesture_threshold, Some(80));
+        let mut file = file;
+        file.devices.get_mut("A").unwrap().gesture_threshold = Some(120);
+        assert_eq!(
+            local.imported(&file, false).0.devices["A"].gesture_threshold,
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn devices_the_file_does_not_mention_stay() {
+        let local = config(&[
+            ("A", device(MX, dpi(1000))),
+            ("B", device("Other", dpi(800))),
+        ]);
+        let file = config(&[("A", device(MX, dpi(1600)))]);
+        for replace in [true, false] {
+            let (out, changed) = local.imported(&file, replace);
+            assert_eq!(changed, ["A"]);
+            assert_eq!(out.devices["B"], local.devices["B"]);
+        }
+    }
+
+    #[test]
+    fn nothing_to_change_lists_nothing() {
+        let local = config(&[("A", device(MX, dpi(1000)))]);
+        for replace in [true, false] {
+            assert_eq!(
+                local.imported(&local.clone(), replace),
+                (local.clone(), vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn default_button_in_the_file_is_not_saved() {
+        let mut mine = device(MX, Settings::default());
+        mine.default.buttons.insert("0x0053".into(), keys("KEY_A"));
+        mine.default.buttons.insert("0x0056".into(), keys("KEY_B"));
+        let local = config(&[("A", mine)]);
+        let theirs = buttons(&[("0x0053", Action::Default), ("0x0056", keys("KEY_C"))]);
+        let file = config(&[
+            ("A", device(MX, theirs.clone())),
+            ("N", device("New", theirs)),
+        ]);
+        for replace in [true, false] {
+            let (out, _) = local.imported(&file, replace);
+            for id in ["A", "N"] {
+                let keys: Vec<_> = out.devices[id].default.buttons.keys().collect();
+                assert_eq!(keys, ["0x0056"], "{id} replace={replace}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_device_of_a_known_model_takes_the_local_id() {
+        let local = config(&[("A", device(MX, dpi(1000)))]);
+        let file = config(&[("Z", device(MX, dpi(1600)))]);
+        let (out, changed) = local.imported(&file, true);
+        assert_eq!(changed, ["A"]);
+        assert_eq!(out.devices.len(), 1);
+        assert_eq!(out.devices["A"].default.dpi, Some(1600));
+    }
+
+    #[test]
+    fn same_model_is_ambiguous_with_two_local_or_two_file_devices() {
+        let two_local = config(&[("A", device(MX, dpi(1))), ("B", device(MX, dpi(2)))]);
+        let file = config(&[("Z", device(MX, dpi(1600)))]);
+        let (out, changed) = two_local.imported(&file, true);
+        assert_eq!(changed, ["Z"]);
+        assert_eq!(out.devices.len(), 3);
+        assert_eq!(out.devices["A"].default.dpi, Some(1));
+
+        let local = config(&[("A", device(MX, dpi(1)))]);
+        let two_file = config(&[("Y", device(MX, dpi(5))), ("Z", device(MX, dpi(6)))]);
+        let (out, changed) = local.imported(&two_file, true);
+        assert_eq!(changed, ["Y", "Z"]);
+        assert_eq!(out.devices["A"].default.dpi, Some(1));
+        assert_eq!(out.devices.len(), 3);
+    }
+
+    #[test]
+    fn local_device_that_is_in_the_file_is_not_a_match() {
+        let local = config(&[("A", device(MX, dpi(1)))]);
+        let file = config(&[("A", device(MX, dpi(5))), ("Z", device(MX, dpi(6)))]);
+        let (out, changed) = local.imported(&file, true);
+        assert_eq!(changed, ["A", "Z"]);
+        assert_eq!(out.devices["A"].default.dpi, Some(5));
+        assert_eq!(out.devices["Z"].default.dpi, Some(6));
+    }
+
+    #[test]
+    fn other_model_is_added_under_its_own_id() {
+        let local = config(&[("A", device(MX, dpi(1)))]);
+        let file = config(&[("Z", device("MX Anywhere 3", dpi(6)))]);
+        let (out, changed) = local.imported(&file, false);
+        assert_eq!(changed, ["Z"]);
+        assert_eq!(out.devices["Z"].name, "MX Anywhere 3");
+    }
+
+    #[test]
+    fn top_level_extra_keys_are_taken_and_others_kept() {
+        let local = cfg("version = 1\nmine = 1\nboth = 1\n");
+        let file = cfg("version = 1\ntheirs = 2\nboth = 2\n");
+        for replace in [true, false] {
+            let (out, _) = local.imported(&file, replace);
+            assert_eq!(out.extra["mine"], toml::Value::Integer(1));
+            assert_eq!(out.extra["theirs"], toml::Value::Integer(2));
+            assert_eq!(out.extra["both"], toml::Value::Integer(2));
+        }
+    }
+
+    #[test]
+    fn commands_are_found_wherever_they_are() {
+        let step = |c: &str| Step {
+            delay_ms: 0,
+            action: command(c),
+        };
+        let gestures = Gestures {
+            up: Some(Box::new(command("up"))),
+            left: Some(Box::new(Action::Sequence {
+                steps: vec![step("seq")],
+            })),
+            ..Gestures::default()
+        };
+        let mut s = buttons(&[
+            ("0x0053", command("button")),
+            ("0x00C3", Action::Gestures(gestures)),
+        ]);
+        s.thumbwheel = Some(ThumbWheelCfg {
+            inverted: false,
+            interval: 2,
+            left: Some(command("tw-left")),
+            right: Some(command("tw-right")),
+        });
+        let c = config(&[
+            ("A", device(MX, s)),
+            ("B", device("X", buttons(&[("0x0053", command("button"))]))),
+        ]);
+        assert_eq!(c.commands(), ["button", "up", "seq", "tw-left", "tw-right"]);
+        assert!(Config::default().commands().is_empty());
+    }
+
+    const GOOD: &str = "version = 1\n[devices.A]\nname = \"MX\"\n[devices.A.default]\ndpi = 800\n";
+
+    #[test]
+    fn parse_import_accepts_a_settings_file() {
+        let c = parse_import(GOOD).unwrap();
+        assert_eq!(c.devices["A"].default.dpi, Some(800));
+        let with_threshold = format!("{GOOD}\n").replace(
+            "[devices.A.default]",
+            "gesture_threshold = 500\n[devices.A.default]",
+        );
+        assert_eq!(
+            parse_import(&with_threshold).unwrap().devices["A"].gesture_threshold,
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn parse_import_refuses_what_is_not_a_settings_file() {
+        let not = |text: &str| {
+            assert!(
+                matches!(parse_import(text), Err(ImportError::NotSettings(_))),
+                "{text:?}"
+            );
+        };
+        not("");
+        not("version = 1\n");
+        not("hello world");
+        not("\u{0}\u{1}\u{2}");
+        not("[devices.A]\nname = \"MX\"\n[devices.A.default]\n");
+        not("version = 0\n[devices.A]\nname = \"MX\"\n[devices.A.default]\n");
+        not("version = \"1\"\n");
+        not(&GOOD.replace("dpi", "dpii"));
+        not(&GOOD.replace("name = \"MX\"\n", "name = \"MX\"\ngesture_threshold = 9\n"));
+        not(&GOOD.replace(
+            "name = \"MX\"\n",
+            "name = \"MX\"\ngesture_threshold = 501\n",
+        ));
+        not(&GOOD.replace(
+            "name = \"MX\"\n",
+            "name = \"MX\"\ngesture_threshold = 70000\n",
+        ));
+        not(&GOOD.replace(
+            "dpi = 800",
+            "smartshift = { enabled = true, threshold = 0 }",
+        ));
+        not(&GOOD.replace(
+            "dpi = 800",
+            "smartshift = { enabled = true, threshold = 255 }",
+        ));
+        not(&format!("{GOOD}#{}", "x".repeat(IMPORT_MAX_BYTES)));
+    }
+
+    #[test]
+    fn parse_import_tells_a_newer_version_before_the_strict_parse() {
+        let newer = "version = 2\n[devices.A]\nname = \"MX\"\nfuture = true\n[devices.A.default]\ndpi = 800\n";
+        assert_eq!(parse_import(newer), Err(ImportError::NewerVersion));
+        assert_eq!(
+            parse_import("version = 2\n"),
+            Err(ImportError::NewerVersion)
+        );
+        // Not TOML at all: nothing says it is newer.
+        assert!(matches!(
+            parse_import(
+                "version = 99
+not toml ["
+            ),
+            Err(ImportError::NotSettings(_))
+        ));
+    }
+
+    #[test]
+    fn export_then_import_replace_is_equal() {
+        let local = cfg(include_str!("../../../tests/fixtures/example-config.toml"));
+        let text = export_text(&local).unwrap();
+        let file = parse_import(&text).unwrap();
+        let (out, _) = Config::default().imported(&file, true);
+        assert_eq!(out, local);
+    }
+}

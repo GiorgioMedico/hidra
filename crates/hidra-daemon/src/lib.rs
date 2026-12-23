@@ -5,10 +5,13 @@ pub mod battery;
 pub mod dbus;
 pub mod divert;
 pub mod exec;
+#[cfg(test)]
+mod fixture;
 pub mod input;
 pub mod output;
 pub(crate) mod setup;
 pub mod startup;
 pub mod state;
+mod transfer;
 pub mod validate;
 pub mod worker;

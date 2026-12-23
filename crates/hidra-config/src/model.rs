@@ -10,6 +10,8 @@ use crate::action::{Action, ThumbWheelCfg};
 pub const CONFIG_VERSION: u32 = 1;
 /// Gesture distance in raw XY units when `DeviceConfig::gesture_threshold` is `None`.
 pub const GESTURE_THRESHOLD_DEFAULT: u16 = 50;
+/// Accepted gesture distance in raw XY units.
+pub const GESTURE_THRESHOLD_RANGE: std::ops::RangeInclusive<u16> = 10..=500;
 /// A discharging device at or below this charge is low: `hidrad` notifies once.
 pub const BATTERY_LOW_PERCENT: u8 = 10;
 /// At or above this charge, or while charging, the low-battery notice is armed again.

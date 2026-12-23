@@ -83,22 +83,56 @@ fn quarantine(path: &Path, reason: String) -> LoadOutcome {
 
 /// Renames `path` to the first free `<name>.bad-<unix_ts>[-n]`.
 fn move_aside(path: &Path) -> io::Result<PathBuf> {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let file_name = path.file_name().unwrap_or(OsStr::new(FILE_NAME));
     for attempt in 0..=MAX_BACKUP_SUFFIX {
-        let mut name = file_name.to_owned();
-        name.push(format!(".bad-{secs}"));
-        if attempt > 0 {
-            name.push(format!("-{attempt}"));
-        }
-        let backup = path.with_file_name(name);
+        let backup = numbered(path, "bad", attempt);
         // check-then-rename race is acceptable: hidrad is the only writer
         if !backup.exists() {
             fs::rename(path, &backup)?;
             return Ok(backup);
         }
+    }
+    Err(io::Error::other("too many existing backups"))
+}
+
+/// `<name>.<tag>-<unix_ts>`, and `-<attempt>` after it from the second try on.
+fn numbered(path: &Path, tag: &str, attempt: u32) -> PathBuf {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut name = path.file_name().unwrap_or(OsStr::new(FILE_NAME)).to_owned();
+    name.push(format!(".{tag}-{secs}"));
+    if attempt > 0 {
+        name.push(format!("-{attempt}"));
+    }
+    path.with_file_name(name)
+}
+
+/// Copies the config file to the first free `<name>.before-import-<unix_ts>[-n]` beside it,
+/// before an import overwrites it. `None` when there is no file yet. A link is copied by
+/// content. A failed copy leaves no partial backup.
+pub fn backup_before_import(path: &Path) -> io::Result<Option<PathBuf>> {
+    let mut source = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for attempt in 0..=MAX_BACKUP_SUFFIX {
+        let backup = numbered(path, "before-import", attempt);
+        let created = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup);
+        let mut dest = match created {
+            Ok(dest) => dest,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let copied = io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+        if let Err(e) = copied {
+            let _ = fs::remove_file(&backup); // best effort: the copy error is the one to report
+            return Err(e);
+        }
+        return Ok(Some(backup));
     }
     Err(io::Error::other("too many existing backups"))
 }
@@ -311,6 +345,75 @@ wheel = { high_res = false, inverted = false }
         assert_ne!(first, second);
         assert_eq!(fs::read(&first).unwrap(), b"first = [");
         assert_eq!(fs::read(&second).unwrap(), b"second = [");
+    }
+
+    #[test]
+    fn backup_before_import_copies_beside_the_file() {
+        let dir = temp_dir("backup");
+        let path = dir.join("config.toml");
+        fs::write(&path, EXAMPLE).unwrap();
+        let backup = backup_before_import(&path).unwrap().unwrap();
+        assert_eq!(backup.parent(), Some(dir.as_path()));
+        let name = backup.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("config.toml.before-import-"), "{name}");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), EXAMPLE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), EXAMPLE);
+    }
+
+    #[test]
+    fn backup_before_import_does_not_overwrite_a_taken_name() {
+        let dir = temp_dir("backup_taken");
+        let path = dir.join("config.toml");
+        fs::write(&path, "first").unwrap();
+        let first = backup_before_import(&path).unwrap().unwrap();
+        fs::write(&path, "second").unwrap();
+        // The clock may tick between the two: take the name of the next second too.
+        let first_name = first.to_str().unwrap();
+        let (stem, secs) = first_name.rsplit_once('-').unwrap();
+        let next = format!("{stem}-{}", secs.parse::<u64>().unwrap() + 1);
+        fs::write(&next, "taken").unwrap();
+        let second = backup_before_import(&path).unwrap().unwrap();
+        // Whichever second it is, both names were taken.
+        assert!(second.to_str().unwrap().ends_with("-1"), "{second:?}");
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read(&next).unwrap(), b"taken");
+    }
+
+    #[test]
+    fn backup_before_import_without_a_file_is_none() {
+        let dir = temp_dir("backup_none");
+        assert_eq!(
+            backup_before_import(&dir.join("config.toml")).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn backup_before_import_of_a_link_copies_the_content() {
+        let dir = temp_dir("backup_link");
+        let (real, path) = (dir.join("dotfiles.toml"), dir.join("config.toml"));
+        fs::write(&real, EXAMPLE).unwrap();
+        std::os::unix::fs::symlink("dotfiles.toml", &path).unwrap();
+        let backup = backup_before_import(&path).unwrap().unwrap();
+        assert!(!fs::symlink_metadata(&backup).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), EXAMPLE);
+    }
+
+    #[test]
+    fn backup_before_import_failure_is_an_error() {
+        if is_root() {
+            return;
+        }
+        let dir = temp_dir("backup_fail");
+        let path = dir.join("config.toml");
+        fs::write(&path, EXAMPLE).unwrap();
+        set_mode(&dir, 0o555);
+        let out = backup_before_import(&path);
+        set_mode(&dir, 0o755);
+        assert!(out.is_err(), "{out:?}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
