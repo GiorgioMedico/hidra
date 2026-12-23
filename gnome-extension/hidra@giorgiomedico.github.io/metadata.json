@@ -1,0 +1,7 @@
+{
+    "uuid": "hidra@giorgiomedico.github.io",
+    "name": "Hidra",
+    "description": "Tells Hidra which application is in front, so that your mouse can behave differently in each one. Publishes only its identifier, on the session bus.",
+    "shell-version": ["46", "47", "48", "49", "50"],
+    "url": "https://github.com/GiorgioMedico/hidra"
+}

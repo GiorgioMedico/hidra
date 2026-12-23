@@ -29,6 +29,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: shellcheck packaging/*.sh packaging/scripts/*.sh packaging/PKGBUILD
       - run: packaging/test-scripts.sh
+      - run: node --input-type=module --check < gnome-extension/hidra@giorgiomedico.github.io/extension.js
 
   msrv:
     runs-on: ubuntu-latest
