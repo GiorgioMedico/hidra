@@ -27,6 +27,10 @@ contents:
   - { src: data/io.github.giorgiomedico.Hidra.metainfo.xml, dst: /usr/share/metainfo/io.github.giorgiomedico.Hidra.metainfo.xml }
   - { src: data/icons/io.github.giorgiomedico.Hidra.svg, dst: /usr/share/icons/hicolor/scalable/apps/io.github.giorgiomedico.Hidra.svg }
   - { src: data/icons/io.github.giorgiomedico.Hidra-symbolic.svg, dst: /usr/share/icons/hicolor/symbolic/apps/io.github.giorgiomedico.Hidra-symbolic.svg }
+  # GNOME Shell reads extensions from here. Not enabled by the package: the user does that.
+  - { dst: /usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io, type: dir }
+  - { src: gnome-extension/hidra@giorgiomedico.github.io/metadata.json, dst: /usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io/metadata.json }
+  - { src: gnome-extension/hidra@giorgiomedico.github.io/extension.js, dst: /usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io/extension.js }
   # The folders are named too, so that rpm removes them.
   - { dst: /usr/share/hidra, type: dir }
   - { src: devices, dst: /usr/share/hidra/devices, type: tree }

@@ -57,7 +57,7 @@ Installing Hidra lets the programs you run read the devices on your Logi Bolt re
 
 ## For developers
 
-Hidra is written in Rust: `crates/hidpp` (the HID++ protocol), `crates/hidra-daemon` (the service), `crates/hidra-gui` (the app), `crates/hidra-tray` (the top bar icon), `crates/hidra-config` (shared types and translations) and `crates/hidra-cli` (`hidractl`, for diagnostics). The app only talks to the service, over D-Bus.
+Hidra is written in Rust: `crates/hidpp` (the HID++ protocol), `crates/hidra-daemon` (the service), `crates/hidra-gui` (the app), `crates/hidra-tray` (the top bar icon), `crates/hidra-config` (shared types and translations) and `crates/hidra-cli` (`hidractl`, for diagnostics); `gnome-extension` is a small GNOME Shell extension that tells the service which application is in front. The app only talks to the service, over D-Bus.
 
 - [The service: running it from source, D-Bus interface, settings format, debugging](docs/service.md)
 

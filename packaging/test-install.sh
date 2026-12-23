@@ -65,6 +65,8 @@ check_files() {
         "/usr/share/applications/$id.desktop" "/usr/share/metainfo/$id.metainfo.xml" \
         "/usr/share/icons/hicolor/scalable/apps/$id.svg" \
         "/usr/share/icons/hicolor/symbolic/apps/$id-symbolic.svg" \
+        /usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io/metadata.json \
+        /usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io/extension.js \
         /usr/share/hidra/devices/mx-master-3s/device.toml \
         "$picture"; do
         [ -f "$file" ] || fail "missing: $file"
@@ -121,6 +123,13 @@ called() { grep -q -- "$1" /tmp/systemctl.log; }
 
 check_data() {
     desktop-file-validate "/usr/share/applications/$id.desktop"
+    "$python" - << 'END' || fail "the extension's metadata does not match its folder"
+import json, os
+folder = "/usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io"
+meta = json.load(open(folder + "/metadata.json"))
+assert meta["uuid"] == os.path.basename(folder), meta["uuid"]
+assert "50" in meta["shell-version"], meta["shell-version"]
+END
     appstreamcli validate --no-net "/usr/share/metainfo/$id.metainfo.xml"
     if command -v systemd-analyze > /dev/null; then
         XDG_RUNTIME_DIR=$(mktemp -d) systemd-analyze --user verify \

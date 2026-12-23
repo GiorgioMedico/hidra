@@ -12,6 +12,7 @@ For developers and for scripting. To use Hidra you do not need anything on this 
 | `/usr/lib/systemd/user/hidrad.service`, `hidra-tray.service` | user units, from `packaging/systemd/` |
 | `/usr/share/dbus-1/services/io.github.giorgiomedico.Hidra.Daemon.service` | starts `hidrad.service` when a program calls the service |
 | `/usr/lib/udev/rules.d/70-hidra.rules` | access to the receiver and to `/dev/uinput` for the user at the computer |
+| `/usr/share/gnome-shell/extensions/hidra@giorgiomedico.github.io/` | the GNOME Shell extension that tells `hidrad` which application is in front (see "The GNOME Shell extension"); the package does not enable it |
 | `/usr/share/hidra/devices/` | device descriptions and pictures |
 | `THIRD-PARTY-NOTICES`, in `/usr/share/doc/hidra/` or `/usr/share/licenses/hidra/` | licences of the libraries compiled into the programs, made by `packaging/third-party.py` |
 
@@ -184,6 +185,16 @@ The application in front is told to the daemon in memory (`State::set_active_app
 
 A field that the application's profile manages and the default profile does not (a DPI in the profile only, say) cannot go back to a value the config has. Entering the application reads the mouse's value first and leaving writes it back, as long as `hidrad` has not been restarted since; the thumb wheel's direction is treated the same way. If `hidrad` starts, or the mouse is set up from nothing, while such an application is in front, nothing is known to go back to and the value stays until the user chooses one. A value of a profile that the mouse cannot take is skipped and listed in `errors` as `apps.<app id>.<field>: ...`; the default profile's value is used for that field.
 
+#### The GNOME Shell extension
+
+`hidrad` learns which application is in front from a small GNOME Shell extension, `hidra@giorgiomedico.github.io` (`gnome-extension/`). While it is enabled it owns the session bus name `io.github.giorgiomedico.Hidra.Shell` and serves the object `/io/github/giorgiomedico/Hidra/Shell`, interface `io.github.giorgiomedico.HidraShell1`, with one read-only property, `ActiveApp` (`s`), and `PropertiesChanged` when it changes. The value is the `.desktop` file id of the application in front (`org.gnome.Terminal.desktop`), `wm-class:<WM_CLASS>` for a window that has no `.desktop` file, and `""` for the desktop, the overview and the shell itself. It is published only when the value changes. The extension publishes nothing else, logs nothing, and has no `session-modes`, so it is disabled on the lock screen, where the default profile applies.
+
+`hidrad` follows the name: it subscribes to the owner of the name and to `PropertiesChanged` first, then reads the owner and the property, and treats a signal as true only from the unique name that owns the name. It never starts anything: if the extension is not there (not installed, not enabled, disabled, the shell restarting) the application in front is none and the default profile applies; the daemon reads the value again when the name comes back, and a restarted `hidrad` reads the current one. A burst of changes (alt-tab) reaches the profile switch as its last value, after 150 ms without a change; the switch then waits its own 150 ms (above), so the mouse changes about 300 ms after the focus settled.
+
+The package installs the extension but does not enable it. After installing, log out and in (GNOME on Wayland finds new extensions only when the shell starts), then enable it in the Extensions app or with `gnome-extensions enable hidra@giorgiomedico.github.io`. From source, copy the folder into `~/.local/share/gnome-shell/extensions/`. The extension declares GNOME Shell 46 to 50, uses nothing that differs between them, and was tried on 50 only. Nothing follows the focus on KDE, X11 sessions or wlroots compositors: there the default profile always applies.
+
+To try the extension without touching your session, run `gnome-shell --wayland --headless --virtual-monitor 1280x720` inside a private `dbus-run-session --config-file=<a session bus config with no servicedir>` with a temporary `HOME`, `XDG_*` directories and `GSETTINGS_BACKEND=keyfile`, and read the property with `busctl --user get-property io.github.giorgiomedico.Hidra.Shell /io/github/giorgiomedico/Hidra/Shell io.github.giorgiomedico.HidraShell1 ActiveApp`. The follower has a test against a fake extension, ignored by default: it needs the same kind of private bus (the test says how).
+
 ### Actions
 
 Each binding has a `type`:
@@ -246,6 +257,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 
 - A device that stops answering while it is being set up can use up the 3 s that a stop has, so the diversion is not undone everywhere. The next start of `hidrad` clears it.
 - While a device does not answer (2 s for each request), changes and DPI, SmartShift and host actions for the other devices on the same receiver wait. Keys and scrolling do not.
+- Profiles per application follow the focus only on GNOME Shell with the extension enabled (tried on 50 only); elsewhere, and on the lock screen, the default profile applies.
 - A profile switch waits for every button of the mouse to be up (5 s at most), and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
