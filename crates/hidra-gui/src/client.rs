@@ -66,6 +66,11 @@ impl Client {
         answered(self.proxy.call("SetGestureThreshold", &(id, v))).await
     }
 
+    /// Puts the config back as it was before the last import.
+    pub async fn undo_import(&self) -> Result<(), String> {
+        answered(self.proxy.call("UndoImport", &())).await
+    }
+
     /// The whole config as the text of a settings file.
     pub async fn export(&self) -> Result<String, String> {
         answered(self.proxy.call("ExportSettings", &())).await

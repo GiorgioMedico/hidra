@@ -17,8 +17,13 @@ use std::rc::Rc;
 const UNDO_LABEL: Text = txt("Undo");
 
 pub enum Job {
-    Edit { id: String, edit: Edit },
+    Edit {
+        id: String,
+        edit: Edit,
+    },
     Import(Import),
+    /// Puts back what the last import changed.
+    UndoImport,
 }
 
 /// An edit that sends `overlay` as it is.
@@ -54,6 +59,7 @@ impl Shared {
         match job {
             Job::Edit { id, edit } => self.run_edit(&id, edit).await,
             Job::Import(import) => self.run_import(import).await,
+            Job::UndoImport => self.run_undo().await,
         }
     }
 
