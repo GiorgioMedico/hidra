@@ -119,7 +119,8 @@ impl Ui {
             let asked = client?.last_app().await.ok()?;
             (!asked.is_empty()).then_some(asked)
         };
-        app_picker::choose(&self.nav, &view.apps, last, move |app, name| {
+        let follows = self.switching.get() == shell::Switching::Works;
+        app_picker::choose(&self.nav, &view.apps, follows, last, move |app, name| {
             shared.push(super::edits::Job::Apps(AppsJob::Add {
                 id: id.clone(),
                 app,

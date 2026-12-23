@@ -16,7 +16,7 @@ const INTERFACE_XML = `
 </node>`;
 
 // A .desktop id, as Gio.AppInfo gives it; `wm-class:<WM_CLASS>` for a window with none;
-// "" for the desktop, the overview and the shell.
+// "" for the desktop and the shell; the overview leaves the last one in place.
 function activeApp() {
     const window = global.display.focus_window;
     if (window && window.get_window_type() === Meta.WindowType.DESKTOP)

@@ -17,8 +17,9 @@ const SEARCH_HINT: Text = txt("Search for an application");
 const NO_MATCH: Text = txt("No results");
 const NONE_LEFT: Text = txt("Every installed application is already here.");
 const LAST_USED: Text = txt("Last used");
-const NOT_HERE: Text =
-    txt("Not here? Use the application for a moment, then come back: it will be at the top.");
+const NOT_HERE: Text = txt(
+    "Not here, or its profile does not switch? Use the application for a moment, then come back: it will be at the top.",
+);
 const DIALOG_WIDTH: i32 = 420;
 const DIALOG_HEIGHT: i32 = 560;
 const ICON_SIZE: i32 = 32;
@@ -129,10 +130,12 @@ fn installed(id: &str) -> Option<gio::DesktopAppInfo> {
 
 /// Opens the dialog over `parent`. `on_pick` gets the id and the name of the one chosen.
 /// `last` answers with the application that was in front last, if the service knows one: the
-/// dialog does not wait for it, the row comes when it does.
+/// dialog does not wait for it, the row comes when it does. `follows`: the service is told of the
+/// application in front, so using one brings it to the top.
 pub fn choose(
     parent: &impl IsA<gtk::Widget>,
     taken: &BTreeMap<String, AppProfile>,
+    follows: bool,
     last: impl Future<Output = Option<String>> + 'static,
     on_pick: impl Fn(String, String) + 'static,
 ) {
@@ -167,7 +170,7 @@ pub fn choose(
         .content_height(DIALOG_HEIGHT)
         .build();
     let on_pick: Rc<dyn Fn(String, String)> = Rc::new(on_pick);
-    let view = body(&dialog, list, &icons, &on_pick);
+    let view = body(&dialog, list, &icons, follows, &on_pick);
     dialog.set_child(Some(&view.widget));
     dialog.present(Some(parent));
     let taken = taken.clone();
@@ -199,6 +202,7 @@ fn body(
     dialog: &adw::Dialog,
     list: Vec<Candidate>,
     icons: &[Option<gio::Icon>],
+    follows: bool,
     on_pick: &Rc<dyn Fn(String, String)>,
 ) -> Body {
     let search = gtk::SearchEntry::builder()
@@ -211,18 +215,7 @@ fn body(
     let rows = list_box();
     let empty = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let none = if list.is_empty() { NONE_LEFT } else { NO_MATCH };
-    for text in [none, NOT_HERE] {
-        empty.append(
-            &gtk::Label::builder()
-                .label(text.tr())
-                .css_classes(["dim-label"])
-                .wrap(true)
-                .justify(gtk::Justification::Center)
-                .margin_start(MARGIN)
-                .margin_end(MARGIN)
-                .build(),
-        );
-    }
+    empty.append(&note(none));
     empty.set_margin_top(MARGIN);
     empty.set_margin_bottom(MARGIN);
     rows.set_placeholder(Some(&empty));
@@ -295,6 +288,13 @@ fn body(
     let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
     top.append(&search);
     top.append(&scroll);
+    if follows {
+        let hint = note(NOT_HERE);
+        hint.add_css_class("caption");
+        hint.set_margin_top(MARGIN);
+        hint.set_margin_bottom(MARGIN);
+        top.append(&hint);
+    }
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&top));
@@ -310,6 +310,17 @@ fn body(
         widget: view,
         show_last: Box::new(show_last),
     }
+}
+
+fn note(text: Text) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text.tr())
+        .css_classes(["dim-label"])
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .margin_start(MARGIN)
+        .margin_end(MARGIN)
+        .build()
 }
 
 fn list_box() -> gtk::ListBox {
