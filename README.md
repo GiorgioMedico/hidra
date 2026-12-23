@@ -44,7 +44,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 
 To check a download, put `SHA256SUMS` in the same folder and run `sha256sum --check --ignore-missing SHA256SUMS`. You can also [build Hidra from source](docs/service.md).
 
-Next: more devices (MX Keys S first), Logi Bolt pairing, export and import of settings.
+Next: more devices (MX Keys S first), Logi Bolt pairing.
 
 ## Supported devices
 
