@@ -94,6 +94,12 @@ impl Client {
         answered(self.proxy.call("ResetAppSettings", &(id, app, fields))).await
     }
 
+    /// The application that was in front last, other than Hidra; `""` if there was none.
+    /// An older service has no such method: the error is for the caller to ignore.
+    pub async fn last_app(&self) -> Result<String, String> {
+        answered(self.proxy.call("LastApp", &())).await
+    }
+
     pub async fn set_gesture_threshold(&self, id: &str, v: u16) -> Result<(), String> {
         answered(self.proxy.call("SetGestureThreshold", &(id, v))).await
     }

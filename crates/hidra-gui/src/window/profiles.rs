@@ -9,6 +9,7 @@ use crate::apps_bar::{self, short};
 use crate::client::Client;
 use crate::panel::Notice;
 use crate::profile::restore_overlay;
+use crate::rows::read_only;
 use crate::shell;
 use adw::glib;
 use futures_util::StreamExt;
@@ -112,7 +113,13 @@ impl Ui {
     fn pick_app(self: &Rc<Self>) {
         let Some(view) = self.open_view() else { return };
         let (shared, id) = (self.shared.clone(), view.id.clone());
-        app_picker::choose(&self.nav, &view.apps, move |app, name| {
+        let client = self.shared.client.get().cloned();
+        let last = async move {
+            // No method (an older service), no answer or none: just no group.
+            let asked = client?.last_app().await.ok()?;
+            (!asked.is_empty()).then_some(asked)
+        };
+        app_picker::choose(&self.nav, &view.apps, last, move |app, name| {
             shared.push(super::edits::Job::Apps(AppsJob::Add {
                 id: id.clone(),
                 app,
@@ -122,7 +129,9 @@ impl Ui {
     }
 
     fn remove_profile(&self, app: &str) {
-        let Some(view) = self.open_view() else { return };
+        let Some(view) = self.open_view().filter(|v| !read_only(v)) else {
+            return;
+        };
         // Edits made for the profile before this go first, then it is removed.
         self.settle_pending();
         let job = AppsJob::Remove {
@@ -341,6 +350,11 @@ mod tests {
                 .push(format!("SetAppSettings {id} {app} {json}"));
         }
 
+        fn last_app(&self) -> String {
+            self.calls.lock().unwrap().push("LastApp".to_string());
+            "wm-class:Odd".to_string()
+        }
+
         fn reset_app_settings(&self, id: String, app: String, fields: Vec<String>) {
             self.calls
                 .lock()
@@ -436,6 +450,23 @@ mod tests {
                 *calls.lock().unwrap(),
                 ["ResetAppSettings TEST0001 a.desktop buttons,thumbwheel"]
             );
+        });
+    }
+
+    #[test]
+    fn the_last_app_is_asked_of_the_service_and_an_older_one_just_has_none() {
+        crate::p2p::block_on(async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let daemon = FakeDaemon {
+                calls,
+                refuse_add: false,
+            };
+            let (_server, client) = crate::p2p::pair(OBJECT_PATH, daemon).await;
+            let client = Client::over(client).await.unwrap();
+            assert_eq!(client.last_app().await.as_deref(), Ok("wm-class:Odd"));
+            let (_old, client) = crate::p2p::pair(OBJECT_PATH, OldDaemon).await;
+            let client = Client::over(client).await.unwrap();
+            assert!(client.last_app().await.is_err());
         });
     }
 
