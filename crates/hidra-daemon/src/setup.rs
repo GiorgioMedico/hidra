@@ -177,8 +177,9 @@ impl Setup {
 
 impl Setup {
     /// A switch: writes the difference between what the last setup or switch left on the
-    /// device and the settings in force now, nothing else. Returns false when a write got no
-    /// answer: a full setup follows, because what the device has is no longer known.
+    /// device and the settings in force now, nothing else. Returns false when a write failed
+    /// (except for a feature the device lacks): a full setup follows, because what the device has
+    /// is no longer known, and it reports what fails.
     fn run_switch(self, from: SwitchFrom, out: &mut Outcome) -> hidpp::Result<bool> {
         let id = from.id.clone();
         out.id = Some(id.clone());
@@ -208,7 +209,7 @@ impl Setup {
         let mut complete = true;
         for (what, e) in failures {
             eprintln!("hidrad: {id}: cannot switch {what}: {e}");
-            complete &= !is_transient(&e);
+            complete &= matches!(e, hidpp::Error::Unsupported(_));
         }
         out.written = Some(written);
         out.baseline = Some(baseline);

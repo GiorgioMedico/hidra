@@ -105,6 +105,8 @@ struct Mouse {
     pings: usize,
     /// The next request ends in an error.
     fail: bool,
+    /// The next write to this control ends in an error.
+    fail_control: Option<u16>,
     /// Called once, when that many requests have come, before the answer.
     hook: Option<(usize, Hook)>,
 }
@@ -183,7 +185,9 @@ impl Mouse {
             // HID++ 1.0 error: connection request failed.
             return vec![0x10, 1, 0x8F, what[0], what[1], 0x04, 0];
         }
-        if std::mem::take(&mut self.fail) {
+        let control = u16::from_be_bytes([request[4], request[5]]);
+        let failing = what == SET_CONTROL && self.fail_control == Some(control);
+        if std::mem::take(&mut self.fail) || (failing && self.fail_control.take().is_some()) {
             // HID++ 2.0 error: hardware error.
             return long(&[0x11, 1, 0xFF, what[0], what[1], 0x04]);
         }
@@ -371,6 +375,7 @@ fn rig(
         writes: Vec::new(),
         pings: 0,
         fail: false,
+        fail_control: None,
         hook: None,
     })));
     let (s, st) = (sim.clone(), state.clone());
@@ -821,6 +826,19 @@ fn a_switch_writes_only_the_difference() {
     rig.unplug();
 }
 
+/// Two profiles that differ in the DPI only: a switch writes the DPI.
+#[test]
+fn a_switch_between_profiles_that_differ_in_the_dpi() {
+    let rig = ready("switch_dpi");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    writes(&rig);
+    in_front(&rig, Some(TERM2));
+    settled(&rig, "to the other terminal");
+    assert_eq!(writes(&rig), ["dpi 900"]);
+    rig.unplug();
+}
+
 /// What a switch costs against a full setup of the same device, with the same two profiles.
 #[test]
 fn a_switch_is_much_cheaper_than_a_setup() {
@@ -1229,21 +1247,44 @@ fn ready_without_default_dpi(test: &str) -> Rig {
     rig
 }
 
-/// A write that failed is not written: the next switch, which would not touch that control
-/// for what the two profiles say, writes it again.
+/// A write of a switch that failed: what the mouse has is no longer known, so a full setup
+/// follows and puts the profile on it, with no other change of focus.
 #[test]
-fn a_write_that_failed_is_not_taken_for_done() {
+fn a_switch_that_failed_is_followed_by_a_setup() {
     for at in 1..=3 {
         let rig = ready("switch_failed");
         let sim = rig.sim.clone();
         at_request(&rig, at, move || sim.mouse().fail = true);
         in_front(&rig, Some(TERM));
         rig.wait("the failure", |r| r.hook_was_called());
-        thread::sleep(SETTLE_AND_MORE);
+        let made = rig.requests();
+        // After the delay of a retry.
+        rig.wait(&format!("the retry, failure at {at}"), |r| {
+            r.requests() > made + 20 && r.as_configured()
+        });
         quiet(&rig);
-        assert!(!rig.as_configured(), "the write at {at} should have failed");
-        in_front(&rig, Some(TERM2));
-        settled(&rig, &format!("the next switch, failure at {at}"));
+        assert!(rig.as_configured());
         rig.unplug();
     }
+}
+
+/// A control that failed in a full setup is not taken for written: the next switch, which by the
+/// two profiles would not touch it, writes it.
+#[test]
+fn a_control_that_failed_in_a_setup_is_written_by_the_next_switch() {
+    let rig = ready("setup_failed");
+    let sim = rig.sim.clone();
+    sim.mouse().diverted.remove(&0x53);
+    sim.mouse().fail_control = Some(0x53);
+    // A save makes a full setup, which writes the controls again.
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("the setup", |r| r.sim.mouse().dpi() == Some(1100));
+    quiet(&rig);
+    assert!(
+        !rig.sim.mouse().diverted.contains(&0x53),
+        "the write should have failed"
+    );
+    in_front(&rig, Some(PAN));
+    settled(&rig, "the switch after the failed setup");
+    rig.unplug();
 }
