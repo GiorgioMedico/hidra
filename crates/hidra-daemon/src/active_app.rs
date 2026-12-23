@@ -5,7 +5,6 @@
 use crate::state::State;
 use crate::worker::lock;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -24,9 +23,6 @@ const BUS: &str = "org.freedesktop.DBus";
 
 /// Longest wait for the extension to answer a read.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long the focus must stay put before it counts.
-pub const SETTLE: Duration = Duration::from_millis(150);
 
 /// Who owns the extension's name and what they last said.
 #[derive(Default)]
@@ -56,38 +52,14 @@ impl Tracker {
     }
 }
 
-/// `first`, then whatever replaces it until nothing arrives for `quiet`: the last value.
-pub fn settle(
-    rx: &Receiver<Option<String>>,
-    first: Option<String>,
-    quiet: Duration,
-) -> Option<String> {
-    let mut last = first;
-    loop {
-        match rx.recv_timeout(quiet) {
-            Ok(next) => last = next,
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return last,
-        }
-    }
-}
-
 /// Starts following. Without a session bus, or without the extension, the default profile
-/// stays in force; a failure is logged once, nothing is retried.
+/// stays in force; a failure is logged once, nothing is retried. Every change is passed on: the
+/// worker waits for the focus to settle.
 pub fn spawn(state: Arc<Mutex<State>>) {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || apply_settled(&state, &rx));
     thread::spawn(move || match Follower::subscribe() {
-        Ok(follower) => follower.run(&tx),
+        Ok(follower) => follower.run(&state),
         Err(e) => eprintln!("hidrad: not following the active application: {e}"),
     });
-}
-
-/// Gives the state each value the focus settled on.
-fn apply_settled(state: &Mutex<State>, rx: &Receiver<Option<String>>) {
-    for first in rx {
-        let app = settle(rx, first, SETTLE);
-        lock(state).set_active_app(app);
-    }
 }
 
 /// One connection, one ordered stream of the two kinds of signal that matter.
@@ -134,12 +106,10 @@ impl Follower {
         Ok(follower)
     }
 
-    /// Sends the value now and after every change, until the bus goes or `tx` has no receiver.
-    pub fn run(mut self, tx: &Sender<Option<String>>) {
-        let mut sent = self.tracker.active();
-        if tx.send(sent.clone()).is_err() {
-            return;
-        }
+    /// Tells the state the value now and after every change, until the bus goes.
+    pub fn run(mut self, state: &Mutex<State>) {
+        let mut told = self.tracker.active();
+        lock(state).set_active_app(told.clone());
         while let Some(received) = self.messages.next() {
             let msg = match received {
                 Ok(msg) => msg,
@@ -150,15 +120,13 @@ impl Follower {
             };
             self.handle(&msg);
             let now = self.tracker.active();
-            if now != sent {
-                sent = now.clone();
-                if tx.send(now).is_err() {
-                    return;
-                }
+            if now != told {
+                told = now;
+                lock(state).set_active_app(told.clone());
             }
         }
         // No feed, no application: the default profile, not the last one.
-        let _ = tx.send(None);
+        lock(state).set_active_app(None);
     }
 
     fn handle(&mut self, msg: &zbus::Message) {
@@ -285,36 +253,6 @@ mod tests {
         assert_eq!(t.active(), None);
     }
 
-    #[test]
-    fn a_burst_settles_on_the_last_value() {
-        let (tx, rx) = mpsc::channel();
-        for id in ["b", "c", "d"] {
-            tx.send(app(id)).unwrap();
-        }
-        assert_eq!(settle(&rx, app("a"), Duration::from_millis(30)), app("d"));
-        assert!(rx.try_recv().is_err(), "all of the burst was taken");
-    }
-
-    #[test]
-    fn a_pause_ends_the_burst() {
-        let (tx, rx) = mpsc::channel();
-        let sender = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            tx.send(app("late")).unwrap();
-        });
-        assert_eq!(settle(&rx, app("a"), Duration::from_millis(30)), app("a"));
-        assert_eq!(rx.recv().unwrap(), app("late"));
-        sender.join().unwrap();
-    }
-
-    #[test]
-    fn a_closed_channel_still_gives_the_last_value() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(None).unwrap();
-        drop(tx);
-        assert_eq!(settle(&rx, app("a"), Duration::from_secs(5)), None);
-    }
-
     /// What the extension serves: one property, read from a shared cell.
     struct FakeShell(Arc<Mutex<String>>);
 
@@ -405,10 +343,8 @@ mod tests {
         let state = f.api.state.clone();
         // Subscribed before the extension is there, as at login.
         let follower = Follower::subscribe().unwrap();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || follower.run(&tx));
-        let for_loop = state.clone();
-        thread::spawn(move || apply_settled(&for_loop, &rx));
+        let followed = state.clone();
+        thread::spawn(move || follower.run(&followed));
         expect_app(&state, None);
 
         let shell = Publisher::start("a.desktop");
@@ -423,7 +359,7 @@ mod tests {
             &HashMap::from([(PROPERTY, Value::from("evil.desktop"))]),
             &[],
         );
-        thread::sleep(SETTLE * 3);
+        thread::sleep(Duration::from_millis(300));
         expect_app(&state, Some("wm-class:B"));
         shell.say("c.desktop");
         expect_app(&state, Some("c.desktop"));
