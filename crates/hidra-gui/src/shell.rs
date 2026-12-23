@@ -15,7 +15,8 @@ use zbus::{Connection, Proxy, fdo};
 /// The uuid of `gnome-extension/`.
 pub const UUID: &str = "hidra@giorgiomedico.github.io";
 const SHELL: &str = "org.gnome.Shell";
-const PATH: &str = "/org/gnome/Shell/Extensions";
+// The interface is served on the shell's own object, not under `/org/gnome/Shell/Extensions`.
+const PATH: &str = "/org/gnome/Shell";
 const INTERFACE: &str = "org.gnome.Shell.Extensions";
 
 const NOT_GNOME: Text = txt("Switching by application works only on GNOME for now.");
@@ -239,8 +240,13 @@ pub async fn changes(conn: &Connection) -> zbus::Result<impl Stream<Item = ()> +
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use zbus::interface;
     use zbus::zvariant::{Str, Value};
+
+    /// Written out, not taken from the code: a wrong path in both would pass (a real GNOME
+    /// Shell serves the extensions interface on `/org/gnome/Shell`).
+    const SHELL_PATH: &str = "/org/gnome/Shell";
 
     fn reading(user: Option<bool>, state: Option<ExtState>) -> Switching {
         judge(&Reading {
@@ -373,7 +379,7 @@ mod tests {
     fn ask(state: Option<f64>, user_extensions: bool) -> (Switching, Vec<String>) {
         crate::p2p::block_on(async {
             let (shell, asked) = fake(state, user_extensions);
-            let (_server, client) = crate::p2p::pair(PATH, shell).await;
+            let (_server, client) = crate::p2p::pair(SHELL_PATH, shell).await;
             let proxy = proxy(&client).await.unwrap();
             let reading = read_from(&proxy).await.unwrap();
             let asked = asked.lock().unwrap().clone();
@@ -398,7 +404,7 @@ mod tests {
     fn turning_it_on_asks_for_that_extension_and_nothing_else() {
         crate::p2p::block_on(async {
             let (shell, asked) = fake(Some(2.0), true);
-            let (_server, client) = crate::p2p::pair(PATH, shell).await;
+            let (_server, client) = crate::p2p::pair(SHELL_PATH, shell).await;
             enable(&client).await.unwrap();
             assert_eq!(asked.lock().unwrap().as_slice(), [format!("enable {UUID}")]);
             let proxy = proxy(&client).await.unwrap();
@@ -416,6 +422,32 @@ mod tests {
             let proxy = proxy(&client).await.unwrap();
             assert!(read_from(&proxy).await.is_err());
             assert!(enable_with(&proxy).await.is_err());
+        });
+    }
+
+    /// The app's own code against a real GNOME Shell on a private bus (see the task 3 report
+    /// for how it is started); prints what it makes of it. `HIDRA_SHELL_ENABLE=1` also clicks
+    /// "Turn on". Refuses any bus that is not under /tmp.
+    #[test]
+    #[ignore = "needs a real gnome-shell on a private session bus"]
+    fn against_a_real_shell() {
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+        assert!(
+            address.starts_with("unix:path=/tmp/") || address.starts_with("unix:abstract=/tmp/"),
+            "not a private bus: {address}"
+        );
+        crate::p2p::block_on(async {
+            let conn = Connection::session().await.unwrap();
+            if std::env::var("HIDRA_SHELL_ENABLE").is_ok() {
+                let mut ticks = Box::pin(changes(&conn).await.unwrap());
+                println!("ENABLE: {:?}", enable(&conn).await);
+                let tick = answered_within(Duration::from_secs(5), async {
+                    ticks.next().await.ok_or_else(|| "closed".to_string())
+                })
+                .await;
+                println!("TICK: {tick:?}");
+            }
+            println!("SWITCHING: {:?}", read(&conn).await);
         });
     }
 }
