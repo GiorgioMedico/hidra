@@ -2,6 +2,7 @@
 
 use hidpp::discover;
 use hidra_config::BUS_NAME;
+use hidra_daemon::active_app;
 use hidra_daemon::battery::notify_low;
 use hidra_daemon::dbus;
 use hidra_daemon::exec::Executor;
@@ -64,6 +65,7 @@ fn main() {
         }
     });
     spawn_low_battery_notifier(&state, bus.clone());
+    active_app::spawn(state.clone());
     spawn_signal_thread(signals, state.clone());
     let mut poller = Poller::default();
     loop {

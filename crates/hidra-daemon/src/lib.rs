@@ -1,5 +1,6 @@
 //! hidrad internals, split from `main.rs` so integration tests can reach them.
 
+pub mod active_app;
 pub mod apply;
 pub mod battery;
 pub mod dbus;
