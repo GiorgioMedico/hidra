@@ -7,10 +7,9 @@
 //! the default profile.
 
 use crate::panel::{Edit, Notice, Request};
-use crate::rows::{button_action, button_key, button_overlay};
 use hidra_config::lang::{Text, txt};
 use hidra_config::{DeviceView, Settings};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::borrow::Cow;
 
 /// What gives an application's control back to the default profile's value.
@@ -61,77 +60,50 @@ pub enum Field {
     Wheel,
     SmartShift,
     ThumbWheel,
+    Buttons,
 }
 
-/// The pointer speed card, the main wheel card and the thumb wheel card.
+/// The pointer speed card, the main wheel card, the thumb wheel card, and the Buttons page
+/// (all buttons and the thumb wheel).
 pub const SPEED: [Field; 1] = [Field::Dpi];
 pub const MAIN_WHEEL: [Field; 2] = [Field::Wheel, Field::SmartShift];
 pub const THUMB_WHEEL: [Field; 1] = [Field::ThumbWheel];
+pub const BUTTONS_PAGE: [Field; 2] = [Field::Buttons, Field::ThumbWheel];
 
-fn value_of(s: &Settings, field: Field) -> Option<(&'static str, Value)> {
+/// The name `ResetAppSettings` knows `field` by, if `s` stores it.
+fn stored(s: &Settings, field: Field) -> Option<&'static str> {
     match field {
-        Field::Dpi => s.dpi.map(|v| ("dpi", json!(v))),
-        Field::Wheel => s.wheel.as_ref().map(|v| ("wheel", json!(v))),
-        Field::SmartShift => s.smartshift.as_ref().map(|v| ("smartshift", json!(v))),
-        Field::ThumbWheel => s.thumbwheel.as_ref().map(|v| ("thumbwheel", json!(v))),
+        Field::Dpi => s.dpi.map(|_| "dpi"),
+        Field::Wheel => s.wheel.as_ref().map(|_| "wheel"),
+        Field::SmartShift => s.smartshift.as_ref().map(|_| "smartshift"),
+        Field::ThumbWheel => s.thumbwheel.as_ref().map(|_| "thumbwheel"),
+        Field::Buttons => (!s.buttons.is_empty()).then_some("buttons"),
     }
 }
 
-/// The partial settings that give `fields` of `app` the default profile's values, for those
-/// the default profile manages and the application changes. `None` when there is nothing to
-/// send: a field only the application manages cannot be given back (an overlay cannot unset).
-pub fn inherit_overlay(raw: &DeviceView, app: &str, fields: &[Field]) -> Option<Value> {
-    let mine = project(raw, app)?.settings;
-    let mut out = Map::new();
-    for field in fields {
-        let Some((key, want)) = value_of(&raw.settings, *field) else {
-            continue;
-        };
-        if value_of(&mine, *field).is_none_or(|(_, v)| v != want) {
-            out.insert(key.to_string(), want);
-        }
-    }
-    (!out.is_empty()).then_some(Value::Object(out))
+/// The names among `fields` that the profile of `app` stores, so differs from the default
+/// profile in. Empty: no profile, or nothing to give back.
+fn stored_fields(raw: &DeviceView, app: &str, fields: &[Field]) -> Vec<&'static str> {
+    let Some(profile) = raw.apps.get(app) else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter_map(|f| stored(&profile.settings, *f))
+        .collect()
 }
 
 /// Whether "Same as all apps" has something to do for `fields`.
-pub fn can_inherit(raw: &DeviceView, app: &str, fields: &[Field]) -> bool {
-    fields
-        .iter()
-        .any(|f| inherit_overlay(raw, app, &[*f]).is_some())
+pub fn can_reset(raw: &DeviceView, app: &str, fields: &[Field]) -> bool {
+    !stored_fields(raw, app, fields).is_empty()
 }
 
-/// An edit that gives `fields` of `app` what the default profile has when its turn comes.
-pub fn inherit(app: String, fields: Vec<Field>) -> Edit {
+/// An edit that makes `app` follow the default profile in `fields`, those it stores when its
+/// turn comes; dropped if there are none, or the profile is gone.
+pub fn reset_fields(app: String, fields: Vec<Field>) -> Edit {
     Box::new(move |raw| {
-        let overlay = inherit_overlay(raw, &app, &fields)?;
-        Some(Request::SetApp(app, overlay, None))
-    })
-}
-
-/// The controls among `cids` that `app` binds differently from the default profile.
-pub fn differing_buttons(raw: &DeviceView, app: &str, cids: &[u16]) -> Vec<u16> {
-    let Some(mine) = project(raw, app) else {
-        return Vec::new();
-    };
-    let differs = |cid: &&u16| button_action(&mine, **cid) != button_action(raw, **cid);
-    cids.iter().filter(differs).copied().collect()
-}
-
-/// An edit that gives the buttons `cids` of `app` what the default profile has: the action it
-/// binds, or `default` where it binds nothing.
-pub fn inherit_buttons(app: String, cids: Vec<u16>) -> Edit {
-    Box::new(move |raw| {
-        let mine = project(raw, &app)?;
-        let mut buttons = Map::new();
-        for cid in differing_buttons(raw, &app, &cids) {
-            let overlay = button_overlay(&button_key(&mine, cid), &button_action(raw, cid));
-            buttons.extend(overlay["buttons"].as_object().cloned().unwrap_or_default());
-        }
-        if buttons.is_empty() {
-            return None;
-        }
-        Some(Request::SetApp(app, json!({ "buttons": buttons }), None))
+        let names = stored_fields(raw, &app, &fields);
+        (!names.is_empty()).then(|| Request::ResetApp(app, names))
     })
 }
 
@@ -147,7 +119,9 @@ pub fn restore_overlay(settings: &Settings) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidra_config::{Action, AppProfile, WheelCfg};
+    use crate::rows::button_action;
+    use hidra_config::{Action, AppProfile, ThumbWheelCfg, WheelCfg};
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     const A: &str = "org.gnome.Terminal.desktop";
@@ -186,7 +160,7 @@ mod tests {
         match r.expect("a request") {
             Request::Set(o, _) => (None, o),
             Request::SetApp(app, o, _) => (Some(app), o),
-            Request::Threshold(_) => panic!("a threshold"),
+            Request::ResetApp(..) | Request::Threshold(_) => panic!("not a settings request"),
         }
     }
 
@@ -252,81 +226,59 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn same_as_all_apps_gives_back_what_the_default_profile_has() {
-        let o = inherit_overlay(&raw(), A, &SPEED).unwrap();
-        assert_eq!(o, json!({"dpi": 1000}));
-        // Nothing to do where the application does not differ.
-        assert_eq!(inherit_overlay(&raw(), B, &SPEED), None);
-        assert_eq!(inherit_overlay(&raw(), A, &THUMB_WHEEL), None);
-        let (app, o) = overlay(inherit(A.into(), SPEED.to_vec())(&raw()));
-        assert_eq!((app.as_deref(), o), (Some(A), json!({"dpi": 1000})));
-        assert!(
-            inherit(A.into(), SPEED.to_vec())(&{
-                let mut gone = raw();
-                gone.apps.remove(A);
-                gone
-            })
-            .is_none()
-        );
+    fn reset(r: Option<Request>) -> (String, Vec<&'static str>) {
+        match r.expect("a request") {
+            Request::ResetApp(app, fields) => (app, fields),
+            _ => panic!("not a reset"),
+        }
     }
 
     #[test]
-    fn a_field_only_the_application_manages_cannot_go_back() {
+    fn same_as_all_apps_resets_what_the_application_stores() {
+        // The terminal stores a DPI and one button, nothing else.
+        let (app, fields) = reset(reset_fields(A.into(), SPEED.to_vec())(&raw()));
+        assert_eq!((app.as_str(), fields), (A, vec!["dpi"]));
+        let (_, fields) = reset(reset_fields(A.into(), BUTTONS_PAGE.to_vec())(&raw()));
+        assert_eq!(fields, ["buttons"]);
+        // Nothing stored, nothing to send.
+        assert!(reset_fields(B.into(), SPEED.to_vec())(&raw()).is_none());
+        assert!(reset_fields(A.into(), THUMB_WHEEL.to_vec())(&raw()).is_none());
+        assert!(!can_reset(&raw(), B, &SPEED));
+        assert!(can_reset(&raw(), A, &SPEED));
+        // The profile is gone by the time it is its turn: dropped.
+        let mut gone = raw();
+        gone.apps.remove(A);
+        assert!(reset_fields(A.into(), SPEED.to_vec())(&gone).is_none());
+    }
+
+    #[test]
+    fn it_is_offered_also_where_the_default_profile_manages_nothing() {
         let mut v = raw();
         v.settings.dpi = None;
-        assert!(!can_inherit(&v, A, &SPEED));
-        assert_eq!(inherit_overlay(&v, A, &SPEED), None);
-        // The wheel card has two fields: the one that can goes back.
-        v.apps.get_mut(A).unwrap().settings.wheel = Some(WheelCfg {
+        assert!(can_reset(&v, A, &SPEED));
+        let (_, fields) = reset(reset_fields(A.into(), SPEED.to_vec())(&v));
+        assert_eq!(fields, ["dpi"]);
+    }
+
+    #[test]
+    fn a_card_resets_all_its_stored_fields_at_once() {
+        let mut v = raw();
+        let mine = &mut v.apps.get_mut(A).unwrap().settings;
+        mine.wheel = Some(WheelCfg {
             high_res: true,
             inverted: true,
         });
-        v.apps.get_mut(A).unwrap().settings.smartshift = Some(hidra_config::SmartShiftCfg {
-            enabled: false,
-            threshold: 3,
+        mine.thumbwheel = Some(ThumbWheelCfg {
+            inverted: true,
+            interval: 2,
+            left: None,
+            right: None,
         });
-        let o = inherit_overlay(&v, A, &MAIN_WHEEL).unwrap();
-        assert_eq!(
-            o,
-            json!({"wheel": {"high_res": false, "inverted": false},
-                   "smartshift": {"enabled": true, "threshold": 10}})
-        );
-        v.settings.wheel = None;
-        assert_eq!(
-            inherit_overlay(&v, A, &MAIN_WHEEL)
-                .unwrap()
-                .as_object()
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn buttons_go_back_to_the_default_profiles_action_or_to_default() {
-        let mut v = raw();
-        v.apps.get_mut(A).unwrap().settings.buttons.insert(
-            "0x0056".into(),
-            Action::Default, // factory behaviour in this app
-        );
-        v.apps.get_mut(A).unwrap().settings.buttons.insert(
-            "0x00D7".into(),
-            keys(&["KEY_A"]), // the default profile binds nothing here
-        );
-        let cids = [0x53, 0x56, 0x52, 0xD7];
-        assert_eq!(differing_buttons(&v, A, &cids), [0x53, 0x56, 0xD7]);
-        let (app, o) = overlay(inherit_buttons(A.into(), cids.to_vec())(&v));
-        assert_eq!(app.as_deref(), Some(A));
-        assert_eq!(
-            o,
-            json!({"buttons": {
-                "0x0053": {"type": "keys", "keys": ["KEY_LEFTALT", "KEY_LEFT"]},
-                "0x0056": {"type": "keys", "keys": ["KEY_LEFTALT", "KEY_RIGHT"]},
-                "0x00D7": {"type": "default"},
-            }})
-        );
-        assert!(inherit_buttons(B.into(), cids.to_vec())(&v).is_none());
+        let (_, fields) = reset(reset_fields(A.into(), MAIN_WHEEL.to_vec())(&v));
+        assert_eq!(fields, ["wheel"]);
+        // The Buttons page: the buttons and the thumb wheel together.
+        let (_, fields) = reset(reset_fields(A.into(), BUTTONS_PAGE.to_vec())(&v));
+        assert_eq!(fields, ["buttons", "thumbwheel"]);
     }
 
     #[test]

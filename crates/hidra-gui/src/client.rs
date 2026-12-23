@@ -89,6 +89,11 @@ impl Client {
         answered(self.proxy.call("SetAppSettings", &body)).await
     }
 
+    /// The profile of `app` stops differing from the default profile in `fields`.
+    pub async fn reset_app(&self, id: &str, app: &str, fields: &[&str]) -> Result<(), String> {
+        answered(self.proxy.call("ResetAppSettings", &(id, app, fields))).await
+    }
+
     pub async fn set_gesture_threshold(&self, id: &str, v: u16) -> Result<(), String> {
         answered(self.proxy.call("SetGestureThreshold", &(id, v))).await
     }

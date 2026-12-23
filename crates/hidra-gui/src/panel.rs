@@ -41,6 +41,8 @@ pub enum Request {
     Set(Value, Option<Notice>),
     /// The same, for the profile of an application (its id).
     SetApp(String, Value, Option<Notice>),
+    /// The application follows the default profile again in these `Settings` fields.
+    ResetApp(String, Vec<&'static str>),
     Threshold(u16),
 }
 

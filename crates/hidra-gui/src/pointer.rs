@@ -4,7 +4,7 @@
 use crate::buttons::descriptor_for;
 use crate::debounce::Debounce;
 use crate::panel::{Edit, Request};
-use crate::profile::{Field, MAIN_WHEEL, SAME_AS_ALL, SPEED, THUMB_WHEEL, can_inherit, view_for};
+use crate::profile::{Field, MAIN_WHEEL, SAME_AS_ALL, SPEED, THUMB_WHEEL, can_reset, view_for};
 use crate::rows::{descriptor_fits, read_only};
 use crate::slider::leave_scroll_to_page;
 use crate::summary::action_summary;
@@ -564,7 +564,7 @@ impl PointerPage {
         self.body.set_sensitive(!read_only(view));
         for (button, fields) in self.same.iter().zip(CARD_FIELDS) {
             let offered = match (&*raw, &*app) {
-                (Some(raw), Some(app)) => can_inherit(raw, app, fields),
+                (Some(raw), Some(app)) => can_reset(raw, app, fields),
                 _ => false,
             };
             button.set_visible(offered);

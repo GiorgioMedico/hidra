@@ -78,6 +78,7 @@ impl Shared {
         let sent = match &request {
             Request::Set(overlay, _) => client.set(id, overlay).await,
             Request::SetApp(app, overlay, _) => client.set_app(id, app, overlay).await,
+            Request::ResetApp(app, fields) => client.reset_app(id, app, fields).await,
             Request::Threshold(v) => client.set_gesture_threshold(id, *v).await,
         };
         let Some(ui) = self.current() else { return };

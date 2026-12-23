@@ -11,7 +11,7 @@ use crate::menu::MainMenu;
 use crate::nav::DevicePage;
 use crate::panel::{Host, Panel};
 use crate::pointer::{self, PointerPage, Side};
-use crate::profile::{inherit, scoped};
+use crate::profile::{reset_fields, scoped};
 use crate::rows::{Kind, build_rows, read_only};
 use crate::service::Systemd;
 use crate::shell::Switching;
@@ -445,7 +445,7 @@ fn pointer_callbacks(me: &Weak<Ui>) -> pointer::Callbacks {
         }),
         on_inherit: Box::new(move |id, app, fields| {
             if let Some(ui) = same.upgrade() {
-                ui.shared.enqueue(&id, inherit(app, fields));
+                ui.shared.enqueue(&id, reset_fields(app, fields));
             }
         }),
         on_edit_side: Box::new(move |s| {

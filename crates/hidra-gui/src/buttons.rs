@@ -3,10 +3,8 @@
 
 use crate::panel::{Edit, Request};
 use crate::picture::{DevicePicture, Hotspot, load_texture};
-use crate::profile::{SAME_AS_ALL, differing_buttons, inherit_buttons, view_for};
-use crate::rows::{
-    Access, Kind, Row, build_rows, editable_buttons, read_only, reset_overlay, resettable_keys,
-};
+use crate::profile::{BUTTONS_PAGE, SAME_AS_ALL, can_reset, reset_fields, view_for};
+use crate::rows::{Access, Kind, Row, build_rows, read_only, reset_overlay, resettable_keys};
 use adw::glib;
 use adw::prelude::*;
 use gtk::gdk;
@@ -24,9 +22,8 @@ const ROW_SPACING: i32 = 8;
 const FOOTER_MARGIN: i32 = 12;
 const FIXED_TIP: Text = txt("Cannot be changed: it always stays the click");
 const SAME_HEADING: Text = txt("Same as all apps?");
-const SAME_BODY: Text = txt(
-    "All buttons of this application do what they do for all apps. The thumb wheel stays as it is.",
-);
+const SAME_BODY: Text =
+    txt("All buttons and the thumb wheel of this application do what they do for all apps.");
 const OFFLINE_NOTE: Text = txt("The device is not connected: the actions are shown read-only.");
 const NO_CAPS_NOTE: Text =
     txt("The device's features have not been read yet: the actions are shown read-only.");
@@ -258,9 +255,7 @@ impl ButtonsPage {
             tr("Restore defaults")
         });
         let anything_to_reset = match (&*raw, &*app) {
-            (Some(raw), Some(app)) => {
-                !differing_buttons(raw, app, &editable_buttons(&rows)).is_empty()
-            }
+            (Some(raw), Some(app)) => can_reset(raw, app, &BUTTONS_PAGE),
             _ => !resettable_keys(view, &rows).is_empty(),
         };
         self.reset.set_sensitive(anything_to_reset);
@@ -403,16 +398,15 @@ impl ButtonsPage {
     }
 
     /// What the reset button sends, as an edit worked out at its turn: the factory buttons, or
-    /// an application's buttons given back to the default profile's. `None`: nothing to do.
+    /// an application following the default profile again in its buttons and thumb wheel.
+    /// `None`: nothing to do.
     fn reset_edit(&self) -> Option<(String, Edit)> {
         let raw = self.view.borrow();
         let raw = raw.as_ref()?;
         let rows = build_rows(raw, descriptor_for(&raw.name).as_deref());
         let edit: Edit = match &*self.app.borrow() {
-            Some(app) => {
-                let cids = differing_buttons(raw, app, &editable_buttons(&rows));
-                (!cids.is_empty()).then(|| inherit_buttons(app.clone(), cids))?
-            }
+            Some(app) => can_reset(raw, app, &BUTTONS_PAGE)
+                .then(|| reset_fields(app.clone(), BUTTONS_PAGE.to_vec()))?,
             None => {
                 let keys = resettable_keys(raw, &rows);
                 let overlay = reset_overlay(&keys);

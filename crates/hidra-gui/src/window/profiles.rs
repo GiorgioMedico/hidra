@@ -340,6 +340,21 @@ mod tests {
                 .unwrap()
                 .push(format!("SetAppSettings {id} {app} {json}"));
         }
+
+        fn reset_app_settings(&self, id: String, app: String, fields: Vec<String>) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("ResetAppSettings {id} {app} {}", fields.join(",")));
+        }
+    }
+
+    /// A service from before `ResetAppSettings`.
+    struct OldDaemon;
+
+    #[interface(name = "io.github.giorgiomedico.Hidra1")]
+    impl OldDaemon {
+        fn add_app(&self, _id: String, _app: String, _name: String) {}
     }
 
     fn call_restore(profile: &AppProfile, refuse_add: bool) -> (Result<(), String>, Vec<String>) {
@@ -401,5 +416,36 @@ mod tests {
         let (done, calls) = call_restore(&had(), true);
         assert!(done.is_err());
         assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn a_reset_goes_to_the_service_with_its_field_names() {
+        crate::p2p::block_on(async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let daemon = FakeDaemon {
+                calls: calls.clone(),
+                refuse_add: false,
+            };
+            let (_server, client) = crate::p2p::pair(OBJECT_PATH, daemon).await;
+            let client = Client::over(client).await.unwrap();
+            let done = client
+                .reset_app("TEST0001", "a.desktop", &["buttons", "thumbwheel"])
+                .await;
+            assert_eq!(done, Ok(()));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["ResetAppSettings TEST0001 a.desktop buttons,thumbwheel"]
+            );
+        });
+    }
+
+    #[test]
+    fn an_older_service_answers_with_an_error_and_nothing_else_breaks() {
+        crate::p2p::block_on(async {
+            let (_server, client) = crate::p2p::pair(OBJECT_PATH, OldDaemon).await;
+            let client = Client::over(client).await.unwrap();
+            let done = client.reset_app("TEST0001", "a.desktop", &["dpi"]).await;
+            assert_eq!(done, Err(crate::messages::BUS_GENERIC.tr().to_string()));
+        });
     }
 }
