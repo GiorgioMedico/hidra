@@ -37,6 +37,9 @@ pub struct Live {
     pub handle: Option<DeviceHandle>,
 }
 
+/// Hidra's own application id: the app you come back from is the one to offer, not this.
+pub const HIDRA_APP_ID: &str = "io.github.giorgiomedico.Hidra.desktop";
+
 /// What the last saved import changed, kept in memory for `UndoImport`.
 pub struct Undo {
     /// The config as it was before the import.
@@ -58,6 +61,8 @@ pub struct State {
     pub live: BTreeMap<String, Live>,
     /// The application in front, `None` for no application or one the daemon was not told of.
     pub active_app: Option<String>,
+    /// The last application that was in front, other than Hidra and none; for `LastApp`.
+    pub last_app: Option<String>,
     /// One low-battery monitor per device id.
     pub low_battery: BTreeMap<String, LowBattery>,
     /// Set by `shutdown`: no worker starts after it, and every registered one undoes its devices.
@@ -90,6 +95,7 @@ impl State {
             config_set_aside: false,
             live: BTreeMap::new(),
             active_app: None,
+            last_app: None,
             low_battery: BTreeMap::new(),
             stopping: false,
             input_no_access: false,
@@ -136,6 +142,9 @@ impl State {
     pub fn set_active_app(&mut self, app: Option<String>) {
         if self.active_app == app {
             return;
+        }
+        if let Some(a) = app.as_ref().filter(|a| *a != HIDRA_APP_ID) {
+            self.last_app = Some(a.clone());
         }
         let before = std::mem::replace(&mut self.active_app, app);
         let now = self.active_app.as_deref();

@@ -958,6 +958,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_app_is_the_one_in_front_before_now_but_never_hidra_or_none() {
+        let f = fixture("last_app", false, false);
+        assert_eq!(f.api.last_app(), "");
+        let set = |app: Option<&str>| lock(&f.api.state).set_active_app(app.map(String::from));
+        set(Some("a.desktop"));
+        assert_eq!(f.api.last_app(), "a.desktop");
+        set(None);
+        assert_eq!(
+            f.api.last_app(),
+            "a.desktop",
+            "no application is not an application"
+        );
+        set(Some("io.github.giorgiomedico.Hidra.desktop"));
+        assert_eq!(f.api.last_app(), "a.desktop", "Hidra itself is not offered");
+        set(Some("wm-class:Odd"));
+        assert_eq!(f.api.last_app(), "wm-class:Odd");
+    }
+
+    #[test]
     fn an_offline_device_is_not_asked_to_switch() {
         let f = fixture("active_offline", false, false);
         seed_app(&f, APP, dpi(800));

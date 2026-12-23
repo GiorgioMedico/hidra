@@ -40,6 +40,11 @@ impl HidraApi {
         serde_json::to_string(&lock(&self.state).views()).expect(SERIALIZES)
     }
 
+    /// The last application in front that is not Hidra itself, or `""`; kept in memory only.
+    pub fn last_app(&self) -> String {
+        lock(&self.state).last_app.clone().unwrap_or_default()
+    }
+
     /// Codes, never text: see `startup::problems`.
     pub fn list_problems(&self) -> Vec<String> {
         startup::problems(&self.state, Path::new(PROC_DIR))
@@ -273,6 +278,12 @@ impl Hidra1 {
     /// app's stored settings: it follows the default profile again for them.
     fn reset_app_settings(&self, id: &str, app: &str, fields: Vec<String>) -> Result<(), ApiError> {
         self.0.reset_app_settings(id, app, &fields)
+    }
+
+    /// The application that was in front last, other than Hidra and none (`""` if there was
+    /// none since `hidrad` started): what the app offers first when adding a profile.
+    fn last_app(&self) -> String {
+        self.0.last_app()
     }
 
     /// The whole config as the text of a settings file.
