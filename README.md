@@ -16,6 +16,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 - **Buttons and thumb wheel:** shortcuts, media keys, commands, scrolling, DPI, sequences of actions.
 - **Gesture button:** five actions on one button, ready-made presets, pan and zoom.
 - **Pointer and scrolling:** DPI, SmartShift, scroll direction and resolution.
+- **Profiles per application:** a bar at the top of the Buttons and Pointer pages lets you give the mouse other buttons, speed and scrolling in the applications you choose; the mouse switches by itself when you change window. It works on GNOME only for now, and the app tells you if the extension that follows the window is not turned on yet.
 - **Battery:** the level in the app and in the top bar, and a notification when it is low.
 - **Settings file:** export all settings to a file and import them on this or another computer, merged or replacing; commands in a file are shown before anything is saved.
 - **Languages:** English, German, Spanish, French and Italian. Native speakers: corrections are welcome.
@@ -43,7 +44,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 
 To check a download, put `SHA256SUMS` in the same folder and run `sha256sum --check --ignore-missing SHA256SUMS`. You can also [build Hidra from source](docs/service.md).
 
-Next: more devices (MX Keys S first), profiles per application, Logi Bolt pairing, export and import of settings.
+Next: more devices (MX Keys S first), Logi Bolt pairing, export and import of settings.
 
 ## Supported devices
 
