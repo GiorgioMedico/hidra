@@ -264,6 +264,11 @@ impl Hidra1 {
         self.0.import_settings(text, replace)
     }
 
+    /// Puts the config back as it was before the last import (once).
+    fn undo_import(&self) -> Result<(), ApiError> {
+        self.0.undo_import()
+    }
+
     /// Declared for introspection; emitted by `emit_changes`.
     #[zbus(signal)]
     async fn device_changed(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
@@ -776,6 +781,14 @@ mod tests {
         let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
         let view: DeviceView = serde_json::from_str(&json).unwrap();
         assert_eq!(view.settings.dpi, Some(1200));
+        proxy.call::<_, _, ()>("UndoImport", &()).unwrap();
+        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        let view: DeviceView = serde_json::from_str(&json).unwrap();
+        assert_eq!(view.settings.dpi, Some(1600));
+        assert!(
+            proxy.call::<_, _, ()>("UndoImport", &()).is_err(),
+            "once only"
+        );
         match proxy.call::<_, _, ()>("ImportSettings", &("version = 2\n", true)) {
             Err(zbus::Error::MethodError(name, _, _)) => {
                 assert_eq!(

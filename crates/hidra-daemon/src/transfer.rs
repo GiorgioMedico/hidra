@@ -2,12 +2,14 @@
 //! devices in, with the same checks as `SetSettings`.
 
 use crate::dbus::{ApiError, HidraApi, READ_ONLY, check_dpi_unchecked};
-use crate::state::State;
+use crate::state::{State, Undo};
 use crate::validate;
 use crate::worker::lock;
 use hidra_config::{
-    Config, ImportError, Settings, backup_before_import, export_text, parse_import,
+    Config, DeviceConfig, ImportError, Settings, backup_before_import, export_text, parse_import,
 };
+use std::collections::BTreeSet;
+use std::sync::MutexGuard;
 
 impl HidraApi {
     /// The config as TOML, for the user to keep.
@@ -34,7 +36,74 @@ impl HidraApi {
                 state.config_path.display()
             ))
         })?;
+        let before = state.config.clone();
         Self::write_config(&mut state, config)?;
+        let added = changed
+            .iter()
+            .filter(|id| !before.devices.contains_key(*id))
+            .cloned()
+            .collect();
+        state.undo = Some(Undo { before, added });
+        self.finish(state, dropped, changed)
+    }
+
+    /// Puts the config back as it was before the last saved import. Devices that appeared
+    /// since stay, and so does one the import added that is connected now (with no settings),
+    /// or a mouse in use would vanish from the app. Once only; no backup file.
+    pub fn undo_import(&self) -> Result<(), ApiError> {
+        let mut state = lock(&self.state);
+        if state.read_only {
+            return Err(ApiError::Io(READ_ONLY.to_string()));
+        }
+        let Some(undo) = state.undo.as_ref() else {
+            return Err(ApiError::Invalid("nothing to undo".to_string()));
+        };
+        let mut config = undo.before.clone();
+        for (id, device) in &state.config.devices {
+            if config.devices.contains_key(id) {
+                continue;
+            }
+            if !undo.added.contains(id) {
+                config.devices.insert(id.clone(), device.clone());
+            } else if state.live.contains_key(id) {
+                let bare = DeviceConfig {
+                    name: device.name.clone(),
+                    default: Settings::default(),
+                    gesture_threshold: None,
+                };
+                config.devices.insert(id.clone(), bare);
+            }
+        }
+        let ids: BTreeSet<_> = state
+            .config
+            .devices
+            .keys()
+            .chain(config.devices.keys())
+            .collect();
+        let changed: Vec<String> = ids
+            .into_iter()
+            .filter(|id| state.config.devices.get(*id) != config.devices.get(*id))
+            .cloned()
+            .collect();
+        let kept: Vec<String> = changed
+            .iter()
+            .filter(|id| config.devices.contains_key(*id))
+            .cloned()
+            .collect();
+        let dropped = clean(&state, &mut config, &kept)?;
+        Self::write_config(&mut state, config)?;
+        state.undo = None;
+        self.finish(state, dropped, changed)
+    }
+
+    /// After a save: reports what was dropped, then asks each online device to apply and
+    /// signals every changed one; a gone worker is reported after all were asked.
+    fn finish(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        dropped: Vec<(String, Vec<String>)>,
+        changed: Vec<String>,
+    ) -> Result<(), ApiError> {
         for (id, msgs) in dropped {
             for msg in &msgs {
                 eprintln!("hidrad: {id}: dropped saved {msg}");
@@ -457,5 +526,140 @@ mod tests {
         assert_eq!(lock(&f.api.state).config, before);
         assert_eq!(f.api.import_settings(&text, true), Ok(()));
         assert_eq!(backups(&f.path).len(), 2);
+    }
+
+    fn new_device_file() -> String {
+        file(&[(ID, dpi(1600)), ("NEWMOUSE", dpi(400))])
+    }
+
+    #[test]
+    fn undo_puts_the_config_back_and_removes_what_the_import_added() {
+        let f = fixture("undo_basic", true, false);
+        let before = lock(&f.api.state).config.clone();
+        assert_eq!(f.api.import_settings(&new_device_file(), true), Ok(()));
+        assert!(lock(&f.api.state).config.devices.contains_key("NEWMOUSE"));
+        let (backups_before, changes_before) =
+            (backups(&f.path).len(), f.changes.load(Ordering::SeqCst));
+        while f.worker.try_recv().is_ok() {}
+        assert_eq!(f.api.undo_import(), Ok(()));
+        assert_eq!(lock(&f.api.state).config, before);
+        assert_eq!(saved(&f.path), initial_settings());
+        let on_disk = hidra_config::load(&f.path);
+        assert!(matches!(on_disk, LoadOutcome::Loaded(c) if c == before));
+        // The online device is asked once; the changed one and the removed one each signal.
+        assert!(matches!(
+            f.worker.try_recv(),
+            Ok(WorkerMsg::Apply { index: 1 })
+        ));
+        assert!(f.worker.try_recv().is_err());
+        assert_eq!(f.changes.load(Ordering::SeqCst) - changes_before, 2);
+        assert_eq!(
+            backups(&f.path).len(),
+            backups_before,
+            "no backup for an undo"
+        );
+    }
+
+    #[test]
+    fn undo_is_once_and_needs_an_import() {
+        let f = fixture("undo_once", false, false);
+        let nothing = |r: Result<(), ApiError>| {
+            assert!(
+                matches!(&r, Err(ApiError::Invalid(m)) if m == "nothing to undo"),
+                "{r:?}"
+            );
+        };
+        nothing(f.api.undo_import());
+        assert_eq!(
+            f.api.import_settings(&file(&[(ID, dpi(1600))]), true),
+            Ok(())
+        );
+        assert_eq!(f.api.undo_import(), Ok(()));
+        nothing(f.api.undo_import());
+        // A refused import keeps nothing to undo.
+        assert!(f.api.import_settings("hello", true).is_err());
+        nothing(f.api.undo_import());
+    }
+
+    #[test]
+    fn undo_with_no_devices_before_the_import() {
+        let f = fixture("undo_empty", false, false);
+        {
+            let mut state = lock(&f.api.state);
+            state.config.devices.clear();
+            state.live.clear(); // never seen since the start
+        }
+        assert_eq!(
+            f.api.import_settings(&file(&[(ID, dpi(1600))]), true),
+            Ok(())
+        );
+        assert!(f.api.undo_import().is_ok());
+        assert!(lock(&f.api.state).config.devices.is_empty());
+        // The mouse was seen since the start: it stays, with no settings.
+        let f = fixture("undo_empty_live", false, false);
+        lock(&f.api.state).config.devices.clear();
+        assert_eq!(
+            f.api.import_settings(&file(&[(ID, dpi(1600))]), true),
+            Ok(())
+        );
+        assert!(f.api.undo_import().is_ok());
+        let state = lock(&f.api.state);
+        assert_eq!(state.config.devices[ID].default, Settings::default());
+        assert_eq!(state.config.devices[ID].name, NAME);
+    }
+
+    #[test]
+    fn undo_keeps_a_device_adopted_since() {
+        let f = fixture("undo_adopted", false, false);
+        assert_eq!(f.api.import_settings(&new_device_file(), true), Ok(()));
+        {
+            let mut state = lock(&f.api.state);
+            let device = DeviceConfig {
+                name: "Later".into(),
+                default: dpi(900),
+                gesture_threshold: None,
+            };
+            state.config.devices.insert("LATER".into(), device);
+        }
+        assert_eq!(f.api.undo_import(), Ok(()));
+        let state = lock(&f.api.state);
+        assert!(state.config.devices.contains_key("LATER"));
+        assert!(!state.config.devices.contains_key("NEWMOUSE"));
+    }
+
+    #[test]
+    fn undo_refused_when_read_only_or_unsaved_stays_possible() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture("undo_ro", false, false);
+        assert_eq!(
+            f.api.import_settings(&file(&[(ID, dpi(1600))]), true),
+            Ok(())
+        );
+        lock(&f.api.state).read_only = true;
+        assert!(matches!(f.api.undo_import(), Err(ApiError::Io(_))));
+        lock(&f.api.state).read_only = false;
+        let dir = f.path.parent().unwrap();
+        let root =
+            fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0);
+        if !root {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let r = f.api.undo_import();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(r, Err(ApiError::Io(_))), "{r:?}");
+            assert_eq!(lock(&f.api.state).config.devices[ID].default, dpi(1600));
+        }
+        assert_eq!(f.api.undo_import(), Ok(()));
+        assert_eq!(saved(&f.path), initial_settings());
+    }
+
+    #[test]
+    fn a_failed_import_save_keeps_no_undo() {
+        let f = fixture("undo_unsaved", false, true);
+        assert!(
+            f.api
+                .import_settings(&file(&[(ID, dpi(1600))]), true)
+                .is_err()
+        );
+        assert!(lock(&f.api.state).undo.is_none());
     }
 }

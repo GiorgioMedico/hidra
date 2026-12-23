@@ -36,8 +36,18 @@ pub struct Live {
     pub handle: Option<DeviceHandle>,
 }
 
+/// What the last saved import changed, kept in memory for `UndoImport`.
+pub struct Undo {
+    /// The config as it was before the import.
+    pub before: Config,
+    /// The ids the import added.
+    pub added: BTreeSet<String>,
+}
+
 pub struct State {
     pub config: Config,
+    /// `None` before the first import, and after it was undone.
+    pub undo: Option<Undo>,
     pub config_path: PathBuf,
     /// The config file was unusable: never write it.
     pub read_only: bool,
@@ -71,6 +81,7 @@ impl State {
     ) -> State {
         State {
             config,
+            undo: None,
             config_path,
             read_only,
             config_set_aside: false,

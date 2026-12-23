@@ -89,7 +89,6 @@ impl Config {
             }
             out.devices.insert(id, device);
         }
-        out.extra.extend(file.extra.clone());
         (out, changed)
     }
 
@@ -115,6 +114,20 @@ impl Config {
             [(id, _)] if same_name_in_file == 1 => (*id).clone(),
             _ => file_id.to_string(),
         }
+    }
+
+    /// Whether a sequence anywhere presses keys by itself: with a terminal in focus that can
+    /// type a command.
+    pub fn has_key_sequences(&self) -> bool {
+        self.devices.values().any(|d| {
+            let tw = d.default.thumbwheel.iter();
+            let actions = d
+                .default
+                .buttons
+                .values()
+                .chain(tw.flat_map(|t| [&t.left, &t.right]).flatten());
+            actions.into_iter().any(types_keys)
+        })
     }
 
     /// Every shell command the config would run, anywhere in its actions, in order, once each.
@@ -154,6 +167,20 @@ fn settings_commands<'a>(s: &'a Settings, out: &mut Vec<&'a str>) {
         for action in [&tw.left, &tw.right].into_iter().flatten() {
             action_commands(action, out);
         }
+    }
+}
+
+/// A sequence with a `keys` step, in `action` or anything nested in it.
+fn types_keys(action: &Action) -> bool {
+    match action {
+        Action::Sequence { steps } => steps
+            .iter()
+            .any(|s| matches!(s.action, Action::Keys { .. }) || types_keys(&s.action)),
+        Action::Gestures(g) => [&g.none, &g.up, &g.down, &g.left, &g.right]
+            .into_iter()
+            .flatten()
+            .any(|a| types_keys(a)),
+        _ => false,
     }
 }
 
@@ -356,15 +383,50 @@ mod tests {
     }
 
     #[test]
-    fn top_level_extra_keys_are_taken_and_others_kept() {
+    fn top_level_extra_keys_of_the_file_are_not_imported() {
         let local = cfg("version = 1\nmine = 1\nboth = 1\n");
         let file = cfg("version = 1\ntheirs = 2\nboth = 2\n");
         for replace in [true, false] {
             let (out, _) = local.imported(&file, replace);
-            assert_eq!(out.extra["mine"], toml::Value::Integer(1));
-            assert_eq!(out.extra["theirs"], toml::Value::Integer(2));
-            assert_eq!(out.extra["both"], toml::Value::Integer(2));
+            assert_eq!(out.extra, local.extra);
         }
+    }
+
+    #[test]
+    fn key_sequences_are_found_wherever_they_are() {
+        let step = |a: Action| Step {
+            delay_ms: 0,
+            action: a,
+        };
+        let seq = |a: Action| Action::Sequence {
+            steps: vec![step(command("ls")), step(a)],
+        };
+        let with = |a: Action| config(&[("A", device(MX, buttons(&[("0x0053", a)])))]);
+        assert!(with(seq(keys("KEY_A"))).has_key_sequences());
+        assert!(with(seq(seq(keys("KEY_A")))).has_key_sequences());
+        let gesture = Gestures {
+            up: Some(Box::new(seq(keys("KEY_A")))),
+            ..Gestures::default()
+        };
+        assert!(with(Action::Gestures(gesture)).has_key_sequences());
+        let thumb = Settings {
+            thumbwheel: Some(ThumbWheelCfg {
+                inverted: false,
+                interval: 2,
+                left: Some(seq(keys("KEY_A"))),
+                right: None,
+            }),
+            ..Settings::default()
+        };
+        assert!(config(&[("A", device(MX, thumb))]).has_key_sequences());
+        // A plain key binding is pressed by the user; a sequence without keys types nothing.
+        assert!(!with(keys("KEY_A")).has_key_sequences());
+        assert!(!with(seq(Action::Pan)).has_key_sequences());
+        let gesture = Gestures {
+            up: Some(Box::new(keys("KEY_A"))),
+            ..Gestures::default()
+        };
+        assert!(!with(Action::Gestures(gesture)).has_key_sequences());
     }
 
     #[test]
