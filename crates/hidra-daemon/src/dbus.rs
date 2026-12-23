@@ -269,6 +269,12 @@ impl Hidra1 {
         self.0.set_app_settings(id, app, json)
     }
 
+    /// Removes the named fields (`dpi`, `smartshift`, `wheel`, `thumbwheel`, `buttons`) from the
+    /// app's stored settings: it follows the default profile again for them.
+    fn reset_app_settings(&self, id: &str, app: &str, fields: Vec<String>) -> Result<(), ApiError> {
+        self.0.reset_app_settings(id, app, &fields)
+    }
+
     /// The whole config as the text of a settings file.
     fn export_settings(&self) -> Result<String, ApiError> {
         self.0.export_settings()

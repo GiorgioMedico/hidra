@@ -33,6 +33,8 @@ const DPI: &str = "dpi";
 const SMARTSHIFT: &str = "smartshift";
 const WHEEL: &str = "wheel";
 const THUMBWHEEL: &str = "thumbwheel";
+/// The names `ResetAppSettings` takes: those of `Settings`.
+const RESETTABLE: [&str; 5] = [DPI, SMARTSHIFT, WHEEL, THUMBWHEEL, "buttons"];
 /// How the failure of a thumb wheel write is named.
 pub const THUMB_WHAT: &str = "thumb wheel";
 
@@ -566,6 +568,37 @@ impl HidraApi {
         })
     }
 
+    /// Takes the named fields out of the app's stored settings: it follows the default profile
+    /// again for them. `buttons` is all of the buttons. A field that is not stored is no error.
+    pub fn reset_app_settings(
+        &self,
+        id: &str,
+        app: &str,
+        fields: &[String],
+    ) -> Result<(), ApiError> {
+        if fields.is_empty() {
+            return Err(ApiError::Invalid("no fields to reset".to_string()));
+        }
+        if let Some(bad) = fields.iter().find(|f| !RESETTABLE.contains(&f.as_str())) {
+            return Err(ApiError::Invalid(format!("unknown field {bad:?}")));
+        }
+        self.edit_device(id, |device, _| {
+            let mut device = device.clone();
+            let profile = device.apps.get_mut(app).ok_or_else(no_profile)?;
+            let settings = &mut profile.settings;
+            for field in fields {
+                match field.as_str() {
+                    DPI => settings.dpi = None,
+                    SMARTSHIFT => settings.smartshift = None,
+                    WHEEL => settings.wheel = None,
+                    THUMBWHEEL => settings.thumbwheel = None,
+                    _ => settings.buttons.clear(),
+                }
+            }
+            Ok((device, Vec::new()))
+        })
+    }
+
     /// Edits one device's config under the lock, saves it, and asks the device's worker to
     /// apply it when the settings in force for the application in front changed. Nothing is
     /// written when `edit` fails or changes nothing.
@@ -1080,5 +1113,101 @@ mod tests {
         };
         base.note_written(&default, &written);
         assert_eq!(base.unrestored, BTreeSet::from([DPI]));
+    }
+
+    fn full_profile() -> Settings {
+        Settings {
+            dpi: Some(800),
+            smartshift: Some(SmartShiftCfg {
+                enabled: true,
+                threshold: 20,
+            }),
+            wheel: Some(hidra_config::WheelCfg {
+                high_res: true,
+                inverted: false,
+            }),
+            thumbwheel: Some(thumb(true)),
+            buttons: [(BACK.to_string(), Action::Pan)].into(),
+        }
+    }
+
+    fn reset(f: &Fixture, fields: &[&str]) -> Result<(), ApiError> {
+        let fields: Vec<String> = fields.iter().map(|s| (*s).to_string()).collect();
+        f.api.reset_app_settings(ID, APP, &fields)
+    }
+
+    #[test]
+    fn reset_removes_the_named_field_and_keeps_the_rest() {
+        for field in RESETTABLE {
+            let f = fixture(&format!("reset_{field}"), false, false);
+            seed_app(&f, APP, full_profile());
+            assert_eq!(reset(&f, &[field]), Ok(()), "{field}");
+            let mut want = full_profile();
+            match field {
+                DPI => want.dpi = None,
+                SMARTSHIFT => want.smartshift = None,
+                WHEEL => want.wheel = None,
+                THUMBWHEEL => want.thumbwheel = None,
+                _ => want.buttons.clear(),
+            }
+            assert_eq!(apps_on_disk(&f)[APP].settings, want, "{field}");
+        }
+    }
+
+    #[test]
+    fn reset_of_everything_leaves_the_profile_with_no_differences() {
+        let f = fixture("reset_all", false, false);
+        seed_app(&f, APP, full_profile());
+        assert_eq!(reset(&f, &RESETTABLE), Ok(()));
+        let apps = apps_on_disk(&f);
+        assert_eq!(apps[APP].settings, Settings::default());
+        assert_eq!(apps[APP].name, APP, "the profile stays");
+    }
+
+    #[test]
+    fn reset_refuses_what_it_does_not_know_and_saves_nothing() {
+        let f = fixture("reset_errors", true, false);
+        seed_app(&f, APP, full_profile());
+        let before = fs::read(&f.path).unwrap();
+        let invalid = |r: Result<(), ApiError>| assert!(matches!(r, Err(ApiError::Invalid(_))));
+        invalid(reset(&f, &[]));
+        invalid(reset(&f, &["dpii"]));
+        invalid(reset(&f, &["dpi", "nope"]));
+        invalid(reset(&f, &["DPI"]));
+        no_profile(
+            f.api
+                .reset_app_settings(ID, "other.desktop", &["dpi".to_string()]),
+        );
+        let unknown = f.api.reset_app_settings("nope", APP, &["dpi".to_string()]);
+        assert!(matches!(unknown, Err(ApiError::UnknownDevice(_))));
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert!(f.worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_of_what_is_not_stored_writes_nothing_and_leaves_the_mouse_alone() {
+        let f = fixture("reset_nothing", true, false);
+        seed_app(&f, APP, dpi(800));
+        lock(&f.api.state).active_app = Some(APP.to_string());
+        let before = fs::read(&f.path).unwrap();
+        assert_eq!(reset(&f, &["wheel", "buttons"]), Ok(()));
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert!(f.worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_asks_the_mouse_only_for_the_app_in_front() {
+        let f = fixture("reset_apply", true, false);
+        seed_app(&f, APP, dpi(800));
+        lock(&f.api.state).active_app = Some("other.desktop".to_string());
+        assert_eq!(reset(&f, &["dpi"]), Ok(()));
+        assert!(f.worker.try_recv().is_err());
+        seed_app(&f, APP, dpi(800));
+        lock(&f.api.state).active_app = Some(APP.to_string());
+        assert_eq!(reset(&f, &["dpi"]), Ok(()));
+        assert!(matches!(
+            f.worker.recv_timeout(Duration::from_secs(1)),
+            Ok(WorkerMsg::Apply { index: 1 })
+        ));
     }
 }

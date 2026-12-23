@@ -1554,3 +1554,18 @@ fn a_thumb_direction_entered_by_a_setup_goes_back() {
     rig.wait("back", |r| !r.sim.mouse().thumb_inverted);
     rig.unplug();
 }
+
+/// Resetting the DPI of the app in front, which the default profile does not manage, puts back
+/// the value the mouse had.
+#[test]
+fn a_reset_of_the_dpi_puts_the_baseline_back() {
+    let rig = ready_without_default_dpi("reset_baseline");
+    in_front(&rig, Some(TERM));
+    rig.wait("the app's DPI", |r| r.sim.mouse().dpi() == Some(800));
+    quiet(&rig);
+    rig.api
+        .reset_app_settings(ID, TERM, &["dpi".to_string()])
+        .unwrap();
+    rig.wait("the DPI is back", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
