@@ -32,7 +32,7 @@ const BY_NAME: [(&str, Text); 5] = [
 const NOT_SAVED: Text = txt("The settings could not be saved.");
 
 /// The daemon's texts for a whole message, by a part of it. Some carry a file path.
-const BY_TEXT: [(&str, Text); 7] = [
+const BY_TEXT: [(&str, Text); 8] = [
     (
         "config is read-only",
         txt("The service cannot save the settings: the configuration was not usable at startup."),
@@ -54,6 +54,11 @@ const BY_TEXT: [(&str, Text); 7] = [
     ),
     (
         "application profiles per device",
+        txt("A device cannot have more application profiles."),
+    ),
+    // `ImportSettings` says it with other words.
+    (
+        "too many app profiles",
         txt("A device cannot have more application profiles."),
     ),
 ];
@@ -190,6 +195,15 @@ mod tests {
     use hidra_config::lang::with_language;
 
     const ERROR: &str = "io.github.giorgiomedico.Hidra1.Error";
+
+    #[test]
+    fn too_many_profiles_has_one_line_for_adding_and_for_importing() {
+        let say = |t: &str| plain(Some(&format!("{ERROR}.Invalid")), t);
+        let line = "A device cannot have more application profiles.";
+        assert_eq!(say("at most 64 application profiles per device"), line);
+        // What an import of more than the limit answers.
+        assert_eq!(say("too many app profiles"), line);
+    }
 
     #[test]
     fn named_errors() {
