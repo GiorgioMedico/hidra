@@ -280,27 +280,45 @@ mod tests {
         );
     }
 
+    /// What `load` accepts: an exported file must import, or Undo would not work.
     #[test]
-    fn a_wrong_smartshift_threshold_is_refused_with_or_without_caps() {
-        let f = fixture("imp_ss", false, false);
-        let before = fs::read(&f.path).unwrap();
-        let mut bad = dpi(1600);
-        bad.smartshift = Some(SmartShiftCfg {
-            enabled: true,
-            threshold: 255,
-        });
+    fn an_export_of_out_of_range_values_imports_again() {
         for caps in [true, false] {
+            let f = fixture("imp_undo", false, false);
             if !caps {
                 without_range(&f);
             }
-            let r = f.api.import_settings(&file(&[(ID, bad.clone())]), true);
-            let refused = matches!(&r, Err(ApiError::Invalid(m))
-                if m.starts_with("not a settings file") && m.contains("smartshift"));
-            assert!(refused, "{r:?}");
+            let mut odd = initial_settings();
+            odd.smartshift = Some(SmartShiftCfg {
+                enabled: true,
+                threshold: 255,
+            });
+            odd.buttons.insert("0x0053".into(), Action::Pan);
+            seed(&f, odd.clone());
+            lock(&f.api.state)
+                .config
+                .devices
+                .get_mut(ID)
+                .unwrap()
+                .gesture_threshold = Some(5000);
+            let export = f.api.export_settings().unwrap();
+            assert_eq!(
+                f.api.import_settings(&file(&[(ID, dpi(1600))]), true),
+                Ok(())
+            );
+            assert_eq!(saved(&f.path), dpi(1600));
+            assert_eq!(f.api.import_settings(&export, true), Ok(()), "caps={caps}");
+            let back = saved(&f.path);
+            assert_eq!(back.dpi, Some(1000));
+            assert_eq!(back.buttons, odd.buttons);
+            // The device takes no threshold of 255; without caps `setup` decides later.
+            assert_eq!(back.smartshift.is_some(), !caps, "caps={caps}");
+            let view = view(&f, ID);
+            assert_eq!(
+                view.gesture_threshold,
+                hidra_config::GESTURE_THRESHOLD_DEFAULT
+            );
         }
-        assert_eq!(fs::read(&f.path).unwrap(), before);
-        assert!(backups(&f.path).is_empty());
-        assert_eq!(f.changes.load(Ordering::SeqCst), 0);
     }
 
     #[test]

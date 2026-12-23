@@ -6,7 +6,7 @@ use std::str::FromStr;
 use evdev::KeyCode;
 use hidpp::features::dpi::DpiRange;
 use hidpp::features::reprog::{ControlInfo, LEFT_CLICK, RIGHT_CLICK};
-use hidra_config::{Action, Settings, Step, ThumbWheelCfg};
+use hidra_config::{Action, Settings, Step, ThumbWheelCfg, parse_cid};
 
 use crate::apply::to_range_view;
 
@@ -24,16 +24,6 @@ pub struct Caps {
     pub thumb_wheel: bool,
     /// `None` when unknown.
     pub hosts: Option<u8>,
-}
-
-/// `"0x00C3"` or `"0X00c3"` to the CID.
-pub fn parse_cid(key: &str) -> Option<u16> {
-    let hex = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X"))?;
-    // from_str_radix would also take a leading `+`.
-    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u16::from_str_radix(hex, 16).ok()
 }
 
 /// A copy of `s` with each bad field removed, and one `"<path>: <reason>"` per removal.
@@ -588,13 +578,5 @@ mod tests {
             },
             &caps,
         );
-    }
-
-    #[test]
-    fn parse_cid_forms() {
-        assert_eq!(parse_cid("0x00C3"), Some(0xC3));
-        assert_eq!(parse_cid("0Xc3"), Some(0xC3));
-        assert_eq!(parse_cid("00C3"), None);
-        assert_eq!(parse_cid(""), None);
     }
 }

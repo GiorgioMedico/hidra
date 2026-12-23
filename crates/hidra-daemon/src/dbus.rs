@@ -686,7 +686,7 @@ mod tests {
     /// Calls the served API through a real bus: introspection, `ListDevices`, a
     /// D-Bus error name, the `DeviceChanged` signal, and a second instance refused.
     #[test]
-    #[ignore = "needs a session bus: dbus-run-session -- cargo test -p hidra-daemon -- --ignored"]
+    #[ignore = "needs a private bus that cannot start services: dbus-run-session --config-file=<a session bus config with no servicedir and no standard_session_servicedirs> -- <this test binary> --ignored bus_roundtrip, with a temporary HOME; never the real session bus, where an installed hidrad could be started"]
     fn bus_roundtrip() {
         let f = fixture("bus", false, false);
         seed(
@@ -697,14 +697,25 @@ mod tests {
             },
         );
         let client = Connection::session().unwrap();
+        // A call to a name nobody owns would start an installed hidrad, which drives the mouse.
+        let activatable = zbus::blocking::fdo::DBusProxy::new(&client)
+            .unwrap()
+            .list_activatable_names()
+            .unwrap();
+        assert!(
+            !activatable.iter().any(|n| n.as_str() == BUS_NAME),
+            "this bus can start {BUS_NAME}: use a private bus without service directories"
+        );
         let proxy = zbus::blocking::Proxy::new(&client, BUS_NAME, OBJECT_PATH, INTERFACE).unwrap();
         // Asks as soon as the name appears, while `on_owned` still runs.
         let early = proxy.clone();
         let first_answer = thread::spawn(move || {
             loop {
-                match early.call::<_, _, Vec<String>>("ListProblems", &()) {
-                    Ok(problems) => return problems,
-                    Err(_) => thread::sleep(Duration::from_millis(1)),
+                let no_start = zbus::proxy::MethodFlags::NoAutoStart.into();
+                match early.call_with_flags::<_, _, Vec<String>>("ListProblems", no_start, &()) {
+                    Ok(Some(problems)) => return problems,
+                    // No owner yet: with NoAutoStart that is an error, not a start.
+                    Ok(None) | Err(_) => thread::sleep(Duration::from_millis(1)),
                 }
             }
         });
@@ -751,6 +762,29 @@ mod tests {
         let view: DeviceView = serde_json::from_str(&json).unwrap();
         assert_eq!(view.settings.dpi, Some(1600));
         assert_eq!(view.settings.smartshift, smartshift(10));
+
+        let exported: String = proxy.call("ExportSettings", &()).unwrap();
+        let file = hidra_config::parse_import(&exported).unwrap();
+        assert_eq!(file.devices[ID].default.dpi, Some(1600));
+        proxy
+            .call::<_, _, ()>("ImportSettings", &(exported.as_str(), true))
+            .unwrap();
+        let other = exported.replace("dpi = 1600", "dpi = 1200");
+        proxy
+            .call::<_, _, ()>("ImportSettings", &(other.as_str(), false))
+            .unwrap();
+        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        let view: DeviceView = serde_json::from_str(&json).unwrap();
+        assert_eq!(view.settings.dpi, Some(1200));
+        match proxy.call::<_, _, ()>("ImportSettings", &("version = 2\n", true)) {
+            Err(zbus::Error::MethodError(name, _, _)) => {
+                assert_eq!(
+                    name.as_str(),
+                    "io.github.giorgiomedico.Hidra1.Error.Invalid"
+                );
+            }
+            other => panic!("expected an Invalid method error, got {other:?}"),
+        }
 
         let second = serve(&f.api.state, BUS_NAME, |_| panic!("the name is not ours"));
         assert!(matches!(second, Err(zbus::Error::NameTaken)), "{second:?}");

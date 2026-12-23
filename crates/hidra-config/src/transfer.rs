@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::action::Action;
-use crate::model::{CONFIG_VERSION, Config, DeviceConfig, GESTURE_THRESHOLD_RANGE, Settings};
+use crate::model::{
+    CONFIG_VERSION, Config, DeviceConfig, GESTURE_THRESHOLD_RANGE, Settings, parse_cid,
+};
 
 /// Import text over this size is refused.
 pub const IMPORT_MAX_BYTES: usize = 1_048_576;
@@ -16,7 +18,7 @@ pub enum ImportError {
     NewerVersion,
 }
 
-/// Parses and checks a settings file (no device is needed for these checks). A newer version is told apart before the strict parse,
+/// Parses and checks a settings file. A newer version is told apart before the strict parse,
 /// because it may have fields this version rejects.
 pub fn parse_import(text: &str) -> Result<Config, ImportError> {
     let not_settings = |why: String| ImportError::NotSettings(why);
@@ -29,28 +31,19 @@ pub fn parse_import(text: &str) -> Result<Config, ImportError> {
     {
         return Err(ImportError::NewerVersion);
     }
-    let cfg: Config = toml::from_str(text).map_err(|e| not_settings(e.to_string()))?;
+    let mut cfg: Config = toml::from_str(text).map_err(|e| not_settings(e.to_string()))?;
     if cfg.version != CONFIG_VERSION {
         return Err(not_settings(format!("unsupported version {}", cfg.version)));
     }
     if cfg.devices.is_empty() {
         return Err(not_settings("no devices".to_string()));
     }
-    for (id, device) in &cfg.devices {
-        // Only what needs no device: DPI is checked against the device's range later.
-        device
-            .default
-            .validate(None)
-            .map_err(|e| not_settings(format!("{id}: {e}")))?;
-        if let Some(t) = device.gesture_threshold
-            && !GESTURE_THRESHOLD_RANGE.contains(&t)
-        {
-            return Err(not_settings(format!(
-                "gesture threshold {t} of {id} is outside {}..={}",
-                GESTURE_THRESHOLD_RANGE.start(),
-                GESTURE_THRESHOLD_RANGE.end()
-            )));
-        }
+    // What `load` accepts must import, or an export could not be undone: an out-of-range
+    // distance counts as absent, and the daemon drops what a device cannot take.
+    for device in cfg.devices.values_mut() {
+        device.gesture_threshold = device
+            .gesture_threshold
+            .filter(|t| GESTURE_THRESHOLD_RANGE.contains(t));
     }
     Ok(cfg)
 }
@@ -79,14 +72,18 @@ impl Config {
                 },
                 Some(mine) => DeviceConfig {
                     name: mine.name.clone(),
-                    default: mine.default.merged(&theirs.default),
+                    default: without_controls_of(&mine.default, &theirs.default)
+                        .merged(&theirs.default),
                     gesture_threshold: theirs.gesture_threshold.or(mine.gesture_threshold),
                 },
             };
-            device
-                .default
-                .buttons
-                .retain(|key, _| theirs.default.buttons.get(key) != Some(&Action::Default));
+            device.default.buttons.retain(|key, _| {
+                !theirs
+                    .default
+                    .buttons
+                    .iter()
+                    .any(|(k, a)| *a == Action::Default && same_control(k, key))
+            });
             if self.devices.get(&id) != Some(&device) {
                 changed.push(id.clone());
             }
@@ -130,6 +127,23 @@ impl Config {
         found.retain(|c| seen.insert(*c));
         found
     }
+}
+
+/// `0x00C3` and `0x00c3` name one control; a key that is no control id only equals itself.
+fn same_control(a: &str, b: &str) -> bool {
+    match (parse_cid(a), parse_cid(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `mine` without the buttons whose control the file binds, however it spells the key:
+/// two spellings of one control in a config are all dropped as duplicates.
+fn without_controls_of(mine: &Settings, file: &Settings) -> Settings {
+    let mut out = mine.clone();
+    out.buttons
+        .retain(|key, _| !file.buttons.keys().any(|k| same_control(k, key)));
+    out
 }
 
 fn settings_commands<'a>(s: &'a Settings, out: &mut Vec<&'a str>) {
@@ -416,24 +430,59 @@ mod tests {
         not("version = 0\n[devices.A]\nname = \"MX\"\n[devices.A.default]\n");
         not("version = \"1\"\n");
         not(&GOOD.replace("dpi", "dpii"));
-        not(&GOOD.replace("name = \"MX\"\n", "name = \"MX\"\ngesture_threshold = 9\n"));
-        not(&GOOD.replace(
-            "name = \"MX\"\n",
-            "name = \"MX\"\ngesture_threshold = 501\n",
-        ));
         not(&GOOD.replace(
             "name = \"MX\"\n",
             "name = \"MX\"\ngesture_threshold = 70000\n",
         ));
-        not(&GOOD.replace(
-            "dpi = 800",
-            "smartshift = { enabled = true, threshold = 0 }",
-        ));
-        not(&GOOD.replace(
-            "dpi = 800",
-            "smartshift = { enabled = true, threshold = 255 }",
-        ));
         not(&format!("{GOOD}#{}", "x".repeat(IMPORT_MAX_BYTES)));
+    }
+
+    #[test]
+    fn what_a_config_can_hold_is_never_refused() {
+        // `load` takes these, so a file exported from such a config must import.
+        let text = "version = 1\n[devices.A]\nname = \"MX\"\ngesture_threshold = 5000\n\
+                    [devices.A.default]\nsmartshift = { enabled = true, threshold = 255 }\n";
+        let c = parse_import(text).unwrap();
+        // An out-of-range distance counts as absent.
+        assert_eq!(c.devices["A"].gesture_threshold, None);
+        assert_eq!(
+            c.devices["A"]
+                .default
+                .smartshift
+                .as_ref()
+                .unwrap()
+                .threshold,
+            255
+        );
+        let low = text.replace("5000", "9");
+        assert_eq!(
+            parse_import(&low).unwrap().devices["A"].gesture_threshold,
+            None
+        );
+    }
+
+    #[test]
+    fn merge_replaces_a_control_spelled_another_way() {
+        let local = config(&[("A", device(MX, buttons(&[("0x00C3", Action::Pan)])))]);
+        let file = config(&[("A", device(MX, buttons(&[("0x00c3", Action::Zoom)])))]);
+        let (out, _) = local.imported(&file, false);
+        let got = &out.devices["A"].default.buttons;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["0x00c3"], Action::Zoom);
+    }
+
+    #[test]
+    fn default_unbinds_a_control_spelled_another_way() {
+        let local = config(&[("A", device(MX, buttons(&[("0x00C3", Action::Pan)])))]);
+        let file = config(&[("A", device(MX, buttons(&[("0X00c3", Action::Default)])))]);
+        for replace in [true, false] {
+            let (out, changed) = local.imported(&file, replace);
+            assert!(
+                out.devices["A"].default.buttons.is_empty(),
+                "replace={replace}"
+            );
+            assert_eq!(changed, ["A"]);
+        }
     }
 
     #[test]

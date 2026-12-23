@@ -4,9 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use hidra_config::{Action, Direction, Settings, ThumbWheelCfg};
-
-use crate::validate::parse_cid;
+use hidra_config::{Action, Direction, Settings, ThumbWheelCfg, parse_cid};
 
 /// Scroll hi-res units per raw-XY count while panning.
 const PAN_HI_PER_COUNT: i32 = 3;

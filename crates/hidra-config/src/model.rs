@@ -99,6 +99,16 @@ impl DpiRangeView {
     }
 }
 
+/// `"0x00C3"` or `"0X00c3"` to the CID.
+pub fn parse_cid(key: &str) -> Option<u16> {
+    let hex = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X"))?;
+    // from_str_radix would also take a leading `+`.
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(hex, 16).ok()
+}
+
 fn gesture_threshold_default() -> u16 {
     GESTURE_THRESHOLD_DEFAULT
 }
@@ -277,6 +287,14 @@ mod tests {
         assert!(with_threshold(254).validate(None).is_ok());
         let list = DpiRangeView::List(vec![400, 800]);
         assert!(with_dpi(800).validate(Some(&list)).is_ok());
+    }
+
+    #[test]
+    fn parse_cid_forms() {
+        assert_eq!(parse_cid("0x00C3"), Some(0xC3));
+        assert_eq!(parse_cid("0Xc3"), Some(0xC3));
+        assert_eq!(parse_cid("00C3"), None);
+        assert_eq!(parse_cid(""), None);
     }
 
     #[test]
