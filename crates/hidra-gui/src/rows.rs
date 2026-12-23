@@ -3,7 +3,7 @@
 
 use crate::summary::action_summary;
 use hidra_config::lang::{tr, tr_device, trf};
-use hidra_config::{Action, ControlRef, ControlView, Descriptor, DeviceView};
+use hidra_config::{Action, ControlRef, ControlView, Descriptor, DeviceView, parse_cid};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -37,15 +37,6 @@ pub struct Row {
 
 pub fn format_cid(cid: u16) -> String {
     format!("0x{cid:04X}")
-}
-
-/// `"0x00C3"` or `"0X00c3"`, the spellings the daemon accepts.
-pub fn parse_cid(key: &str) -> Option<u16> {
-    let hex = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X"))?;
-    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u16::from_str_radix(hex, 16).ok()
 }
 
 /// Left and right click are never diverted, whatever a descriptor says.

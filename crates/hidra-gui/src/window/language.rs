@@ -11,9 +11,9 @@ use std::rc::{Rc, Weak};
 
 const NOT_SAVED: Text = txt("The language could not be saved.");
 
-/// The main menu of one page.
-pub(super) fn main_menu(me: &Weak<Ui>, shared: &Rc<Shared>) -> Rc<MainMenu> {
-    let (shared, language) = (shared.clone(), me.clone());
+/// The main menu of one page; `has_service` is false on the page that says there is none.
+pub(super) fn main_menu(me: &Weak<Ui>, shared: &Rc<Shared>, has_service: bool) -> Rc<MainMenu> {
+    let (shared, language, file) = (shared.clone(), me.clone(), me.clone());
     MainMenu::new(
         move |text| shared.toast(text),
         move |choice| {
@@ -21,6 +21,12 @@ pub(super) fn main_menu(me: &Weak<Ui>, shared: &Rc<Shared>) -> Rc<MainMenu> {
                 ui.change_language(choice);
             }
         },
+        move |pick| {
+            if let Some(ui) = file.upgrade() {
+                ui.settings_file(pick);
+            }
+        },
+        has_service,
     )
 }
 

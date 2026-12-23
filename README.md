@@ -17,6 +17,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 - **Gesture button:** five actions on one button, ready-made presets, pan and zoom.
 - **Pointer and scrolling:** DPI, SmartShift, scroll direction and resolution.
 - **Battery:** the level in the app and in the top bar, and a notification when it is low.
+- **Settings file:** export all settings to a file and import them on this or another computer, merged or replacing; commands in a file are shown before anything is saved.
 - **Languages:** English, German, Spanish, French and Italian. Native speakers: corrections are welcome.
 
 <p align="center">

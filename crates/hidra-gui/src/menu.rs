@@ -8,6 +8,9 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 mod language;
+mod transfer;
+
+pub use transfer::Pick;
 
 const POPOVER_WIDTH: i32 = 340;
 const MARGIN: i32 = 6;
@@ -96,10 +99,14 @@ pub struct MainMenu {
 }
 
 impl MainMenu {
-    /// `on_language` gets the language chosen, if it is another one.
+    /// `on_language` gets the language chosen, if it is another one. `on_file` gets the settings
+    /// file row clicked, after the menu closed; the rows are insensitive if `has_service` is
+    /// false.
     pub fn new(
         toast: impl Fn(&str) + 'static,
         on_language: impl Fn(Choice) + Clone + 'static,
+        on_file: impl Fn(Pick) + Clone + 'static,
+        has_service: bool,
     ) -> Rc<MainMenu> {
         let switch = gtk::Switch::builder()
             .valign(gtk::Align::Center)
@@ -144,6 +151,14 @@ impl MainMenu {
             .child(&body)
             .width_request(POPOVER_WIDTH)
             .build();
+        let closing = popover.downgrade();
+        let picked = move |pick| {
+            if let Some(popover) = closing.upgrade() {
+                popover.popdown();
+            }
+            on_file(pick);
+        };
+        body.append(&transfer::section(has_service, picked));
         // On the popover: the row is insensitive, so without the focus, when a key that
         // changed it is released.
         let keys = gtk::EventControllerKey::new();

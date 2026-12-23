@@ -3,7 +3,9 @@
 
 use crate::client::NO_ANSWER;
 use hidra_config::lang::{Text, tr, trf, txt};
-use hidra_config::{PROBLEM_CONFIG, PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER};
+use hidra_config::{
+    ImportError, PROBLEM_CONFIG, PROBLEM_CONFLICT, PROBLEM_INPUT, PROBLEM_RECEIVER,
+};
 
 /// What the daemon's own errors are called (`ApiError`); anything else on the bus is
 /// systemd's, the bus's or zbus's, and its text may carry a path or an address.
@@ -27,13 +29,17 @@ const BY_NAME: [(&str, Text); 5] = [
     ("NoReply", NO_ANSWER),
 ];
 
+const NOT_SAVED: Text = txt("The settings could not be saved.");
+
 /// The daemon's texts for a whole message, by a part of it. Some carry a file path.
-const BY_TEXT: [(&str, Text); 4] = [
+const BY_TEXT: [(&str, Text); 5] = [
     (
         "config is read-only",
         txt("The service cannot save the settings: the configuration was not usable at startup."),
     ),
-    ("cannot save ", txt("The settings could not be saved.")),
+    ("cannot save ", NOT_SAVED),
+    // An import copies the config file first; nothing is changed if that fails.
+    ("cannot back up ", NOT_SAVED),
     (
         "worker is gone",
         txt("Settings saved, but not sent to the device. Reconnect it."),
@@ -81,6 +87,18 @@ const CAUSES: [(&str, Text); 6] = [
         txt("{setting}: communication error with the device."),
     ),
 ];
+
+pub const NOT_SETTINGS: Text = txt("This is not a Hidra settings file.");
+const NEWER_VERSION: Text =
+    txt("This file comes from a newer version of Hidra. Update Hidra and try again.");
+
+/// Why a file is refused as settings, for the user.
+pub fn import_refusal(e: &ImportError) -> Text {
+    match e {
+        ImportError::NotSettings(_) => NOT_SETTINGS,
+        ImportError::NewerVersion => NEWER_VERSION,
+    }
+}
 
 /// `text` from the daemon or the bus, in plain words. `name` is the D-Bus error name;
 /// without one, `text` is an entry of a device's `errors`.
@@ -199,6 +217,23 @@ mod tests {
                 .starts_with("The service cannot save")
         );
         assert!(io("saved, but the device worker is gone").contains("Reconnect it"));
+    }
+
+    #[test]
+    fn import_errors_in_plain_words() {
+        let say = |e| import_refusal(&e).tr();
+        assert_eq!(
+            say(ImportError::NotSettings("expected value at line 1".into())),
+            "This is not a Hidra settings file."
+        );
+        assert!(say(ImportError::NewerVersion).starts_with("This file comes from a newer"));
+        let io = |t: &str| plain(Some(&format!("{ERROR}.Io")), t);
+        assert_eq!(
+            io("cannot back up /home/a/.config/hidra/config.toml: No space left on device"),
+            "The settings could not be saved."
+        );
+        // The worker text is the daemon's, and says the settings were kept.
+        assert!(io("saved, but the device worker is gone").starts_with("Settings saved"));
     }
 
     #[test]

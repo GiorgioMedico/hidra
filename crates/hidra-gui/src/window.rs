@@ -38,6 +38,7 @@ mod login;
 mod reads;
 mod shared;
 mod start;
+mod transfer;
 
 use language::main_menu;
 use reads::{Page, Reads, loading_page};
@@ -212,7 +213,7 @@ impl Ui {
             battery_page.widget().upcast_ref(),
         );
         let open = me.clone();
-        let menus = [main_menu(me, &shared), main_menu(me, &shared)];
+        let menus = [main_menu(me, &shared, true), main_menu(me, &shared, false)];
         let home = HomePage::new(
             move |id| {
                 if let Some(ui) = open.upgrade() {

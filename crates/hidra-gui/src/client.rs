@@ -66,6 +66,17 @@ impl Client {
         answered(self.proxy.call("SetGestureThreshold", &(id, v))).await
     }
 
+    /// The whole config as the text of a settings file.
+    pub async fn export(&self) -> Result<String, String> {
+        answered(self.proxy.call("ExportSettings", &())).await
+    }
+
+    /// Applies a settings file's text to the devices it names; with `replace` a device's
+    /// settings become the file's, otherwise the file is laid over them.
+    pub async fn import(&self, text: &str, replace: bool) -> Result<(), String> {
+        answered(self.proxy.call("ImportSettings", &(text, replace))).await
+    }
+
     /// Tells the top bar icon to read the saved language again.
     pub async fn language_changed(&self) -> zbus::Result<()> {
         let to = None::<&str>;
