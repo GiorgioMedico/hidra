@@ -1410,12 +1410,16 @@ fn a_control_that_refuses_does_not_cost_a_setup() {
     rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
     rig.wait("the setup", |r| r.sim.mouse().dpi() == Some(1100));
     quiet(&rig);
-    in_front(&rig, Some(TERM));
-    rig.wait("the switch", |r| r.sim.mouse().dpi() == Some(800));
-    quiet(&rig);
-    let made = rig.requests();
-    thread::sleep(PAST_DELAYS);
-    assert_eq!(rig.requests(), made, "a setup followed the switch");
+    for app in [Some(TERM), None, Some(TERM)] {
+        in_front(&rig, app);
+        rig.wait("the switch", |r| {
+            r.sim.mouse().dpi() == Some(app.map_or(1100, |_| 800))
+        });
+        quiet(&rig);
+        let made = rig.requests();
+        thread::sleep(PAST_DELAYS);
+        assert_eq!(rig.requests(), made, "a setup followed the switch");
+    }
     rig.unplug();
 }
 

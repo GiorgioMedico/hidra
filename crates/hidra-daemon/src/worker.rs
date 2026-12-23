@@ -855,4 +855,20 @@ mod tests {
             [KeyCode::KEY_LEFT.code(), KeyCode::KEY_LEFTALT.code()]
         );
     }
+
+    /// A switch that waited in the queue behind another setup finds a button pressed since it
+    /// was cleared: it does not start, it waits for the release.
+    #[test]
+    fn a_queued_switch_does_not_start_with_a_button_held() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = worker_holding_alt_left(log.clone());
+        let events = log.lock().unwrap().len();
+        worker.queue.push_back((1, MAX_RETRIES, true));
+        worker.start_next();
+        assert!(worker.running.is_none());
+        assert!(worker.queue.is_empty());
+        assert_eq!(worker.switches.ready(Instant::now(), |_| true), [1]);
+        assert!(worker.switches.ready(Instant::now(), |_| false).is_empty());
+        assert_eq!(log.lock().unwrap().len(), events, "the key was not cut");
+    }
 }

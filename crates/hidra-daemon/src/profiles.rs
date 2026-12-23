@@ -783,4 +783,79 @@ mod tests {
         assert_eq!(s.wake(), None);
         assert_eq!(s.ready(long, |_| true), [2]);
     }
+
+    fn thumb(inverted: bool) -> hidra_config::ThumbWheelCfg {
+        hidra_config::ThumbWheelCfg {
+            inverted,
+            interval: 2,
+            left: None,
+            right: None,
+        }
+    }
+
+    fn on_mouse(inverted: bool) -> Written {
+        Written {
+            diverted: Diverted {
+                thumb: Some((false, inverted)),
+                ..Diverted::default()
+            },
+            ..Written::default()
+        }
+    }
+
+    fn app_with_thumb(inverted: Option<bool>) -> Clean {
+        let settings = Settings {
+            thumbwheel: inverted.map(thumb),
+            ..Settings::default()
+        };
+        Clean {
+            default: Settings::default(),
+            effective: settings,
+            skipped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_thumb_direction_is_read_once_and_kept_until_it_is_back() {
+        let mut base = Baseline::default();
+        // Entering an app that inverts it: the direction the wheel has is the one to go back to.
+        let entering = thumb_inverted(&on_mouse(false), &app_with_thumb(Some(true)), &mut base);
+        assert_eq!((entering, base.thumb_inverted), (Some(true), Some(false)));
+        // Leaving: that is the direction asked for, and it stays known until the write went through.
+        let leaving = thumb_inverted(&on_mouse(true), &app_with_thumb(None), &mut base);
+        assert_eq!(leaving, Some(false));
+        let failed = Diverted::default();
+        thumb_restored(&mut base, false, &failed);
+        assert_eq!(base.thumb_inverted, Some(false), "the write failed");
+        let done = Diverted {
+            thumb: Some((false, false)),
+            ..Diverted::default()
+        };
+        thumb_restored(&mut base, false, &done);
+        assert_eq!(base.thumb_inverted, None);
+    }
+
+    #[test]
+    fn an_app_with_the_direction_the_wheel_had_leaves_nothing_behind() {
+        let mut base = Baseline::default();
+        thumb_inverted(&on_mouse(false), &app_with_thumb(Some(false)), &mut base);
+        assert_eq!(base.thumb_inverted, Some(false));
+        // Leaving: nothing to write, and the baseline is gone for the next app to read again.
+        let back = thumb_inverted(&on_mouse(false), &app_with_thumb(None), &mut base);
+        assert_eq!(back, Some(false));
+        thumb_restored(&mut base, false, &on_mouse(false).diverted);
+        assert_eq!(base.thumb_inverted, None);
+        thumb_inverted(&on_mouse(false), &app_with_thumb(Some(true)), &mut base);
+        assert_eq!(base.thumb_inverted, Some(false));
+    }
+
+    #[test]
+    fn a_managed_thumb_wheel_has_no_baseline_to_forget() {
+        let mut base = Baseline {
+            thumb_inverted: Some(true),
+            ..Baseline::default()
+        };
+        thumb_restored(&mut base, true, &on_mouse(true).diverted);
+        assert_eq!(base.thumb_inverted, Some(true));
+    }
 }
