@@ -6,6 +6,7 @@ use crate::action_editor::entries::{
     Choice, Entry, Section, current_entry, entries, visible_sections,
 };
 use crate::action_editor::{Category, Changed, EditorCtx, PageEnv, Picker, build_page};
+use crate::profile::SAME_AS_ALL;
 use crate::summary::action_summary;
 use adw::glib;
 use adw::prelude::*;
@@ -32,6 +33,8 @@ pub struct Target {
     /// True when a sub-page must hand its value over once, when it is left or saved,
     /// instead of at every change (a sequence step).
     pub deferred: bool,
+    /// The control, when an application's profile may give it back to the default profile's.
+    pub inherit: Option<Control>,
 }
 
 /// The target of a control that is sent as it is chosen.
@@ -44,7 +47,48 @@ pub fn control_target(scope: &Scope, title: &str, ctx: EditorCtx, ctl: Control) 
         apply: Rc::new(move |a| apply.commit(ctl, &a)),
         back_to: None,
         deferred: false,
+        inherit: Some(ctl),
     }
+}
+
+/// "Same as all apps": for an application's control, the row that gives it what the default
+/// profile has. `None` for the default profile, and where that binds nothing: the plain
+/// `Default` row says the same then.
+pub fn inherit_group(
+    scope: &Scope,
+    ctl: Control,
+    back_to: Option<adw::NavigationPage>,
+) -> Option<adw::PreferencesGroup> {
+    let want = scope.inherited(ctl).filter(|a| *a != Action::Default)?;
+    let row = adw::ActionRow::builder()
+        .title(SAME_AS_ALL.tr())
+        .subtitle(glib::markup_escape_text(&action_summary(&want)))
+        .activatable(true)
+        .build();
+    let check = gtk::Image::builder()
+        .icon_name("object-select-symbolic")
+        .visible(false)
+        .build();
+    row.add_suffix(&check);
+    let apply = scope.clone();
+    row.connect_activated(move |_| {
+        apply.commit_inherited(ctl);
+        if let Some(back) = &back_to {
+            apply.pop_to(back);
+        }
+    });
+    let (shown, mark) = (scope.clone(), check.downgrade());
+    let update = move || {
+        mark.upgrade().is_some_and(|c| {
+            c.set_visible(shown.current(ctl) == want);
+            true
+        })
+    };
+    update();
+    scope.on_refresh(update);
+    let group = adw::PreferencesGroup::new();
+    group.add(&row);
+    Some(group)
 }
 
 /// One entry's row and the check mark inside it.
@@ -106,6 +150,12 @@ pub fn list_page(scope: &Scope, t: &Target, root: bool) -> adw::NavigationPage {
         .build();
     let content = body();
     content.append(&search);
+    let same = t
+        .inherit
+        .and_then(|ctl| inherit_group(scope, ctl, t.back_to.clone()));
+    if let Some(group) = &same {
+        content.append(group);
+    }
     let rows: Rc<Vec<EntryRow>> = Rc::new(entries.iter().map(entry_row).collect());
     let mut groups = Vec::new();
     for section in Section::ALL {
@@ -187,6 +237,7 @@ fn picker(scope: &Scope) -> Picker {
             apply: on_choose,
             back_to: scope.visible(),
             deferred: true,
+            inherit: None,
         };
         scope.push(&list_page(&scope, &target, false));
     })

@@ -1,7 +1,7 @@
 //! The gesture page: how the gesture button acts when held and moved. A mode applies as
 //! soon as it is chosen; a custom set with no direction yet is only shown, never sent.
 
-use super::actions::{Target, list_page};
+use super::actions::{Target, inherit_group, list_page};
 use super::{Control, Scope, body, chrome};
 use crate::action_editor::EditorCtx;
 use crate::debounce::Debounce;
@@ -21,6 +21,7 @@ use std::rc::{Rc, Weak};
 const HELP: Text = txt(
     "Hold the button under your thumb and move the mouse. Without movement it is just a click.",
 );
+const SAME_DISTANCE: Text = txt("The movement threshold is the same for all apps.");
 const CLEAR_TIP: Text = txt("Remove action");
 const OTHER_TITLE: Text = txt("Other action");
 /// Presets are the first rows of `MODE_ROWS`.
@@ -53,10 +54,18 @@ pub fn page(scope: &Scope, view: &DeviceView, cid: u16) -> adw::NavigationPage {
             .wrap(true)
             .build(),
     );
+    if let Some(same) = inherit_group(scope, Control::Button(cid), None) {
+        content.append(&same);
+    }
     g.add_modes(&content);
     content.append(&g.note);
     content.append(&g.dirs_group);
-    content.append(&g.threshold_card());
+    // One per device, not per application: not offered in an application's profile.
+    if scope.is_app() {
+        content.append(&same_distance());
+    } else {
+        content.append(&g.threshold_card());
+    }
     g.render();
     let weak = Rc::downgrade(&g);
     scope.on_refresh(move || {
@@ -224,6 +233,7 @@ impl Gestures {
             }),
             back_to: self.scope.visible(),
             deferred: false,
+            inherit: None,
         };
         self.scope.push(&list_page(&self.scope, &target, false));
     }
@@ -255,6 +265,7 @@ impl Gestures {
             }),
             back_to: self.scope.visible(),
             deferred: false,
+            inherit: None,
         };
         self.scope.push(&list_page(&self.scope, &target, false));
     }
@@ -339,6 +350,15 @@ impl Gestures {
         });
         card
     }
+}
+
+fn same_distance() -> gtk::Label {
+    gtk::Label::builder()
+        .label(SAME_DISTANCE.tr())
+        .css_classes(["dim-label", "caption"])
+        .xalign(0.0)
+        .wrap(true)
+        .build()
 }
 
 /// A row for one direction with its summary as subtitle and the button that clears it.

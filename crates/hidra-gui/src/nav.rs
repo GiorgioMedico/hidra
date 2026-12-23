@@ -13,6 +13,7 @@ const ICON_SIZE: i32 = 18;
 const ROW_SPACING: i32 = 12;
 const STATUS_SPACING: i32 = 8;
 /// Page name in the `ViewStack`, menu label, symbolic icon.
+const BATTERY_PAGE: &str = "battery";
 const MENU: [(&str, Text, &str); 3] = [
     ("keys", txt("Buttons"), "input-mouse-symbolic"),
     (
@@ -20,7 +21,7 @@ const MENU: [(&str, Text, &str); 3] = [
         txt("Pointer and scrolling"),
         "input-touchpad-symbolic",
     ),
-    ("battery", txt("Battery"), "battery-symbolic"),
+    (BATTERY_PAGE, txt("Battery"), "battery-symbolic"),
 ];
 
 pub struct DevicePage {
@@ -36,10 +37,17 @@ pub struct DevicePage {
     logged: RefCell<Logged>,
     /// What is wrong with Hidra as a whole; as on the home page.
     pub problems: adw::Banner,
+    /// Under the bar of applications: why the profiles cannot switch, if they cannot.
+    pub switching: adw::Banner,
 }
 
 impl DevicePage {
-    pub fn new(keys: &gtk::Widget, pointer: &gtk::Widget, battery: &gtk::Widget) -> DevicePage {
+    pub fn new(
+        keys: &gtk::Widget,
+        pointer: &gtk::Widget,
+        battery: &gtk::Widget,
+        apps: &gtk::Widget,
+    ) -> DevicePage {
         let pages = adw::ViewStack::new();
         for (widget, (name, title, _)) in [keys, pointer, battery].into_iter().zip(MENU) {
             pages.add_titled(widget, Some(name), title.tr());
@@ -57,7 +65,25 @@ impl DevicePage {
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.append(&menu(&pages));
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        body.append(&pages);
+        let switching = adw::Banner::builder().use_markup(false).build();
+        // The profiles are for the buttons and the pointer; the battery is the mouse's.
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(apps);
+        top.append(&switching);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.append(&top);
+        column.append(&pages);
+        pages.set_vexpand(true);
+        column.set_hexpand(true);
+        let show_top = {
+            let top = top.clone();
+            move |pages: &adw::ViewStack| {
+                top.set_visible(pages.visible_child_name().as_deref() != Some(BATTERY_PAGE));
+            }
+        };
+        show_top(&pages);
+        pages.connect_visible_child_name_notify(show_top);
+        body.append(&column);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         let problems = adw::Banner::builder().use_markup(false).build();
@@ -73,6 +99,7 @@ impl DevicePage {
             errors,
             logged: RefCell::default(),
             problems,
+            switching,
         }
     }
 

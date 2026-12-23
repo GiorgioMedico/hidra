@@ -5,6 +5,7 @@
 //! sent first, and edits made after it are worked out from the imported values.
 
 use super::Ui;
+use super::profiles::AppsJob;
 use super::shared::Shared;
 use super::transfer::Import;
 use crate::panel::{Edit, Notice, Request};
@@ -22,11 +23,13 @@ pub enum Job {
         edit: Edit,
     },
     Import(Import),
+    /// Adds, removes or brings back an application profile.
+    Apps(AppsJob),
     /// Puts back what the last import changed.
     UndoImport,
 }
 
-/// An edit that sends `overlay` as it is.
+/// An edit that sends `overlay` as it is, to the default profile.
 pub fn settings(overlay: Value) -> Edit {
     Box::new(move |_| Some(Request::Set(overlay, None)))
 }
@@ -59,6 +62,7 @@ impl Shared {
         match job {
             Job::Edit { id, edit } => self.run_edit(&id, edit).await,
             Job::Import(import) => self.run_import(import).await,
+            Job::Apps(job) => self.run_apps(job).await,
             Job::UndoImport => self.run_undo().await,
         }
     }
@@ -73,6 +77,7 @@ impl Shared {
         };
         let sent = match &request {
             Request::Set(overlay, _) => client.set(id, overlay).await,
+            Request::SetApp(app, overlay, _) => client.set_app(id, app, overlay).await,
             Request::Threshold(v) => client.set_gesture_threshold(id, *v).await,
         };
         let Some(ui) = self.current() else { return };
@@ -80,7 +85,9 @@ impl Shared {
             Ok(()) => ui.reread(id).await,
             Err(e) => return ui.set_failed(&e).await,
         }
-        if let (Request::Set(_, Some(notice)), Some(ui)) = (request, self.current()) {
+        if let (Request::Set(_, Some(notice)) | Request::SetApp(_, _, Some(notice)), Some(ui)) =
+            (request, self.current())
+        {
             ui.notify(notice);
         }
         self.offer_login();
@@ -89,7 +96,7 @@ impl Shared {
 
 impl Ui {
     /// The device as the daemon holds it after a change.
-    async fn reread(self: &Rc<Self>, id: &str) {
+    pub(super) async fn reread(self: &Rc<Self>, id: &str) {
         let Some(client) = self.shared.client.get() else {
             return;
         };

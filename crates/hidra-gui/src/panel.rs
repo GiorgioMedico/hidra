@@ -14,6 +14,7 @@ mod thumb;
 use crate::action_editor::EditorCtx;
 use crate::debounce::Debounce;
 use crate::pointer::Side;
+use crate::profile::{project, request, scoped, view_for};
 use crate::rows::read_only;
 use crate::summary::action_summary;
 use adw::prelude::*;
@@ -38,6 +39,8 @@ pub struct Notice {
 pub enum Request {
     /// A partial settings overlay; the notice is shown if the daemon accepts it.
     Set(Value, Option<Notice>),
+    /// The same, for the profile of an application (its id).
+    SetApp(String, Value, Option<Notice>),
     Threshold(u16),
 }
 
@@ -45,8 +48,9 @@ pub enum Request {
 /// the previous edit was answered and the device read again. `None`: nothing to send.
 pub type Edit = Box<dyn FnOnce(&DeviceView) -> Option<Request>>;
 
-/// What a control does at its turn, from what it does then (`None`: nothing to send).
-type Make = Box<dyn FnOnce(&Action) -> Option<Action>>;
+/// What a control does at its turn, from what it does then and from what the default profile
+/// has for it (`None`: nothing to send).
+type Make = Box<dyn FnOnce(&Action, &Action) -> Option<Action>>;
 
 type ViewFn = Box<dyn Fn(&str) -> Option<DeviceView>>;
 type EditFn = Box<dyn Fn(&str, Edit)>;
@@ -66,19 +70,18 @@ pub struct Host {
 }
 
 impl Host {
-    /// Puts `before` back, on top of whatever the device holds when its turn comes.
-    fn undo(&self, id: &str, ctl: Control, before: &Action) {
+    /// Puts `before` back in the profile it came from (`app`: not the one chosen now), on top
+    /// of whatever the device holds when its turn comes.
+    fn undo(&self, id: &str, app: Option<String>, ctl: Control, before: &Action) {
         if self.usable(id).is_none() {
             return (self.toast)(NOT_CONNECTED.tr());
         }
         let before = before.clone();
-        (self.edit)(
-            id,
-            Box::new(move |view| {
-                (!read_only(view) && ctl.changes(view, &before))
-                    .then(|| Request::Set(ctl.overlay(view, &before), None))
-            }),
-        );
+        let edit: Edit = Box::new(move |view| {
+            (!read_only(view) && ctl.changes(view, &before))
+                .then(|| Request::Set(ctl.overlay(view, &before), None))
+        });
+        (self.edit)(id, scoped(app, edit));
     }
 
     /// The device's view, if it exists and can take settings.
@@ -94,6 +97,9 @@ pub struct Panel {
     host: Rc<Host>,
     /// The device the open pages belong to; `None` while closed.
     device: RefCell<Option<String>>,
+    /// The application whose profile the open pages show and edit; `None`: the default one.
+    /// Fixed while the panel is open: the window closes it before the choice changes.
+    app: RefCell<Option<String>>,
     /// Update a page from the daemon's view; return false once the page is gone.
     refreshers: RefCell<Vec<Box<dyn Fn() -> bool>>>,
     debounces: RefCell<Vec<Rc<Debounce>>>,
@@ -121,6 +127,7 @@ impl Panel {
             widget,
             host: Rc::new(host),
             device: RefCell::new(None),
+            app: RefCell::new(None),
             refreshers: RefCell::default(),
             debounces: RefCell::default(),
         })
@@ -146,6 +153,15 @@ impl Panel {
 
     pub fn is_open(&self) -> bool {
         self.device.borrow().is_some()
+    }
+
+    /// The profile the pages opened next are for; the panel is closed.
+    pub fn set_app(&self, app: Option<&str>) {
+        *self.app.borrow_mut() = app.map(str::to_string);
+    }
+
+    fn app(&self) -> Option<String> {
+        self.app.borrow().clone()
     }
 
     /// Starts the pages of a control: sends what is waiting from the old ones first.
@@ -238,18 +254,22 @@ impl Panel {
     }
 
     /// Sends what `make` gives for `ctl` and offers to undo it. `make` gets what the control
-    /// does at its turn, from the daemon's view then (`None`: nothing to send). Only what the
-    /// user chose is fixed when they click.
+    /// does at its turn, from the daemon's view then, and what the default profile has for it
+    /// (`None`: nothing to send). Only what the user chose, and the profile it is for, are
+    /// fixed when they click; an undo goes back to that profile.
     fn commit(&self, id: &str, label: &str, ctl: Control, make: Make) {
-        let (host, device) = (self.host.clone(), id.to_string());
+        let (host, device, app) = (self.host.clone(), id.to_string(), self.app());
         let label = ctl.toast_label(label);
-        let edit: Edit = Box::new(move |view| {
-            if read_only(view) {
+        let edit: Edit = Box::new(move |raw| {
+            let view = view_for(raw, app.as_deref())?;
+            if read_only(&view) {
                 return None;
             }
-            let before = ctl.current(view);
-            let action = make(&before).filter(|a| ctl.changes(view, a))?;
-            let undo: Rc<dyn Fn()> = Rc::new(move || host.undo(&device, ctl, &before));
+            let before = ctl.current(&view);
+            let action = make(&before, &ctl.current(raw)).filter(|a| ctl.changes(&view, a))?;
+            let undo_app = app.clone();
+            let undo: Rc<dyn Fn()> =
+                Rc::new(move || host.undo(&device, undo_app.clone(), ctl, &before));
             let notice = Notice {
                 text: trf(
                     "{control}: {action}",
@@ -257,7 +277,8 @@ impl Panel {
                 ),
                 undo: Some(undo),
             };
-            Some(Request::Set(ctl.overlay(view, &action), Some(notice)))
+            let overlay = ctl.overlay(&view, &action);
+            Some(request(app.as_deref(), overlay, Some(notice)))
         });
         (self.host.edit)(id, edit);
     }
@@ -268,9 +289,27 @@ impl Scope {
         self.panel.upgrade()
     }
 
-    /// The daemon's view of the device, offline or not.
+    /// The daemon's view of the device, offline or not, with the settings of the profile the
+    /// panel is for. `None` once the device or the profile is gone.
     pub fn view(&self) -> Option<DeviceView> {
-        (self.panel()?.host.view)(&self.device)
+        let panel = self.panel()?;
+        let raw = (panel.host.view)(&self.device)?;
+        match panel.app() {
+            Some(app) => project(&raw, &app),
+            None => Some(raw),
+        }
+    }
+
+    /// True when the pages are for an application's profile.
+    pub fn is_app(&self) -> bool {
+        self.panel().is_some_and(|p| p.app.borrow().is_some())
+    }
+
+    /// What the default profile has for `ctl`, when the pages are for an application.
+    pub fn inherited(&self, ctl: Control) -> Option<Action> {
+        let panel = self.panel()?;
+        panel.app.borrow().as_ref()?;
+        (panel.host.view)(&self.device).map(|raw| ctl.current(&raw))
     }
 
     /// What `ctl` does according to the daemon (`Default` if it cannot be told).
@@ -283,6 +322,14 @@ impl Scope {
         self.commit_with(ctl, move |_| Some(action));
     }
 
+    /// Gives `ctl` what the default profile has.
+    pub fn commit_inherited(&self, ctl: Control) {
+        if let Some(p) = self.panel() {
+            let make = |_: &Action, inherited: &Action| Some(inherited.clone());
+            p.commit(&self.device, &self.label, ctl, Box::new(make));
+        }
+    }
+
     /// Like `commit`, for a change of what the control does at its turn.
     pub fn commit_with(
         &self,
@@ -290,6 +337,7 @@ impl Scope {
         make: impl FnOnce(&Action) -> Option<Action> + 'static,
     ) {
         if let Some(p) = self.panel() {
+            let make = move |before: &Action, _: &Action| make(before);
             p.commit(&self.device, &self.label, ctl, Box::new(make));
         }
     }

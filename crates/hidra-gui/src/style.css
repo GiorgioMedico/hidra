@@ -32,6 +32,11 @@
 .device-menu { background: transparent; padding: 8px 0; }
 .device-menu row { min-height: 44px; padding: 0 14px; margin: 2px 8px; border-radius: 10px; }
 
+/* Apps bar: "All apps" and one toggle per application profile; the one chosen has the accent ring. */
+.apps-bar { padding: 8px 12px; border-bottom: 1px solid alpha(@window_fg_color, 0.1); }
+.app-chip { padding: 4px 12px; border-radius: 999px; box-shadow: inset 0 0 0 1px alpha(@window_fg_color, 0.14); }
+.app-chip:checked { background: alpha(@accent_bg_color, 0.18); box-shadow: inset 0 0 0 2px @accent_bg_color; }
+
 /* Home: a card per device. */
 .home-card { padding: 0; border-radius: 20px; background: @card_bg_color; box-shadow: 0 0 0 1px alpha(@window_fg_color, 0.08), 0 2px 8px alpha(black, 0.12); }
 .home-card:hover { background: mix(@card_bg_color, @window_fg_color, 0.05); }

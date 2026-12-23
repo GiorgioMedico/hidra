@@ -1,6 +1,7 @@
 //! Main window: state, D-Bus calls, and the "service not running" page. The home page and a
 //! device's page are in `home` and `nav`.
 
+use crate::apps_bar::AppsBar;
 use crate::battery::BatteryPage;
 use crate::buttons::{ButtonsPage, Callbacks, descriptor_for};
 use crate::client::Client;
@@ -10,8 +11,10 @@ use crate::menu::MainMenu;
 use crate::nav::DevicePage;
 use crate::panel::{Host, Panel};
 use crate::pointer::{self, PointerPage, Side};
+use crate::profile::{inherit, scoped};
 use crate::rows::{Kind, build_rows, read_only};
 use crate::service::Systemd;
+use crate::shell::Switching;
 use crate::timing;
 use adw::glib;
 use adw::prelude::*;
@@ -19,7 +22,7 @@ use futures_util::StreamExt;
 use gtk::gdk;
 use hidra_config::lang::{Text, load_choice, set_current, tr, txt};
 use hidra_config::{ControlRef, DeviceView};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -35,6 +38,7 @@ const WINDOW_MIN_WIDTH: i32 = 880;
 mod edits;
 mod language;
 mod login;
+mod profiles;
 mod reads;
 mod shared;
 mod start;
@@ -56,6 +60,14 @@ pub struct Ui {
     nav: adw::NavigationView,
     home: Rc<HomePage>,
     device: DevicePage,
+    apps_bar: Rc<AppsBar>,
+    /// The application whose profile the pages of the open device show; `None`: "All apps".
+    profile: RefCell<Option<String>>,
+    /// Whether the profiles can switch, as GNOME Shell last said.
+    switching: Cell<Switching>,
+    /// Counts the questions to the shell: only the last answer counts.
+    shell_asked: Cell<u32>,
+    shell_task: RefCell<Option<glib::JoinHandle<()>>>,
     buttons: Rc<ButtonsPage>,
     pointer: Rc<PointerPage>,
     battery_page: BatteryPage,
@@ -115,6 +127,7 @@ fn open(app: &adw::Application, shared: Rc<Shared>) -> (Rc<Ui>, adw::Application
             && ui.reads.borrow().present()
         {
             ui.ask_problems();
+            ui.ask_shell();
         }
     });
     let follower = glib::spawn_future_local(start(ui.clone()));
@@ -135,6 +148,7 @@ async fn start(ui: Rc<Ui>) {
                     menu.set_systemd(systemd.clone());
                 }
             }
+            ui.start_shell(client.connection().clone());
             run(ui, client).await;
         }
         Err(e) => {
@@ -207,11 +221,19 @@ impl Ui {
         let battery_page = BatteryPage::new();
         let panel = Panel::new(panel_host(me, &shared));
         buttons.set_panel(panel.widget());
+        let apps_bar = AppsBar::new(profiles::apps_callbacks(me));
         let device = DevicePage::new(
             buttons.widget().upcast_ref(),
             pointer.widget().upcast_ref(),
             battery_page.widget().upcast_ref(),
+            apps_bar.widget().upcast_ref(),
         );
+        let turn_on = me.clone();
+        device.switching.connect_button_clicked(move |_| {
+            if let Some(ui) = turn_on.upgrade() {
+                ui.turn_extension_on();
+            }
+        });
         let open = me.clone();
         let menus = [main_menu(me, &shared, true), main_menu(me, &shared, false)];
         let home = HomePage::new(
@@ -234,6 +256,7 @@ impl Ui {
                 .filter(|ui| *page == ui.device.page && !reopened(ui))
             {
                 ui.selected.take();
+                ui.forget_profile();
                 ui.panel.close(true);
                 ui.buttons.clear_selection();
                 ui.device.pages.set_visible_child_name("keys");
@@ -256,6 +279,11 @@ impl Ui {
             nav,
             home,
             device,
+            apps_bar,
+            profile: RefCell::new(None),
+            switching: Cell::new(Switching::Unknown),
+            shell_asked: Cell::new(0),
+            shell_task: RefCell::new(None),
             buttons,
             pointer,
             battery_page,
@@ -324,11 +352,15 @@ impl Ui {
     /// does not go blank while it slides away.
     fn render_device(&self) {
         let Some(d) = self.open_view() else { return };
+        self.keep_profile(&d);
+        let app = self.profile.borrow().clone();
         self.panel.follow(&d.id);
         self.device.show(&d);
-        self.buttons.set_device(Some(&d));
-        self.pointer.set_device(Some(&d));
+        self.apps_bar.set(&d.apps, app.as_deref());
+        self.buttons.set_device(Some(&d), app.as_deref());
+        self.pointer.set_device(Some(&d), app.as_deref());
         self.battery_page.set_device(Some(&d));
+        self.show_switching(&d);
     }
 
     /// A card was clicked: show that device's page.
@@ -336,7 +368,10 @@ impl Ui {
         if self.shared.device(id).is_none() {
             return;
         }
-        self.selected.replace(Some(id.to_string()));
+        if self.selected.replace(Some(id.to_string())).as_deref() != Some(id) {
+            self.panel.close(true);
+            self.forget_profile();
+        }
         self.render_device();
         if self.nav.visible_page().as_ref() != Some(&self.device.page) {
             self.nav.push(&self.device.page);
@@ -395,16 +430,22 @@ fn control_label(view: &DeviceView, control: ControlRef) -> String {
 }
 
 fn pointer_callbacks(me: &Weak<Ui>) -> pointer::Callbacks {
-    let (send, edit, side) = (me.clone(), me.clone(), me.clone());
+    let (send, edit, same, side) = (me.clone(), me.clone(), me.clone(), me.clone());
     pointer::Callbacks {
-        on_send: Box::new(move |id, overlay| {
+        on_send: Box::new(move |id, app, overlay| {
             if let Some(ui) = send.upgrade() {
-                ui.shared.enqueue(&id, edits::settings(overlay));
+                ui.shared
+                    .enqueue(&id, scoped(app, edits::settings(overlay)));
             }
         }),
-        on_edit: Box::new(move |id, e| {
+        on_edit: Box::new(move |id, app, e| {
             if let Some(ui) = edit.upgrade() {
-                ui.shared.enqueue(&id, e);
+                ui.shared.enqueue(&id, scoped(app, e));
+            }
+        }),
+        on_inherit: Box::new(move |id, app, fields| {
+            if let Some(ui) = same.upgrade() {
+                ui.shared.enqueue(&id, inherit(app, fields));
             }
         }),
         on_edit_side: Box::new(move |s| {
@@ -433,9 +474,9 @@ fn buttons_callbacks(me: &Weak<Ui>) -> Callbacks {
                 ui.device.pages.set_visible_child_name("pointer");
             }
         }),
-        on_reset: Box::new(move |id, overlay| {
+        on_reset: Box::new(move |id, edit| {
             if let Some(ui) = reset.upgrade() {
-                ui.shared.enqueue(&id, edits::settings(overlay));
+                ui.shared.enqueue(&id, edit);
             }
         }),
         on_escape: Box::new(move || escape.upgrade().is_some_and(|ui| ui.panel.escape())),

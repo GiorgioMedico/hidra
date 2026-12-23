@@ -30,6 +30,13 @@ impl Client {
         Ok(Client { conn, proxy })
     }
 
+    /// A client over a connection that is not the session bus (a test's).
+    #[cfg(test)]
+    pub async fn over(conn: Connection) -> zbus::Result<Client> {
+        let proxy = Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE).await?;
+        Ok(Client { conn, proxy })
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -60,6 +67,26 @@ impl Client {
     pub async fn set(&self, id: &str, overlay: &serde_json::Value) -> Result<(), String> {
         let body = (id, overlay.to_string());
         answered(self.proxy.call("SetSettings", &body)).await
+    }
+
+    /// Adds the profile of application `app`, or renames it.
+    pub async fn add_app(&self, id: &str, app: &str, name: &str) -> Result<(), String> {
+        answered(self.proxy.call("AddApp", &(id, app, name))).await
+    }
+
+    pub async fn remove_app(&self, id: &str, app: &str) -> Result<(), String> {
+        answered(self.proxy.call("RemoveApp", &(id, app))).await
+    }
+
+    /// As `set`, for the profile of `app`: the overlay goes over its effective settings.
+    pub async fn set_app(
+        &self,
+        id: &str,
+        app: &str,
+        overlay: &serde_json::Value,
+    ) -> Result<(), String> {
+        let body = (id, app, overlay.to_string());
+        answered(self.proxy.call("SetAppSettings", &body)).await
     }
 
     pub async fn set_gesture_threshold(&self, id: &str, v: u16) -> Result<(), String> {

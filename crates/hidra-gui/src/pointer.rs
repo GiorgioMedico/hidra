@@ -4,6 +4,7 @@
 use crate::buttons::descriptor_for;
 use crate::debounce::Debounce;
 use crate::panel::{Edit, Request};
+use crate::profile::{Field, MAIN_WHEEL, SAME_AS_ALL, SPEED, THUMB_WHEEL, can_inherit, view_for};
 use crate::rows::{descriptor_fits, read_only};
 use crate::slider::leave_scroll_to_page;
 use crate::summary::action_summary;
@@ -50,10 +51,13 @@ pub enum Side {
 
 /// What the page asks of the window.
 pub struct Callbacks {
-    /// Device id and the partial settings to send.
-    pub on_send: Box<dyn Fn(String, Value)>,
-    /// Device id and a change worked out from the daemon's view when its turn comes.
-    pub on_edit: Box<dyn Fn(String, Edit)>,
+    /// Device id, the application whose profile it is for (`None`: the default one) and the
+    /// partial settings to send.
+    pub on_send: Box<dyn Fn(String, Option<String>, Value)>,
+    /// The same, with a change worked out from the daemon's view when its turn comes.
+    pub on_edit: Box<dyn Fn(String, Option<String>, Edit)>,
+    /// Device id, application and the fields that go back to the default profile's values.
+    pub on_inherit: Box<dyn Fn(String, String, Vec<Field>)>,
     pub on_edit_side: Box<dyn Fn(Side)>,
 }
 
@@ -167,6 +171,18 @@ fn switch_row(title: &str, subtitle: &str) -> adw::SwitchRow {
         .build()
 }
 
+/// The fields each "Same as all apps" button gives back, by card: speed, main wheel, thumb wheel.
+const CARD_FIELDS: [&[Field]; 3] = [&SPEED, &MAIN_WHEEL, &THUMB_WHEEL];
+
+fn same_button() -> gtk::Button {
+    gtk::Button::builder()
+        .label(SAME_AS_ALL.tr())
+        .css_classes(["flat"])
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build()
+}
+
 fn side_row(title: &str) -> (adw::ActionRow, gtk::Label) {
     let value = gtk::Label::builder().css_classes(["dim-label"]).build();
     let row = adw::ActionRow::builder()
@@ -182,7 +198,12 @@ pub struct PointerPage {
     root: gtk::Box,
     banner: adw::Banner,
     body: gtk::Box,
+    /// As the daemon has it; the widgets show the profile of `app`.
     view: RefCell<Option<DeviceView>>,
+    /// The profile shown and edited; `None`: the default one. Every send is for it.
+    app: RefCell<Option<String>>,
+    /// "Same as all apps" of the three cards.
+    same: [gtk::Button; 3],
     /// True while widgets are set from the daemon's values: handlers do nothing then.
     updating: Cell<bool>,
     callbacks: Callbacks,
@@ -219,6 +240,8 @@ impl PointerPage {
                 .spacing(GROUP_SPACING)
                 .build(),
             view: RefCell::new(None),
+            app: RefCell::new(None),
+            same: std::array::from_fn(|_| same_button()),
             updating: Cell::new(false),
             callbacks,
             dpi_label: gtk::Label::builder()
@@ -274,6 +297,7 @@ impl PointerPage {
         self.dpi_scale.set_draw_value(false);
         let wheel = adw::PreferencesGroup::builder()
             .title(tr("Main wheel"))
+            .header_suffix(&self.same[1])
             .build();
         self.smart_row.add_suffix(&self.smart_scale);
         for row in [&self.invert, &self.hires, &self.smart] {
@@ -282,6 +306,7 @@ impl PointerPage {
         wheel.add(&self.smart_row);
         let thumb = adw::PreferencesGroup::builder()
             .title(tr("Thumb wheel"))
+            .header_suffix(&self.same[2])
             .build();
         self.thumb_row.add_suffix(&self.thumb_scale);
         thumb.add(&self.thumb_invert);
@@ -362,6 +387,7 @@ impl PointerPage {
         card.append(&self.dpi_box);
         let group = adw::PreferencesGroup::builder()
             .title(tr("Pointer"))
+            .header_suffix(&self.same[0])
             .build();
         group.add(&card);
         group
@@ -399,6 +425,10 @@ impl PointerPage {
                 .run(move || page.send_thumb(Some(page.thumb_scale.value().round() as u16)));
         });
         self.thumb_scale.connect_value_changed(move |_| h());
+        for (n, button) in self.same.iter().enumerate() {
+            let h = self.guarded(move |p| p.inherit(n));
+            button.connect_clicked(move |_| h());
+        }
         for (row, side) in [(&self.left.0, Side::Left), (&self.right.0, Side::Right)] {
             let h = self.guarded(move |p| (p.callbacks.on_edit_side)(side));
             row.connect_activated(move |_| h());
@@ -412,7 +442,16 @@ impl PointerPage {
     fn send(&self, overlay: Value) {
         let id = self.view.borrow().as_ref().map(|v| v.id.clone());
         if let Some(id) = id {
-            (self.callbacks.on_send)(id, overlay);
+            (self.callbacks.on_send)(id, self.app.borrow().clone(), overlay);
+        }
+    }
+
+    /// "Same as all apps" of card `n`: its fields go back to the default profile's values.
+    fn inherit(&self, n: usize) {
+        let id = self.view.borrow().as_ref().map(|v| v.id.clone());
+        let app = self.app.borrow().clone();
+        if let (Some(id), Some(app)) = (id, app) {
+            (self.callbacks.on_inherit)(id, app, CARD_FIELDS[n].to_vec());
         }
     }
 
@@ -443,7 +482,7 @@ impl PointerPage {
             let overlay = thumb_overlay(&thumb_update(&cfg, inverted, interval));
             Some(Request::Set(overlay, None))
         });
-        (self.callbacks.on_edit)(id, edit);
+        (self.callbacks.on_edit)(id, self.app.borrow().clone(), edit);
     }
 
     fn dpi_range(&self) -> Option<DpiView> {
@@ -489,27 +528,33 @@ impl PointerPage {
         }
     }
 
-    /// Shows `view`'s values; `None` when no device is selected.
-    pub fn set_device(self: &Rc<Self>, view: Option<&DeviceView>) {
-        let same = self.view.borrow().as_ref().map(|v| &v.id) == view.map(|v| &v.id);
+    /// Shows `view`'s values for the profile of `app` (`None`: the default one); `None` for
+    /// the view when no device is selected. A change of profile drops what waits: the caller
+    /// sent it first, to the profile it was made for.
+    pub fn set_device(self: &Rc<Self>, view: Option<&DeviceView>, app: Option<&str>) {
+        let same = self.view.borrow().as_ref().map(|v| &v.id) == view.map(|v| &v.id)
+            && self.app.borrow().as_deref() == app;
         if !same {
             for d in self.debounces() {
                 d.cancel();
             }
         }
         *self.view.borrow_mut() = view.cloned();
+        *self.app.borrow_mut() = app.map(str::to_string);
         self.updating.set(true);
         self.render();
         self.updating.set(false);
     }
 
     fn render(self: &Rc<Self>) {
-        let view = self.view.borrow();
-        let Some(view) = view.as_ref() else {
+        let raw = self.view.borrow();
+        let app = self.app.borrow();
+        let Some(view) = raw.as_ref().and_then(|r| view_for(r, app.as_deref())) else {
             self.banner.set_revealed(false);
             self.body.set_sensitive(false);
             return;
         };
+        let view: &DeviceView = &view;
         self.banner.set_title(if view.online {
             NO_CAPS_NOTE.tr()
         } else {
@@ -517,6 +562,13 @@ impl PointerPage {
         });
         self.banner.set_revealed(read_only(view));
         self.body.set_sensitive(!read_only(view));
+        for (button, fields) in self.same.iter().zip(CARD_FIELDS) {
+            let offered = match (&*raw, &*app) {
+                (Some(raw), Some(app)) => can_inherit(raw, app, fields),
+                _ => false,
+            };
+            button.set_visible(offered);
+        }
         self.render_dpi(view);
         let d = defaults_of(view);
         self.render_wheel(view, &d);

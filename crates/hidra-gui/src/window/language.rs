@@ -78,7 +78,7 @@ impl Ui {
     fn retire(&self) {
         self.panel.close(true);
         self.pointer.flush();
-        for task in [&self.follower, &self.watcher] {
+        for task in [&self.follower, &self.watcher, &self.shell_task] {
             if let Some(task) = task.take() {
                 task.abort();
             }

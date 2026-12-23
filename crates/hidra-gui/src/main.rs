@@ -1,4 +1,6 @@
 mod action_editor;
+mod app_picker;
+mod apps_bar;
 mod battery;
 mod buttons;
 mod client;
@@ -12,12 +14,16 @@ mod login_files;
 mod menu;
 mod messages;
 mod nav;
+#[cfg(test)]
+mod p2p;
 mod panel;
 mod picture;
 mod pointer;
+mod profile;
 mod queue;
 mod rows;
 mod service;
+mod shell;
 mod slider;
 mod summary;
 mod timing;

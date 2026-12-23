@@ -21,5 +21,9 @@ serde_json.workspace = true
 evdev.workspace = true
 zbus.workspace = true
 
+[dev-dependencies]
+# A fake of the shell's extensions interface on a connection of its own, without a bus.
+zbus = { workspace = true, features = ["p2p"] }
+
 [lints]
 workspace = true

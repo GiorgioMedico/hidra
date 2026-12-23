@@ -218,7 +218,7 @@ impl Ui {
 
     /// Sends what the pages still have waiting, so it goes ahead of what is queued next:
     /// the debounced values of the pointer page, and of a panel that is open (closed).
-    fn settle_pending(&self) {
+    pub(super) fn settle_pending(&self) {
         self.panel.close(true);
         self.pointer.flush();
     }
@@ -340,6 +340,7 @@ mod tests {
                         Job::Edit { id, .. } => format!("edit {id}"),
                         Job::Import(_) => "import".to_string(),
                         Job::UndoImport => "undo".to_string(),
+                        Job::Apps(_) => "apps".to_string(),
                     };
                     log.borrow_mut().push(what);
                 }
@@ -360,5 +361,15 @@ mod tests {
             edit("c"),
         ]);
         assert_eq!(log, ["edit a", "import", "edit b", "undo", "edit c"]);
+    }
+
+    #[test]
+    fn removing_a_profile_goes_after_the_edits_made_for_it() {
+        let remove = Job::Apps(super::super::profiles::AppsJob::Remove {
+            id: "a".into(),
+            app: "x.desktop".into(),
+        });
+        let log = run_line(vec![edit("a"), edit("a"), remove, edit("a")]);
+        assert_eq!(log, ["edit a", "edit a", "apps", "edit a"]);
     }
 }

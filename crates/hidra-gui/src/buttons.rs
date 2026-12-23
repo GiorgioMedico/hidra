@@ -1,8 +1,12 @@
 //! The "Buttons" page: device picture with a dot and a label per control, "Restore defaults",
 //! and the side panel that opens when a control is selected.
 
+use crate::panel::{Edit, Request};
 use crate::picture::{DevicePicture, Hotspot, load_texture};
-use crate::rows::{Access, Kind, Row, build_rows, read_only, reset_overlay, resettable_keys};
+use crate::profile::{SAME_AS_ALL, differing_buttons, inherit_buttons, view_for};
+use crate::rows::{
+    Access, Kind, Row, build_rows, editable_buttons, read_only, reset_overlay, resettable_keys,
+};
 use adw::glib;
 use adw::prelude::*;
 use gtk::gdk;
@@ -19,6 +23,10 @@ const PLAIN_MARGIN: i32 = 24;
 const ROW_SPACING: i32 = 8;
 const FOOTER_MARGIN: i32 = 12;
 const FIXED_TIP: Text = txt("Cannot be changed: it always stays the click");
+const SAME_HEADING: Text = txt("Same as all apps?");
+const SAME_BODY: Text = txt(
+    "All buttons of this application do what they do for all apps. The thumb wheel stays as it is.",
+);
 const OFFLINE_NOTE: Text = txt("The device is not connected: the actions are shown read-only.");
 const NO_CAPS_NOTE: Text =
     txt("The device's features have not been read yet: the actions are shown read-only.");
@@ -32,8 +40,9 @@ pub struct Callbacks {
     /// Escape was pressed on the page: true if the panel took it (went back or closed).
     pub on_escape: Box<dyn Fn() -> bool>,
     pub on_open_pointer: Box<dyn Fn()>,
-    /// Device id and the partial settings that restore the factory buttons.
-    pub on_reset: Box<dyn Fn(String, serde_json::Value)>,
+    /// Device id and the edit that restores the factory buttons, or gives an application's
+    /// buttons back to the default profile's.
+    pub on_reset: Box<dyn Fn(String, Edit)>,
 }
 
 pub struct ButtonsPage {
@@ -47,6 +56,8 @@ pub struct ButtonsPage {
     body: gtk::Box,
     reset: gtk::Button,
     view: RefCell<Option<DeviceView>>,
+    /// The profile the buttons are shown for; `None`: the default one.
+    app: RefCell<Option<String>>,
     selected: Cell<Option<ControlRef>>,
     /// Hotspots and callouts of the current render, to move the selection in place.
     marks: RefCell<Vec<(ControlRef, gtk::Widget)>>,
@@ -86,6 +97,7 @@ impl ButtonsPage {
                 .margin_start(FOOTER_MARGIN)
                 .build(),
             view: RefCell::new(None),
+            app: RefCell::new(None),
             selected: Cell::new(None),
             marks: RefCell::default(),
             window_keys: Cell::new(false),
@@ -199,10 +211,13 @@ impl ButtonsPage {
         }
     }
 
-    /// Shows `view`'s buttons; `None` when no device is selected.
-    pub fn set_device(self: &Rc<Self>, view: Option<&DeviceView>) {
+    /// Shows `view`'s buttons for the profile of `app` (`None`: the default one); `None` for
+    /// the view when no device is selected.
+    pub fn set_device(self: &Rc<Self>, view: Option<&DeviceView>, app: Option<&str>) {
         let unchanged = match (&*self.view.borrow(), view) {
-            (Some(old), Some(new)) => same_buttons_state(old, new),
+            (Some(old), Some(new)) => {
+                same_buttons_state(old, new) && self.app.borrow().as_deref() == app
+            }
             (None, None) => true,
             _ => false,
         };
@@ -211,6 +226,7 @@ impl ButtonsPage {
                 self.selected.set(None);
             }
             *self.view.borrow_mut() = view.cloned();
+            *self.app.borrow_mut() = app.map(str::to_string);
             self.render();
         }
     }
@@ -220,12 +236,14 @@ impl ButtonsPage {
             self.body.remove(&child);
         }
         self.marks.borrow_mut().clear();
-        let view = self.view.borrow();
-        let Some(view) = view.as_ref() else {
+        let raw = self.view.borrow();
+        let app = self.app.borrow();
+        let Some(view) = raw.as_ref().and_then(|r| view_for(r, app.as_deref())) else {
             self.banner.set_revealed(false);
             self.reset.set_sensitive(false);
             return;
         };
+        let view: &DeviceView = &view;
         let desc = descriptor_for(&view.name);
         let rows = build_rows(view, desc.as_deref());
         self.banner.set_title(if !view.online {
@@ -234,8 +252,18 @@ impl ButtonsPage {
             NO_CAPS_NOTE.tr()
         });
         self.banner.set_revealed(read_only(view));
-        self.reset
-            .set_sensitive(!resettable_keys(view, &rows).is_empty());
+        self.reset.set_label(if app.is_some() {
+            SAME_AS_ALL.tr()
+        } else {
+            tr("Restore defaults")
+        });
+        let anything_to_reset = match (&*raw, &*app) {
+            (Some(raw), Some(app)) => {
+                !differing_buttons(raw, app, &editable_buttons(&rows)).is_empty()
+            }
+            _ => !resettable_keys(view, &rows).is_empty(),
+        };
+        self.reset.set_sensitive(anything_to_reset);
         let texture = desc.as_deref().and_then(|d| self.texture(d));
         match texture {
             Some(t) if rows.iter().any(|r| r.pos.is_some()) => self.body_with_picture(&t, &rows),
@@ -374,33 +402,66 @@ impl ButtonsPage {
         }
     }
 
-    fn confirm_reset(self: &Rc<Self>) {
-        let Some((id, keys)) = self.view.borrow().as_ref().map(|v| {
-            let rows = build_rows(v, descriptor_for(&v.name).as_deref());
-            (v.id.clone(), resettable_keys(v, &rows))
-        }) else {
-            return;
+    /// What the reset button sends, as an edit worked out at its turn: the factory buttons, or
+    /// an application's buttons given back to the default profile's. `None`: nothing to do.
+    fn reset_edit(&self) -> Option<(String, Edit)> {
+        let raw = self.view.borrow();
+        let raw = raw.as_ref()?;
+        let rows = build_rows(raw, descriptor_for(&raw.name).as_deref());
+        let edit: Edit = match &*self.app.borrow() {
+            Some(app) => {
+                let cids = differing_buttons(raw, app, &editable_buttons(&rows));
+                (!cids.is_empty()).then(|| inherit_buttons(app.clone(), cids))?
+            }
+            None => {
+                let keys = resettable_keys(raw, &rows);
+                let overlay = reset_overlay(&keys);
+                (!keys.is_empty())
+                    .then(|| -> Edit { Box::new(move |_| Some(Request::Set(overlay, None))) })?
+            }
         };
-        if keys.is_empty() {
+        Some((raw.id.clone(), edit))
+    }
+
+    fn confirm_reset(self: &Rc<Self>) {
+        if self.reset_edit().is_none() {
             return;
         }
+        let for_app = self.app.borrow().is_some();
+        let (heading, body) = if for_app {
+            (SAME_HEADING.tr(), SAME_BODY.tr())
+        } else {
+            (
+                tr("Restore the defaults?"),
+                tr(
+                    "All buttons go back to their factory function. The thumb wheel stays as it is.",
+                ),
+            )
+        };
         let dialog = adw::AlertDialog::builder()
-            .heading(tr("Restore the defaults?"))
-            .body(tr(
-                "All buttons go back to their factory function. The thumb wheel stays as it is.",
-            ))
+            .heading(heading)
+            .body(body)
             .close_response("cancel")
             .default_response("cancel")
             .build();
         dialog.add_responses(&[("cancel", tr("Cancel")), ("reset", tr("Restore"))]);
-        dialog.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
+        // Giving buttons back to the default profile loses little; the factory reset does not.
+        let appearance = if for_app {
+            adw::ResponseAppearance::Suggested
+        } else {
+            adw::ResponseAppearance::Destructive
+        };
+        dialog.set_response_appearance("reset", appearance);
         let (page, parent) = (Rc::downgrade(self), self.reset.clone());
         glib::spawn_future_local(async move {
             if dialog.choose_future(Some(&parent)).await != "reset" {
                 return;
             }
-            if let Some(page) = page.upgrade() {
-                (page.callbacks.on_reset)(id, reset_overlay(&keys));
+            // Worked out again: the dialog took time, and the view may have changed.
+            if let Some(page) = page.upgrade()
+                && let Some((id, edit)) = page.reset_edit()
+            {
+                (page.callbacks.on_reset)(id, edit);
             }
         });
     }
@@ -414,6 +475,7 @@ fn same_buttons_state(a: &DeviceView, b: &DeviceView) -> bool {
         && a.caps == b.caps
         && a.settings.buttons == b.settings.buttons
         && a.settings.thumbwheel == b.settings.thumbwheel
+        && a.apps == b.apps
 }
 
 thread_local! {

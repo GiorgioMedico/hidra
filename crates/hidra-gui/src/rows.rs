@@ -223,6 +223,17 @@ pub fn resettable_keys(view: &DeviceView, rows: &[Row]) -> Vec<String> {
         .collect()
 }
 
+/// The buttons of `rows` the user can bind, by control id.
+pub fn editable_buttons(rows: &[Row]) -> Vec<u16> {
+    rows.iter()
+        .filter(|r| r.access == Access::Editable && r.kind != Kind::Pointer)
+        .filter_map(|r| match r.control {
+            ControlRef::Cid(cid) => Some(cid),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Partial settings that put each of `keys` back to its factory behaviour.
 pub fn reset_overlay(keys: &[String]) -> Value {
     let buttons: serde_json::Map<String, Value> = keys

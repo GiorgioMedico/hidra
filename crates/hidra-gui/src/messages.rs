@@ -32,7 +32,7 @@ const BY_NAME: [(&str, Text); 5] = [
 const NOT_SAVED: Text = txt("The settings could not be saved.");
 
 /// The daemon's texts for a whole message, by a part of it. Some carry a file path.
-const BY_TEXT: [(&str, Text); 5] = [
+const BY_TEXT: [(&str, Text); 7] = [
     (
         "config is read-only",
         txt("The service cannot save the settings: the configuration was not usable at startup."),
@@ -47,6 +47,14 @@ const BY_TEXT: [(&str, Text); 5] = [
     (
         "unknown: connect the device first",
         txt("Connect the device to change this setting."),
+    ),
+    (
+        "no profile for this app",
+        txt("This application has no profile any more."),
+    ),
+    (
+        "application profiles per device",
+        txt("A device cannot have more application profiles."),
     ),
 ];
 
