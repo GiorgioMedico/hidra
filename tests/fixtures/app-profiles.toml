@@ -1,0 +1,40 @@
+# A device with application profiles: only what differs from the default profile.
+version = 1
+
+[devices.12345678]
+name = "MX Master 3S"
+
+[devices.12345678.default]
+dpi = 1000
+smartshift = { enabled = true, threshold = 10 }
+
+[devices.12345678.default.buttons."0x0053"]
+type = "keys"
+keys = ["KEY_LEFTALT", "KEY_LEFT"]
+
+[devices.12345678.default.buttons."0x00C4"]
+type = "keys"
+keys = ["KEY_PLAYPAUSE"]
+
+[devices.12345678.apps."org.gnome.Terminal.desktop"]
+name = "Terminal"
+
+[devices.12345678.apps."org.gnome.Terminal.desktop".settings]
+dpi = 800
+
+[devices.12345678.apps."org.gnome.Terminal.desktop".settings.buttons."0x00C4"]
+type = "default"
+
+[devices.12345678.apps."org.gnome.Terminal.desktop".settings.buttons."0x0052"]
+type = "command"
+command = "notify-send terminal"
+
+[devices.12345678.apps."wm-class:blender"]
+name = "Blender"
+
+[devices.12345678.apps."wm-class:blender".settings.wheel]
+high_res = true
+inverted = false
+
+[devices.12345678.apps."wm-class:blender".settings.buttons."0x0053"]
+type = "pan"

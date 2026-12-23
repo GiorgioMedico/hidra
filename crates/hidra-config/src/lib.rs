@@ -21,9 +21,10 @@ pub use descriptor::{
     parse_descriptor,
 };
 pub use model::{
-    BATTERY_LOW_PERCENT, BATTERY_REARM_PERCENT, BatteryView, CONFIG_VERSION, CapsView, Config,
-    ControlView, DeviceConfig, DeviceView, DpiRangeView, DpiView, GESTURE_THRESHOLD_DEFAULT,
-    GESTURE_THRESHOLD_RANGE, Settings, SmartShiftCfg, WheelCfg, parse_cid,
+    APP_TEXT_MAX, APPS_MAX, AppProfile, BATTERY_LOW_PERCENT, BATTERY_REARM_PERCENT, BatteryView,
+    CONFIG_VERSION, CapsView, Config, ControlView, DeviceConfig, DeviceView, DpiRangeView, DpiView,
+    GESTURE_THRESHOLD_DEFAULT, GESTURE_THRESHOLD_RANGE, Settings, SmartShiftCfg, WheelCfg,
+    check_app, parse_cid,
 };
 pub use store::{LoadOutcome, backup_before_import, config_path, load, save};
 pub use transfer::{IMPORT_MAX_BYTES, ImportError, export_text, parse_import};

@@ -1,12 +1,14 @@
 //! The setup of one device: reads what it is and can do, applies its settings and writes what
 //! its buttons report. It runs on a thread of its own, because a silent device blocks each
 //! request for 2 s and the worker must go on handling input. The worker runs one at a time.
+//! A switch of profile is a setup too, a short one: it starts from what the last one wrote.
 
 use crate::apply::{apply, snapshot};
 use crate::divert;
 use crate::input::Bindings;
+use crate::profiles::{self, Baseline, Written};
 use crate::state::{Live, State};
-use crate::validate::{Caps, sanitize};
+use crate::validate::Caps;
 use crate::worker::{Known, WorkerMsg, check_low_battery, lock};
 use hidpp::Channel;
 use hidpp::device::Device;
@@ -27,6 +29,17 @@ pub(crate) struct Setup {
     pub open: Option<Arc<Device>>,
     /// There is a virtual input device. Without it nothing is diverted.
     pub has_output: bool,
+    /// Set: not a full setup but a switch from what that device has.
+    pub switch: Option<SwitchFrom>,
+}
+
+/// The device a switch starts from.
+pub(crate) struct SwitchFrom {
+    pub id: String,
+    pub dev: Arc<Device>,
+    pub caps: Caps,
+    pub written: Written,
+    pub baseline: Baseline,
 }
 
 /// How a setup ended.
@@ -35,6 +48,10 @@ pub(crate) struct Outcome {
     pub id: Option<String>,
     /// See `Setup::run`.
     pub complete: hidpp::Result<bool>,
+    /// What it left on the device; only good when `complete` is `Ok(true)`.
+    pub written: Option<Written>,
+    /// What a switch changed in what it remembers of the device.
+    pub baseline: Option<Baseline>,
 }
 
 /// Tells the worker that the setup is over, also when it panicked.
@@ -49,8 +66,12 @@ impl Drop for EndedOnDrop {
 
 /// What a setup wants from the shared state, read under one lock.
 struct Wanted {
-    /// `None`: the device is not in the config yet.
+    /// The settings in force for the application in front. `None`: the device is not in the
+    /// config yet.
     settings: Option<Settings>,
+    /// The default profile, and the profile of the application in front if it has one.
+    default: Option<Settings>,
+    app: Option<(String, Settings)>,
     threshold: u16,
     battery: Option<Battery>,
     dpi_range: Option<DpiRange>,
@@ -73,26 +94,34 @@ impl Progress {
 
 impl Setup {
     /// The last message of the thread is `SetupEnded`.
-    pub fn spawn(self) -> JoinHandle<Outcome> {
+    pub fn spawn(mut self) -> JoinHandle<Outcome> {
         thread::spawn(move || {
             let _ended = EndedOnDrop(self.tx.clone());
-            let mut id = None;
-            let complete = self.run(&mut id);
-            Outcome { id, complete }
+            let mut out = Outcome {
+                id: None,
+                complete: Ok(false),
+                written: None,
+                baseline: None,
+            };
+            out.complete = match self.switch.take() {
+                Some(from) => self.run_switch(from, &mut out),
+                None => self.run(&mut out),
+            };
+            out
         })
     }
 
     /// Device I/O happens with the state unlocked; the lock is only taken to read the wanted
     /// settings and to record the result. Returns false when a setting could not be applied:
-    /// the device is recorded, but another attempt may do better. `known_id` is set as soon as
+    /// the device is recorded, but another attempt may do better. `out.id` is set as soon as
     /// the device has said who it is.
-    fn run(self, known_id: &mut Option<String>) -> hidpp::Result<bool> {
+    fn run(self, out: &mut Outcome) -> hidpp::Result<bool> {
         let dev = match self.open {
             Some(dev) => dev,
             None => Arc::new(Device::open(self.channel, self.index)?),
         };
         let id = fw::identity(&dev)?.unit_id;
-        *known_id = Some(id.clone());
+        out.id = Some(id.clone());
         let name = name::get(&dev)?;
         let wanted = wanted(&self.state, &id);
         let caps = read_caps(&dev, wanted.dpi_range.clone())?;
@@ -100,7 +129,8 @@ impl Setup {
             complete: true,
             errors: Vec::new(),
         };
-        let (clean, snapshot) = settings_phase(&dev, &id, &wanted, &caps, &mut progress)?;
+        let (clean, mut settings, snapshot) =
+            settings_phase(&dev, &id, &wanted, &caps, &mut progress)?;
         // A failed re-read keeps what was known.
         let battery = battery::status(&dev).ok().or(wanted.battery);
         let bindings = match &clean {
@@ -108,6 +138,7 @@ impl Setup {
             _ => Bindings::none(),
         };
         let thumb_cfg = clean.as_ref().and_then(|c| c.thumbwheel.as_ref());
+        let inverted = thumb_cfg.map(|t| t.inverted);
         let threshold = clean
             .as_ref()
             .and_then(|c| c.smartshift.as_ref())
@@ -116,10 +147,12 @@ impl Setup {
         // a newly diverted control arrives. Fails only for a worker that has ended.
         let known = Known::new(&id, &dev, caps.clone(), bindings.clone(), threshold);
         let _ = self.tx.send(WorkerMsg::Bind(Box::new(known)));
-        for (what, e) in divert::write(&dev, &caps, &bindings, thumb_cfg) {
-            let transient = matches!(e, hidpp::Error::Timeout | hidpp::Error::Io(_));
-            progress.failed(&id, &what, &e, transient);
+        let (diverted, failures) = divert::write(&dev, &caps, &bindings, inverted, None);
+        for (what, e) in failures {
+            progress.failed(&id, &what, &e, is_transient(&e));
         }
+        settings.thumbwheel = thumb_cfg.cloned().filter(|_| diverted.thumb.is_some());
+        out.written = Some(Written { settings, diverted });
         let live = Live {
             name,
             online: true,
@@ -133,8 +166,8 @@ impl Setup {
         if let Some(b) = battery {
             check_low_battery(&mut state, &id, &b);
         }
-        // Saved while this setup ran for a device that still counted as offline: nobody else
-        // asks for it to be applied.
+        // Saved, or another application in front, while this setup ran for a device that still
+        // counted as offline: nobody else asks for it to be applied.
         if wanted.settings.is_some() && saved(&state, &id) != (wanted.settings, wanted.threshold) {
             let _ = self.tx.send(WorkerMsg::Apply { index: self.index });
         }
@@ -142,12 +175,62 @@ impl Setup {
     }
 }
 
-/// The settings (`None`: not in the config yet) and the gesture distance in the config.
+impl Setup {
+    /// A switch: writes the difference between what the last setup or switch left on the
+    /// device and the settings in force now, nothing else. Returns false when a write got no
+    /// answer: a full setup follows, because what the device has is no longer known.
+    fn run_switch(self, from: SwitchFrom, out: &mut Outcome) -> hidpp::Result<bool> {
+        let id = from.id.clone();
+        out.id = Some(id.clone());
+        let wanted = wanted(&self.state, &id);
+        // Gone from the config meanwhile: the full setup finds out what to do.
+        let Some(clean) = cleaned(&wanted, &from.caps) else {
+            return Ok(false);
+        };
+        let bindings = match self.has_output {
+            true => Bindings::compile(&clean.effective, wanted.threshold),
+            false => Bindings::none(),
+        };
+        let threshold = clean.effective.smartshift.as_ref().map(|s| s.threshold);
+        // Before the first write, as in a full setup.
+        let known = Known::new(
+            &id,
+            &from.dev,
+            from.caps.clone(),
+            bindings.clone(),
+            threshold,
+        );
+        let _ = self.tx.send(WorkerMsg::Bind(Box::new(known)));
+        let mut baseline = from.baseline;
+        let (dev, caps, last) = (&from.dev, &from.caps, &from.written);
+        let (written, failures) =
+            profiles::switch(dev, caps, last, &clean, &bindings, &mut baseline);
+        let mut complete = true;
+        for (what, e) in failures {
+            eprintln!("hidrad: {id}: cannot switch {what}: {e}");
+            complete &= !is_transient(&e);
+        }
+        out.written = Some(written);
+        out.baseline = Some(baseline);
+        let skipped = clean.skipped.into_iter();
+        let skipped = skipped.filter(|m| m.starts_with(profiles::APP_ERROR_PREFIX));
+        let mut state = lock(&self.state);
+        state.set_app_errors(&id, skipped.collect());
+        // Another application came in front while this switch wrote: it is asked for again.
+        if saved(&state, &id) != (wanted.settings, wanted.threshold) {
+            let _ = self.tx.send(WorkerMsg::Switch { index: self.index });
+        }
+        Ok(complete)
+    }
+}
+
+/// The settings in force for the application in front (`None`: not in the config yet) and the
+/// gesture distance in the config.
 fn saved(state: &State, id: &str) -> (Option<Settings>, u16) {
     let device = state.config.devices.get(id);
     let threshold = device.and_then(|d| d.gesture_threshold);
     (
-        device.map(|d| d.default.clone()),
+        state.effective(id),
         threshold.unwrap_or(GESTURE_THRESHOLD_DEFAULT),
     )
 }
@@ -155,9 +238,14 @@ fn saved(state: &State, id: &str) -> (Option<Settings>, u16) {
 fn wanted(state: &Mutex<State>, id: &str) -> Wanted {
     let state = lock(state);
     let (settings, threshold) = saved(&state, id);
+    let device = state.config.devices.get(id);
+    let app = state.active_app.as_deref();
+    let profile = device.and_then(|d| Some((app?, d.apps.get(app?)?)));
     let old = state.live.get(id);
     Wanted {
         settings,
+        default: device.map(|d| d.default.clone()),
+        app: profile.map(|(id, p)| (id.to_string(), p.settings.clone())),
         threshold,
         battery: old.and_then(|l| l.battery),
         dpi_range: old.and_then(|l| l.caps.as_ref()?.dpi_range.clone()),
@@ -182,27 +270,40 @@ fn read_caps(dev: &Device, old_range: Option<DpiRange>) -> hidpp::Result<Caps> {
     })
 }
 
+/// The clean settings for the application in front, as `profiles::clean` makes them, or the
+/// snapshot of a device the config does not have yet.
+fn cleaned(wanted: &Wanted, caps: &Caps) -> Option<profiles::Clean> {
+    let default = wanted.default.as_ref()?;
+    let app = wanted.app.as_ref().map(|(id, s)| (id.as_str(), s));
+    Some(profiles::clean(default, app, caps))
+}
+
+/// A write that did not get an answer in time: another attempt may do better.
+fn is_transient(e: &hidpp::Error) -> bool {
+    matches!(e, hidpp::Error::Timeout | hidpp::Error::Io(_))
+}
+
 /// Applies the sanitized settings of a known device, or snapshots a new one. Returns
-/// the clean settings (known device) or the snapshot (new device).
+/// the clean settings (known device) or the snapshot (new device), and what was written.
 fn settings_phase(
     dev: &Device,
     id: &str,
     wanted: &Wanted,
     caps: &Caps,
     progress: &mut Progress,
-) -> hidpp::Result<(Option<Settings>, Option<Settings>)> {
-    let Some(settings) = &wanted.settings else {
-        return Ok((None, Some(snapshot(dev)?)));
+) -> hidpp::Result<(Option<Settings>, Settings, Option<Settings>)> {
+    let Some(clean) = cleaned(wanted, caps) else {
+        return Ok((None, Settings::default(), Some(snapshot(dev)?)));
     };
-    let (clean, skipped) = sanitize(settings, caps);
-    for msg in skipped {
+    for msg in clean.skipped {
         eprintln!("hidrad: {id}: skipped {msg}");
         progress.errors.push(msg);
     }
-    for (field, e) in apply(dev, &clean) {
+    let (written, errors) = apply(dev, &clean.effective);
+    for (field, e) in errors {
         // A feature the device lacks will not appear on a retry.
         let retry = !matches!(e, hidpp::Error::Unsupported(_));
         progress.failed(id, field, &e, retry);
     }
-    Ok((Some(clean), None))
+    Ok((Some(clean.effective), written, None))
 }

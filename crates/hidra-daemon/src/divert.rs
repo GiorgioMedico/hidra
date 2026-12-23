@@ -2,24 +2,42 @@
 //! it, so with no bindings it is also the startup undo (it clears what logid, Solaar or a
 //! crashed `hidrad` left behind) and the shutdown undo.
 
+use std::collections::BTreeMap;
+
 use hidpp::device::Device;
 use hidpp::features::hires::{self, WheelFlags};
 use hidpp::features::reprog::{self, LEFT_CLICK, RIGHT_CLICK, Reporting};
 use hidpp::features::{HIRES_WHEEL, thumb};
-use hidra_config::ThumbWheelCfg;
 
 use crate::input::{Bindings, wants_raw_xy};
 use crate::validate::Caps;
 
+/// What `write` left on the device: only what went through, so a write that failed counts as
+/// not done.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Diverted {
+    pub controls: BTreeMap<u16, Reporting>,
+    /// `(diverted, inverted)` of the thumb wheel; `None` when unknown.
+    pub thumb: Option<(bool, bool)>,
+}
+
+type Failures = Vec<(String, hidpp::Error)>;
+
 /// Writes the reporting state of every divertable control, the thumb wheel and the main
 /// wheel. Unbound controls are undiverted. A failure does not stop the others; each is
-/// returned with a name for the log. Left and right click are never touched.
+/// returned with a name for the log. Left and right click are never touched. `thumb_inverted`
+/// `None` keeps the direction the thumb wheel has.
+///
+/// With `last`, what an earlier call left, only what differs from it is written, decided
+/// from that and not from the device, and the main wheel is left alone.
 pub fn write(
     dev: &Device,
     caps: &Caps,
     b: &Bindings,
-    thumb_cfg: Option<&ThumbWheelCfg>,
-) -> Vec<(String, hidpp::Error)> {
+    thumb_inverted: Option<bool>,
+    last: Option<&Diverted>,
+) -> (Diverted, Failures) {
+    let mut done = Diverted::default();
     let mut errors = Vec::new();
     let mut note = |what: String, r: hidpp::Result<()>| {
         if let Err(e) = r {
@@ -35,34 +53,54 @@ pub fn write(
             divert: bound.is_some(),
             raw_xy: bound.is_some_and(wants_raw_xy),
         };
-        note(
-            format!("control {:#06x}", c.cid),
-            reprog::set_reporting(dev, c, reporting),
-        );
+        if last.is_some_and(|l| l.controls.get(&c.cid) == Some(&reporting)) {
+            done.controls.insert(c.cid, reporting);
+            continue;
+        }
+        let r = reprog::set_reporting(dev, c, reporting);
+        if r.is_ok() {
+            done.controls.insert(c.cid, reporting);
+        }
+        note(format!("control {:#06x}", c.cid), r);
     }
     if caps.thumb_wheel {
-        note("thumb wheel".into(), write_thumb(dev, b, thumb_cfg));
+        let wanted = b.thumb.is_some();
+        match write_thumb(dev, wanted, thumb_inverted, last.and_then(|l| l.thumb)) {
+            Ok(state) => done.thumb = Some(state),
+            Err(e) => note("thumb wheel".into(), Err(e)),
+        }
     }
-    if dev.has(HIRES_WHEEL) {
+    if last.is_none() && dev.has(HIRES_WHEEL) {
         note("main wheel".into(), clear_wheel_diversion(dev));
     }
-    errors
+    (done, errors)
 }
 
 /// Diverts nothing: `write` with no bindings and no thumb wheel config.
-pub fn undo(dev: &Device, caps: &Caps) -> Vec<(String, hidpp::Error)> {
-    write(dev, caps, &Bindings::none(), None)
+pub fn undo(dev: &Device, caps: &Caps) -> Failures {
+    write(dev, caps, &Bindings::none(), None, None).1
 }
 
-/// Writes only when the mode or the direction differs from the device's.
-fn write_thumb(dev: &Device, b: &Bindings, cfg: Option<&ThumbWheelCfg>) -> hidpp::Result<()> {
-    let current = thumb::status(dev)?;
-    let diverted = b.thumb.is_some();
-    let inverted = cfg.map_or(current.inverted, |c| c.inverted);
-    if diverted == current.diverted && inverted == current.inverted {
-        return Ok(());
+/// Writes only when the mode or the direction differs from `known`, the state the thumb wheel
+/// has, or from what the device says when that is unknown. Returns the state after.
+fn write_thumb(
+    dev: &Device,
+    diverted: bool,
+    inverted: Option<bool>,
+    known: Option<(bool, bool)>,
+) -> hidpp::Result<(bool, bool)> {
+    let (now_diverted, now_inverted) = match known {
+        Some(state) => state,
+        None => {
+            let status = thumb::status(dev)?;
+            (status.diverted, status.inverted)
+        }
+    };
+    let inverted = inverted.unwrap_or(now_inverted);
+    if diverted != now_diverted || inverted != now_inverted {
+        thumb::set_reporting(dev, diverted, inverted)?;
     }
-    thumb::set_reporting(dev, diverted, inverted)
+    Ok((diverted, inverted))
 }
 
 /// The main wheel is never diverted by `hidrad`: clear what another program left.

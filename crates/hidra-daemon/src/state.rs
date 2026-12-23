@@ -3,6 +3,7 @@
 
 use crate::battery::LowBattery;
 use crate::exec::Executor;
+use crate::profiles::APP_ERROR_PREFIX;
 use crate::validate::Caps;
 use crate::worker::WorkerMsg;
 use hidpp::discover::HidNode;
@@ -55,6 +56,8 @@ pub struct State {
     pub config_set_aside: bool,
     /// Key: unit id, as in `config.devices`.
     pub live: BTreeMap<String, Live>,
+    /// The application in front, `None` for no application or one the daemon was not told of.
+    pub active_app: Option<String>,
     /// One low-battery monitor per device id.
     pub low_battery: BTreeMap<String, LowBattery>,
     /// Set by `shutdown`: no worker starts after it, and every registered one undoes its devices.
@@ -86,6 +89,7 @@ impl State {
             read_only,
             config_set_aside: false,
             live: BTreeMap::new(),
+            active_app: None,
             low_battery: BTreeMap::new(),
             stopping: false,
             input_no_access: false,
@@ -125,6 +129,47 @@ impl State {
         }
         self.exec = Some(exec);
         self.input_no_access = false;
+    }
+
+    /// The application in front changed. Each online device whose settings differ between the
+    /// old application and the new one is asked to switch; the others are not touched.
+    pub fn set_active_app(&mut self, app: Option<String>) {
+        if self.active_app == app {
+            return;
+        }
+        let before = std::mem::replace(&mut self.active_app, app);
+        let now = self.active_app.as_deref();
+        for (id, device) in &self.config.devices {
+            if device.effective(before.as_deref()) == device.effective(now) {
+                continue;
+            }
+            let handle = self.live.get(id).filter(|l| l.online);
+            if let Some((worker, index)) = handle.and_then(|l| l.handle.as_ref()) {
+                // Fails only for a worker that already ended.
+                let _ = worker.send(WorkerMsg::Switch { index: *index });
+            }
+        }
+    }
+
+    /// What a device gets now: the default settings, with the profile of the application in
+    /// front laid over them. `None` for a device that is not in the config.
+    pub fn effective(&self, id: &str) -> Option<Settings> {
+        let device = self.config.devices.get(id)?;
+        Some(device.effective(self.active_app.as_deref()))
+    }
+
+    /// Replaces the errors that come from an application profile; signals when they changed.
+    pub fn set_app_errors(&mut self, id: &str, errors: Vec<String>) {
+        let Some(live) = self.live.get_mut(id) else {
+            return;
+        };
+        let keep = |e: &String| !e.starts_with(APP_ERROR_PREFIX);
+        let mut all: Vec<String> = live.errors.iter().filter(|e| keep(e)).cloned().collect();
+        all.extend(errors);
+        if all != live.errors {
+            live.errors = all;
+            self.changed(id);
+        }
     }
 
     /// Records how opening `node` went. Only a Bolt receiver counts as denied: the udev rule
@@ -167,6 +212,7 @@ impl State {
                     name,
                     default,
                     gesture_threshold: None,
+                    apps: Default::default(),
                 },
             );
             if let Err(e) = self.save() {
@@ -221,6 +267,7 @@ impl State {
             online: live.is_some_and(|l| l.online),
             battery: live.and_then(|l| l.battery).map(|b| battery_view(&b)),
             settings: device.default.clone(),
+            apps: device.apps.clone(),
             caps: live.and_then(|l| l.caps.as_ref()).map(caps_view),
             gesture_threshold: device
                 .gesture_threshold

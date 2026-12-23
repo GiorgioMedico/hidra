@@ -11,6 +11,7 @@ use hidra_config::{Action, Config};
 use hidra_daemon::dbus::HidraApi;
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;
+use hidra_daemon::profiles::SWITCH_HELD_MAX;
 use hidra_daemon::state::State;
 use hidra_daemon::worker::{WorkerMsg, run};
 use std::collections::{BTreeSet, HashMap};
@@ -30,6 +31,8 @@ const MAX_REQUESTS: usize = 1000;
 /// Bindable controls: middle, back, forward, gesture, wheel mode.
 const CIDS: [u16; 5] = [0x52, 0x53, 0x56, 0xC3, 0xC4];
 
+/// The writes, by feature index and function (with our software id).
+const SET_DPI: [u8; 2] = CONFIRMED[0];
 /// Feature index and function (with our software id) of the writes the mouse remembers.
 const SET_CONTROL: [u8; 2] = [0x09, 0x3B];
 const GET_THUMB: [u8; 2] = [0x10, 0x1B];
@@ -41,6 +44,50 @@ const DIVERT: u8 = 1;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
+/// Profiles for the example device: `TERM` changes the DPI and two controls, `TERM2` the
+/// same controls and another DPI, `PAN` one control, `BAD` has a DPI the mouse cannot take and a binding on left click.
+const TERM: &str = "term.desktop";
+const TERM2: &str = "term2.desktop";
+const PAN: &str = "pan.desktop";
+const BAD: &str = "bad.desktop";
+const APPS: &str = r#"
+[devices.12345678.apps."term.desktop"]
+name = "Terminal"
+[devices.12345678.apps."term.desktop".settings]
+dpi = 800
+[devices.12345678.apps."term.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_C"]
+[devices.12345678.apps."term.desktop".settings.buttons."0x0053"]
+type = "default"
+
+[devices.12345678.apps."term2.desktop"]
+name = "Terminal 2"
+[devices.12345678.apps."term2.desktop".settings]
+dpi = 900
+[devices.12345678.apps."term2.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_C"]
+[devices.12345678.apps."term2.desktop".settings.buttons."0x0053"]
+type = "default"
+
+[devices.12345678.apps."pan.desktop"]
+name = "Pan"
+[devices.12345678.apps."pan.desktop".settings.buttons."0x0056"]
+type = "pan"
+
+[devices.12345678.apps."bad.desktop"]
+name = "Bad"
+[devices.12345678.apps."bad.desktop".settings]
+dpi = 1525
+[devices.12345678.apps."bad.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_B"]
+[devices.12345678.apps."bad.desktop".settings.buttons."0x0050"]
+type = "keys"
+keys = ["KEY_A"]
+"#;
+
 struct Mouse {
     /// Recorded request, recorded reply.
     known: HashMap<Vec<u8>, Vec<u8>>,
@@ -48,9 +95,12 @@ struct Mouse {
     wire: Option<Sender<Vec<u8>>>,
     up: bool,
     diverted: BTreeSet<u16>,
+    dpi: Option<u16>,
     thumb: bool,
     pressed: BTreeSet<u16>,
     requests: usize,
+    /// What was written to it, as sent: DPI, SmartShift, main wheel, controls and thumb wheel.
+    writes: Vec<Vec<u8>>,
     /// Pings of the mouse: each reading of its feature table starts with one.
     pings: usize,
     /// The next request ends in an error.
@@ -61,6 +111,24 @@ struct Mouse {
 
 #[derive(Clone)]
 struct Sim(Arc<Mutex<Mouse>>);
+
+fn describe(write: &[u8]) -> String {
+    match [write[2], write[3]] {
+        SET_DPI => format!("dpi {}", u16::from_be_bytes([write[5], write[6]])),
+        SET_CONTROL => {
+            let cid = u16::from_be_bytes([write[4], write[5]]);
+            let (divert, raw) = (write[6] & DIVERT != 0, write[6] & 0x10 != 0);
+            let how = match (divert, raw) {
+                (false, _) => "undivert",
+                (true, false) => "divert",
+                (true, true) => "divert raw",
+            };
+            format!("control {cid:X} {how}")
+        }
+        SET_THUMB => "thumb".to_string(),
+        [index, _] => format!("write {index:X}"),
+    }
+}
 
 fn long(bytes: &[u8]) -> Vec<u8> {
     let mut frame = bytes.to_vec();
@@ -92,6 +160,17 @@ fn recorded() -> HashMap<Vec<u8>, Vec<u8>> {
 }
 
 impl Mouse {
+    /// The writes as text, `dpi 800`, `control 52 divert raw`, `thumb`, in order, and forgotten.
+    fn take_writes(&mut self) -> Vec<String> {
+        let writes = std::mem::take(&mut self.writes);
+        writes.iter().map(|w| describe(w)).collect()
+    }
+
+    /// The last DPI written.
+    fn dpi(&self) -> Option<u16> {
+        self.dpi
+    }
+
     fn send(&self, frame: Vec<u8>) {
         if let Some(wire) = &self.wire {
             let _ = wire.send(frame);
@@ -109,6 +188,12 @@ impl Mouse {
             return long(&[0x11, 1, 0xFF, what[0], what[1], 0x04]);
         }
         self.pings += usize::from(request[1] == 1 && what == PING);
+        if [SET_CONTROL, SET_THUMB].contains(&what) || CONFIRMED.contains(&what) {
+            self.writes.push(request.to_vec());
+            if what == SET_DPI {
+                self.dpi = Some(u16::from_be_bytes([request[5], request[6]]));
+            }
+        }
         if what == SET_CONTROL {
             let cid = u16::from_be_bytes([request[4], request[5]]);
             if request[6] & DIVERT == 0 {
@@ -258,8 +343,12 @@ fn rig(
     at: usize,
     hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
 ) -> Rig {
-    let text = include_str!("../../../tests/fixtures/example-config.toml");
-    let config: Config = toml::from_str(text).unwrap();
+    let text = [
+        include_str!("../../../tests/fixtures/example-config.toml"),
+        APPS,
+    ]
+    .concat();
+    let config: Config = toml::from_str(&text).unwrap();
     let keys = Keys::default();
     let changes = Arc::new(AtomicUsize::new(0));
     let count = changes.clone();
@@ -275,9 +364,11 @@ fn rig(
         wire: Some(wire),
         up: true,
         diverted: BTreeSet::new(),
+        dpi: None,
         thumb: false,
         pressed: BTreeSet::new(),
         requests: 0,
+        writes: Vec::new(),
         pings: 0,
         fail: false,
         hook: None,
@@ -302,15 +393,26 @@ impl Rig {
         state.live.get(ID).is_some_and(|l| l.online)
     }
 
-    /// The diversion of the mouse is the one the config asks for.
+    /// The diversion and the DPI of the mouse are those the config asks for, for the
+    /// application in front.
     fn as_configured(&self) -> bool {
         let state = self.state.lock().unwrap();
-        let buttons = &state.config.devices[ID].default.buttons;
-        let bound = buttons.iter().filter(|(_, a)| **a != Action::Default);
+        let device = &state.config.devices[ID];
+        let app = state
+            .active_app
+            .as_deref()
+            .and_then(|a| Some((a, &device.apps.get(a)?.settings)));
+        let caps = state.live.get(ID).and_then(|l| l.caps.as_ref());
+        let Some(caps) = caps else { return false };
+        let wanted = hidra_daemon::profiles::clean(&device.default, app, caps).effective;
+        let bound = wanted
+            .buttons
+            .iter()
+            .filter(|(_, a)| **a != Action::Default);
         let cid = |key: &String| u16::from_str_radix(key.trim_start_matches("0x"), 16).unwrap();
         let want: BTreeSet<u16> = bound.map(|(key, _)| cid(key)).collect();
         let mouse = self.sim.mouse();
-        mouse.thumb && mouse.diverted == want
+        mouse.thumb && mouse.diverted == want && mouse.dpi() == wanted.dpi
     }
 
     /// Waits for `done`; `what` says where it did not come.
@@ -569,6 +671,20 @@ const MAX_PAUSE_US: usize = 1500;
 /// quiet again, no key is down and the mouse is as the config says.
 #[test]
 fn random_use() {
+    random_steps("random", ROUNDS, false);
+}
+
+/// The same with another application coming in front at any moment, too.
+#[test]
+fn random_use_with_apps() {
+    random_steps("random_apps", APP_ROUNDS, true);
+}
+
+/// Fewer than without apps: a switch waits 150 ms for the focus to settle.
+const APP_ROUNDS: usize = 60;
+
+fn random_steps(test: &str, rounds: usize, with_apps: bool) {
+    let apps = [None, Some(TERM), Some(PAN), Some(BAD), Some("none.desktop")];
     let actions = [
         r#"{"type":"default"}"#,
         r#"{"type":"keys","keys":["KEY_LEFTALT","KEY_LEFT"]}"#,
@@ -576,18 +692,19 @@ fn random_use() {
         r#"{"type":"gestures","preset":"media"}"#,
     ];
     let mut random = Random(SEED);
-    let rig = start("random", usize::MAX, |_, _| {});
+    let rig = start(test, usize::MAX, |_, _| {});
     rig.wait("first setup", |r| r.online() && r.as_configured());
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         for _ in 0..=random.below(MAX_STEPS) {
             let cid = CIDS[random.below(CIDS.len())];
-            match random.below(6) {
+            match random.below(if with_apps { 7 } else { 6 }) {
                 0..=1 => rig.sim.mouse().press(cid, true),
                 2 => rig.sim.mouse().press(cid, false),
                 3 => {
                     let up = rig.sim.mouse().up;
                     rig.sim.mouse().set_link(!up);
                 }
+                6 => in_front(&rig, apps[random.below(apps.len())]),
                 _ => {
                     let change = bind(cid, actions[random.below(actions.len())]);
                     rig.api.set_settings(ID, &change).unwrap();
@@ -606,6 +723,527 @@ fn random_use() {
         });
     }
     let made = rig.requests();
-    assert!(made > ROUNDS * 20, "only {made} requests");
+    assert!(made > rounds * 20, "only {made} requests");
+    quiet(&rig);
+    assert!(rig.as_configured());
     rig.unplug();
+}
+
+/// A little more than the time a switch waits for the focus.
+const SETTLE_AND_MORE: Duration = Duration::from_millis(250);
+
+/// Another application is in front.
+fn in_front(rig: &Rig, app: Option<&str>) {
+    let app = app.map(str::to_string);
+    rig.state.lock().unwrap().set_active_app(app);
+}
+
+/// Waits until the worker sends nothing for a while: what was asked for is done.
+fn quiet(rig: &Rig) {
+    let mut last = (rig.requests(), 0);
+    while last.1 < 4 {
+        thread::sleep(Duration::from_millis(25));
+        let now = rig.requests();
+        last = if now == last.0 {
+            (now, last.1 + 1)
+        } else {
+            (now, 0)
+        };
+    }
+}
+
+/// The settled mouse, as the config says for the application in front.
+fn settled(rig: &Rig, what: &str) {
+    // A switch starts when the focus has settled.
+    thread::sleep(SETTLE_AND_MORE);
+    rig.wait(what, |r| r.as_configured());
+    quiet(rig);
+    assert!(rig.as_configured(), "{what}");
+}
+
+fn writes(rig: &Rig) -> Vec<String> {
+    rig.sim.mouse().take_writes()
+}
+
+/// A rig with the first setup done and its writes forgotten.
+fn ready(test: &str) -> Rig {
+    let rig = start(test, usize::MAX, |_, _| {});
+    rig.wait("first setup", |r| r.online() && r.as_configured());
+    quiet(&rig);
+    writes(&rig);
+    rig
+}
+
+/// A switch writes the DPI and the controls that differ, and nothing else.
+#[test]
+fn a_switch_writes_only_the_difference() {
+    let rig = ready("switch_diff");
+    let before = rig.requests();
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    let switch = rig.requests() - before;
+    // The first call has no `0x52` bound, and the app takes `0x53` back.
+    assert_eq!(
+        writes(&rig),
+        ["dpi 800", "control 52 divert", "control 53 undivert"]
+    );
+    assert_eq!(switch, 3, "one request for each write");
+    // Back: the same three, the other way.
+    in_front(&rig, None);
+    settled(&rig, "back to the default");
+    assert_eq!(
+        writes(&rig),
+        ["dpi 1000", "control 52 undivert", "control 53 divert"]
+    );
+    // An app that differs in one control only, and not in the DPI: a DPI changed by a button
+    // is left alone.
+    in_front(&rig, Some(PAN));
+    settled(&rig, "to the pan app");
+    assert_eq!(writes(&rig), ["control 56 divert raw"]);
+    // From one profile to another, only what separates the two.
+    in_front(&rig, Some(TERM));
+    settled(&rig, "pan to terminal");
+    assert_eq!(
+        writes(&rig),
+        [
+            "dpi 800",
+            "control 52 divert",
+            "control 53 undivert",
+            "control 56 divert"
+        ]
+    );
+    // An app with no profile is the default profile, and the profile it came from already is
+    // not on the mouse: this is a switch too.
+    in_front(&rig, Some("none.desktop"));
+    settled(&rig, "to an app without profile");
+    assert_eq!(writes(&rig).len(), 3);
+    assert!(rig.sim.mouse().take_writes().is_empty());
+    rig.unplug();
+}
+
+/// What a switch costs against a full setup of the same device, with the same two profiles.
+#[test]
+fn a_switch_is_much_cheaper_than_a_setup() {
+    let rig = ready("switch_cost");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    let before = rig.requests();
+    in_front(&rig, None);
+    settled(&rig, "back");
+    let switch = rig.requests() - before;
+    let before = rig.requests();
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("full setup", |r| r.sim.mouse().dpi() == Some(1100));
+    quiet(&rig);
+    let full = rig.requests() - before;
+    eprintln!("requests: switch {switch}, full setup {full}");
+    assert_eq!(switch, 3);
+    assert!(full >= 5 * switch, "a setup is {full} requests");
+    // A full setup after a reconnect reads the features of the mouse again.
+    let before = rig.requests();
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    rig.sim.mouse().set_link(true);
+    rig.wait("up", |r| r.online() && r.as_configured());
+    quiet(&rig);
+    eprintln!(
+        "requests: full setup after a reconnect {}",
+        rig.requests() - before
+    );
+    rig.unplug();
+}
+
+/// Ten switches in a burst: the mouse gets the last profile, in one switch.
+#[test]
+fn a_burst_ends_on_the_last_profile() {
+    let rig = ready("burst");
+    let apps = [Some(TERM), Some(PAN), None, Some(BAD)];
+    for i in 0..10 {
+        in_front(&rig, apps[i % apps.len()]);
+    }
+    in_front(&rig, Some(TERM));
+    settled(&rig, "burst");
+    assert_eq!(
+        writes(&rig),
+        ["dpi 800", "control 52 divert", "control 53 undivert"]
+    );
+    // A burst that ends where it began writes nothing.
+    for app in [Some(PAN), Some(TERM), Some(PAN), None] {
+        in_front(&rig, app);
+    }
+    in_front(&rig, Some(TERM));
+    thread::sleep(Duration::from_millis(40));
+    in_front(&rig, None);
+    in_front(&rig, Some(TERM));
+    quiet(&rig);
+    assert!(
+        writes(&rig).is_empty(),
+        "the profile was the last one already"
+    );
+    rig.unplug();
+}
+
+/// A key held by a button is not cut by a switch, nor a gesture changed half way: the switch
+/// waits for the release.
+#[test]
+fn a_switch_waits_for_the_buttons() {
+    let rig = ready("switch_held");
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("press", |r| !r.keys.down().is_empty());
+    in_front(&rig, Some(TERM));
+    thread::sleep(Duration::from_millis(400));
+    assert!(writes(&rig).is_empty(), "switched with a key held");
+    assert!(!rig.keys.down().is_empty());
+    rig.sim.mouse().press(0x53, false);
+    settled(&rig, "after the release");
+    assert_eq!(rig.keys.down(), BTreeSet::new());
+    assert_eq!(writes(&rig).len(), 3);
+    // A gesture button held: the same.
+    rig.sim.mouse().press(0xC3, true);
+    quiet(&rig);
+    in_front(&rig, None);
+    thread::sleep(Duration::from_millis(400));
+    assert!(writes(&rig).is_empty(), "switched in a gesture");
+    rig.sim.mouse().press(0xC3, false);
+    settled(&rig, "after the gesture");
+    assert_eq!(writes(&rig).len(), 3);
+    rig.unplug();
+}
+
+/// The release is never reported: the switch is not held back for ever, and no key stays down.
+#[test]
+fn a_switch_does_not_wait_for_ever() {
+    let rig = ready("switch_stuck");
+    // The control is held as far as the daemon knows, and its release is lost: the mouse
+    // stops reporting it (it is undiverted behind our back).
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("press", |r| !r.keys.down().is_empty());
+    rig.sim.mouse().diverted.remove(&0x53);
+    rig.sim.mouse().pressed.remove(&0x53);
+    in_front(&rig, Some(TERM));
+    let begin = Instant::now();
+    let wait = SWITCH_HELD_MAX + Duration::from_secs(3);
+    let end = Instant::now() + wait;
+    while !rig.as_configured() {
+        assert!(Instant::now() < end, "it waited for ever");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        begin.elapsed() > SWITCH_HELD_MAX / 2,
+        "it did not wait at all"
+    );
+    quiet(&rig);
+    assert_eq!(rig.keys.down(), BTreeSet::new());
+    rig.unplug();
+}
+
+/// A link that goes down while the buttons are held ends the wait.
+#[test]
+fn a_lost_link_ends_the_wait() {
+    let rig = ready("switch_link");
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("press", |r| !r.keys.down().is_empty());
+    in_front(&rig, Some(TERM));
+    thread::sleep(Duration::from_millis(250));
+    rig.sim.mouse().set_link(false);
+    rig.wait("offline", |r| !r.online());
+    assert_eq!(rig.keys.down(), BTreeSet::new());
+    rig.sim.mouse().pressed.clear();
+    rig.sim.mouse().set_link(true);
+    rig.wait("reconnected", |r| r.online() && r.as_configured());
+    quiet(&rig);
+    assert!(rig.as_configured());
+    rig.unplug();
+}
+
+/// A switch is asked for at any request of a setup that a save started, and the other way
+/// round: the mouse ends with the settings for the application in front.
+#[test]
+fn a_switch_during_a_setup() {
+    let rig = ready("switch_in_setup");
+    for at in 1..MAX_REQUESTS {
+        let what = format!("switch at request {at}");
+        let (state, to) = (rig.state.clone(), [None, Some(TERM), Some(PAN)][at % 3]);
+        at_request(&rig, at, move || {
+            state.lock().unwrap().set_active_app(to.map(str::to_string));
+        });
+        let dpi = 1100 + (at % 7) as u16 * 50;
+        rig.api
+            .set_settings(ID, &format!(r#"{{"dpi":{dpi}}}"#))
+            .unwrap();
+        settled(&rig, &what);
+        if !rig.hook_was_called() {
+            assert!(at > 20, "the whole setup was tried: {at}");
+            return rig.unplug();
+        }
+    }
+    panic!("the setup never ended");
+}
+
+/// The first setup of a device that is not online yet, with the application changing at any
+/// of its requests: the setup asks for another when it was not the last.
+#[test]
+fn a_switch_during_the_first_setup() {
+    for at in 1..MAX_REQUESTS {
+        let what = format!("switch at request {at}");
+        let rig = start("switch_first", at, move |_, state| {
+            state.lock().unwrap().set_active_app(Some(TERM.into()));
+        });
+        rig.wait(&what, |r| r.hook_was_called() || r.online());
+        rig.wait(&what, |r| r.online() && r.as_configured());
+        let last = !rig.hook_was_called();
+        quiet(&rig);
+        assert!(rig.as_configured(), "{what}");
+        rig.unplug();
+        if last {
+            return;
+        }
+    }
+    panic!("the setup never ended");
+}
+
+/// Calls `hook` at request number `at` from now.
+fn at_request(rig: &Rig, at: usize, hook: impl FnOnce() + Send + 'static) {
+    let mut mouse = rig.sim.mouse();
+    mouse.hook = Some((mouse.requests + at, Box::new(hook)));
+}
+
+/// The application changes again at each request of a switch.
+#[test]
+fn a_switch_during_a_switch() {
+    let rig = ready("switch_in_switch");
+    for at in 1..=3 {
+        let what = format!("second switch at request {at}");
+        let state = rig.state.clone();
+        at_request(&rig, at, move || {
+            state.lock().unwrap().set_active_app(Some(PAN.into()));
+        });
+        in_front(&rig, Some(TERM));
+        rig.wait(&what, |r| r.hook_was_called());
+        settled(&rig, &what);
+        assert_eq!(rig.state.lock().unwrap().active_app.as_deref(), Some(PAN));
+        in_front(&rig, None);
+        settled(&rig, &what);
+    }
+    rig.unplug();
+}
+
+/// A stop after a switch, or at any request of one, undoes the controls that only an app
+/// binds.
+#[test]
+fn a_stop_undoes_what_an_app_binds() {
+    let rig = ready("stop_after_switch");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    assert!(
+        rig.sim.mouse().diverted.contains(&0x52),
+        "only the app binds 0x52"
+    );
+    let (done, stopped) = mpsc::channel();
+    ask_stop(&rig.state, &done);
+    stopped.recv_timeout(WAIT).unwrap();
+    assert!(rig.sim.mouse().diverted.is_empty() && !rig.sim.mouse().thumb);
+    rig.unplug();
+    for at in 1..=3 {
+        let (done, stopped) = mpsc::channel();
+        let rig = ready("stop_in_switch");
+        let state = rig.state.clone();
+        at_request(&rig, at, move || ask_stop(&state, &done));
+        in_front(&rig, Some(TERM));
+        stopped.recv_timeout(WAIT).expect("the stop");
+        let mouse = rig.sim.mouse();
+        assert!(
+            mouse.diverted.is_empty() && !mouse.thumb,
+            "stop at request {at}"
+        );
+        drop(mouse);
+        rig.unplug();
+    }
+}
+
+/// The link goes down at each request of a switch: when it is back the mouse has the settings
+/// for the application in front, which is not what a switch would have written.
+#[test]
+fn a_disconnect_during_a_switch() {
+    for at in 1..=3 {
+        let rig = ready("switch_disconnect");
+        let sim = rig.sim.clone();
+        at_request(&rig, at, move || sim.mouse().set_link(false));
+        in_front(&rig, Some(TERM));
+        rig.wait("offline", |r| r.hook_was_called() && !r.online());
+        assert_eq!(rig.keys.down(), BTreeSet::new());
+        let made = rig.requests();
+        rig.sim.mouse().set_link(true);
+        rig.wait("back", |r| r.online() && r.as_configured());
+        quiet(&rig);
+        assert!(
+            rig.requests() - made > 50,
+            "a full setup, not a switch (at {at})"
+        );
+        // The next switch starts from what that setup wrote.
+        writes(&rig);
+        in_front(&rig, None);
+        settled(&rig, "back to the default");
+        assert_eq!(writes(&rig).len(), 3, "at {at}");
+        rig.unplug();
+    }
+}
+
+/// A save of the default profile while an app is in front puts the app's settings on the mouse.
+#[test]
+fn a_save_of_the_default_keeps_the_app_in_front() {
+    let rig = ready("save_default");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    rig.api.set_settings(ID, r#"{"dpi":1600}"#).unwrap();
+    quiet(&rig);
+    settled(&rig, "after the save");
+    assert_eq!(rig.sim.mouse().dpi(), Some(800), "the app's DPI wins");
+    let bind = bind(0x56, r#"{"type":"keys","keys":["KEY_A"]}"#);
+    rig.api.set_settings(ID, &bind).unwrap();
+    settled(&rig, "after the binding");
+    assert!(rig.sim.mouse().diverted.contains(&0x56));
+    // Leaving the app: the new default.
+    in_front(&rig, None);
+    settled(&rig, "back");
+    assert_eq!(rig.sim.mouse().dpi(), Some(1600));
+    rig.unplug();
+}
+
+/// A save of the app's profile while it is in front, and one while another is.
+#[test]
+fn a_save_of_an_app_profile() {
+    let rig = ready("save_app");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    rig.api
+        .set_app_settings(ID, TERM, r#"{"dpi":700}"#)
+        .unwrap();
+    settled(&rig, "the app's DPI");
+    assert_eq!(rig.sim.mouse().dpi(), Some(700));
+    let made = rig.requests();
+    rig.api.set_app_settings(ID, PAN, r#"{"dpi":600}"#).unwrap();
+    quiet(&rig);
+    assert_eq!(
+        rig.requests(),
+        made,
+        "another app: the mouse is not touched"
+    );
+    in_front(&rig, Some(PAN));
+    settled(&rig, "to the pan app");
+    assert_eq!(rig.sim.mouse().dpi(), Some(600));
+    rig.unplug();
+}
+
+/// A profile with a value the mouse cannot take: that field is skipped and reported, the rest
+/// works, and the default's value stays.
+#[test]
+fn an_invalid_field_of_a_profile_is_skipped_and_reported() {
+    let rig = ready("bad_app");
+    in_front(&rig, Some(BAD));
+    settled(&rig, "to the bad app");
+    assert_eq!(rig.sim.mouse().dpi(), Some(1000), "the default's DPI stays");
+    assert!(
+        rig.sim.mouse().diverted.contains(&0x52),
+        "the valid binding works"
+    );
+    let errors = |rig: &Rig| rig.state.lock().unwrap().live[ID].errors.clone();
+    let found = errors(&rig);
+    let named = |field: &str| {
+        found
+            .iter()
+            .any(|e| e.starts_with(&format!("apps.{BAD}.{field}")))
+    };
+    assert!(named("dpi") && named("buttons.0x0050"), "{found:?}");
+    in_front(&rig, None);
+    settled(&rig, "back");
+    assert!(
+        errors(&rig).iter().all(|e| !e.starts_with("apps.")),
+        "{:?}",
+        errors(&rig)
+    );
+    // The same from a setup: the app is in front when the mouse connects.
+    in_front(&rig, Some(BAD));
+    rig.wait("switched", |r| r.sim.mouse().diverted.contains(&0x52));
+    quiet(&rig);
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    rig.sim.mouse().set_link(true);
+    rig.wait("up", |r| r.online() && r.as_configured());
+    assert!(
+        errors(&rig).iter().any(|e| e.starts_with("apps.")),
+        "{:?}",
+        errors(&rig)
+    );
+    rig.unplug();
+}
+
+/// The default profile does not manage the DPI, one app does: leaving the app puts back the
+/// value the mouse had.
+#[test]
+fn a_field_only_an_app_manages_goes_back() {
+    let rig = ready_without_default_dpi("only_app");
+    assert_eq!(rig.sim.mouse().dpi(), None, "nothing managed it");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    // The mouse says 1500 (the recorded reading) before the app writes 800.
+    assert_eq!(
+        writes(&rig),
+        ["dpi 800", "control 52 divert", "control 53 undivert"]
+    );
+    in_front(&rig, None);
+    rig.wait("back", |r| r.sim.mouse().dpi() == Some(1500));
+    quiet(&rig);
+    assert_eq!(writes(&rig)[0], "dpi 1500");
+    // Again, and a save in between does not lose it.
+    in_front(&rig, Some(TERM));
+    rig.wait("again", |r| r.sim.mouse().dpi() == Some(800));
+    quiet(&rig);
+    rig.api
+        .set_settings(ID, r#"{"smartshift":{"enabled":true,"threshold":12}}"#)
+        .unwrap();
+    quiet(&rig);
+    writes(&rig);
+    in_front(&rig, None);
+    rig.wait("back again", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
+
+fn ready_without_default_dpi(test: &str) -> Rig {
+    let rig = start(test, usize::MAX, |_, _| {});
+    rig.wait("first setup", |r| r.online() && r.as_configured());
+    quiet(&rig);
+    rig.sim.mouse().dpi = None;
+    let mut state = rig.state.lock().unwrap();
+    let mut config = state.config.clone();
+    config.devices.get_mut(ID).unwrap().default.dpi = None;
+    state.config = config;
+    drop(state);
+    // A save makes the setup read the config again.
+    rig.api
+        .set_settings(ID, r#"{"smartshift":{"enabled":true,"threshold":10}}"#)
+        .unwrap();
+    rig.wait("setup", |r| r.as_configured());
+    quiet(&rig);
+    writes(&rig);
+    rig
+}
+
+/// A write that failed is not written: the next switch, which would not touch that control
+/// for what the two profiles say, writes it again.
+#[test]
+fn a_write_that_failed_is_not_taken_for_done() {
+    for at in 1..=3 {
+        let rig = ready("switch_failed");
+        let sim = rig.sim.clone();
+        at_request(&rig, at, move || sim.mouse().fail = true);
+        in_front(&rig, Some(TERM));
+        rig.wait("the failure", |r| r.hook_was_called());
+        thread::sleep(SETTLE_AND_MORE);
+        quiet(&rig);
+        assert!(!rig.as_configured(), "the write at {at} should have failed");
+        in_front(&rig, Some(TERM2));
+        settled(&rig, &format!("the next switch, failure at {at}"));
+        rig.unplug();
+    }
 }

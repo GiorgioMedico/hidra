@@ -161,6 +161,7 @@ fn known_config() -> Config {
                 ..Settings::default()
             },
             gesture_threshold: None,
+            apps: Default::default(),
         },
     );
     cfg
@@ -271,6 +272,7 @@ fn first_seen_device_is_snapshotted() {
         name: NAME.into(),
         default: snapshot_settings(),
         gesture_threshold: None,
+        apps: Default::default(),
     };
     assert_eq!(st.config.devices.get(ID), Some(&expected));
     assert_eq!(load(&path), LoadOutcome::Loaded(st.config.clone()));

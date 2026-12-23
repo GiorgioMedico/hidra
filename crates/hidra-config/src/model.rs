@@ -16,6 +16,10 @@ pub const GESTURE_THRESHOLD_RANGE: std::ops::RangeInclusive<u16> = 10..=500;
 pub const BATTERY_LOW_PERCENT: u8 = 10;
 /// At or above this charge, or while charging, the low-battery notice is armed again.
 pub const BATTERY_REARM_PERCENT: u8 = 20;
+/// Most application profiles one device can have.
+pub const APPS_MAX: usize = 64;
+/// Longest application id or name, in characters.
+pub const APP_TEXT_MAX: usize = 255;
 const SMARTSHIFT_MIN: u8 = 1;
 const SMARTSHIFT_MAX: u8 = 254;
 
@@ -47,6 +51,58 @@ pub struct DeviceConfig {
     /// `None` means `GESTURE_THRESHOLD_DEFAULT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gesture_threshold: Option<u16>,
+    /// What differs from `default` in an application, keyed by its id (the `.desktop` file id
+    /// or `wm-class:<WM_CLASS>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, AppProfile>,
+}
+
+/// The settings of one application: only what differs from the device's `default`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AppProfile {
+    /// What the user sees.
+    pub name: String,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// Why `id` or `name` cannot be an application's.
+pub fn check_app(id: &str, name: &str) -> Result<(), String> {
+    for (what, text) in [("app id", id), ("app name", name)] {
+        if !(1..=APP_TEXT_MAX).contains(&text.chars().count()) {
+            return Err(format!("{what} must have 1 to {APP_TEXT_MAX} characters"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(format!("{what} must have no control characters"));
+        }
+    }
+    Ok(())
+}
+
+/// The settings in force when `app` is in front: the profile laid over the default one.
+fn effective_of(
+    default: &Settings,
+    apps: &BTreeMap<String, AppProfile>,
+    app: Option<&str>,
+) -> Settings {
+    match app.and_then(|a| apps.get(a)) {
+        Some(profile) => default.merged(&profile.settings),
+        None => default.clone(),
+    }
+}
+
+impl DeviceConfig {
+    /// `app` is the id of the application in front, `None` for no application. One without a
+    /// profile gets the default settings.
+    pub fn effective(&self, app: Option<&str>) -> Settings {
+        effective_of(&self.default, &self.apps, app)
+    }
+
+    /// The default settings and those of every application profile.
+    pub fn all_settings(&self) -> impl Iterator<Item = &Settings> {
+        std::iter::once(&self.default).chain(self.apps.values().map(|p| &p.settings))
+    }
 }
 
 /// `None` means "not managed": it is never written to the device.
@@ -120,7 +176,11 @@ pub struct DeviceView {
     pub name: String,
     pub online: bool,
     pub battery: Option<BatteryView>,
+    /// The default settings.
     pub settings: Settings,
+    /// As in `DeviceConfig::apps`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, AppProfile>,
     /// What the device can do; `None` until it was first seen since `hidrad` started.
     #[serde(default)]
     pub caps: Option<CapsView>,
@@ -178,12 +238,28 @@ impl BatteryView {
     }
 }
 
+impl DeviceView {
+    /// As `DeviceConfig::effective`.
+    pub fn effective(&self, app: Option<&str>) -> Settings {
+        effective_of(&self.settings, &self.apps, app)
+    }
+}
+
+/// `0x00C3` and `0x00c3` name one control; a key that is no control id only equals itself.
+pub(crate) fn same_control(a: &str, b: &str) -> bool {
+    match (parse_cid(a), parse_cid(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 impl Settings {
-    /// Overlay `over` on `self`: each `Some` field of `over` wins, `buttons` merge per key
-    /// (the override's entry replaces the base's whole). Used by D-Bus `SetSettings` and
-    /// per-app overrides.
+    /// Overlay `over` on `self`: each `Some` field of `over` wins, `buttons` merge per control
+    /// (the override's entry replaces the base's whole, however the key is spelled). Used by
+    /// D-Bus `SetSettings` and per-app overrides.
     pub fn merged(&self, over: &Settings) -> Settings {
         let mut buttons = self.buttons.clone();
+        buttons.retain(|k, _| !over.buttons.keys().any(|o| same_control(o, k)));
         buttons.extend(over.buttons.iter().map(|(k, v)| (k.clone(), v.clone())));
         Settings {
             dpi: over.dpi.or(self.dpi),
@@ -191,6 +267,33 @@ impl Settings {
             wheel: over.wheel.clone().or_else(|| self.wheel.clone()),
             buttons,
             thumbwheel: over.thumbwheel.clone().or_else(|| self.thumbwheel.clone()),
+        }
+    }
+
+    /// What `self`, laid over `default` with `merged`, changes: a field equal to `default`'s is
+    /// dropped, and so is a button that equals the default's (a control `default` does not bind
+    /// counts as `Action::Default`). A `None` field and a missing button inherit.
+    pub fn only_differences(&self, default: &Settings) -> Settings {
+        fn differs<T: Clone + PartialEq>(mine: &Option<T>, theirs: &Option<T>) -> Option<T> {
+            mine.clone().filter(|m| theirs.as_ref() != Some(m))
+        }
+        let bound = |key: &str| {
+            let same = default.buttons.iter().find(|(k, _)| same_control(k, key));
+            same.map(|(_, action)| action)
+        };
+        let buttons = self
+            .buttons
+            .iter()
+            .filter(|(key, action)| match bound(key) {
+                Some(theirs) => *action != theirs,
+                None => **action != Action::Default,
+            });
+        Settings {
+            dpi: differs(&self.dpi, &default.dpi),
+            smartshift: differs(&self.smartshift, &default.smartshift),
+            wheel: differs(&self.wheel, &default.wheel),
+            buttons: buttons.map(|(k, a)| (k.clone(), a.clone())).collect(),
+            thumbwheel: differs(&self.thumbwheel, &default.thumbwheel),
         }
     }
 
@@ -379,5 +482,252 @@ wheel = { high_res = false, inverted = false }
         assert_eq!(m.smartshift, base.smartshift);
         assert_eq!(m.buttons["0x00C3"], base.buttons["0x00C3"]);
         assert_eq!(m.buttons["0x0053"], Action::Default);
+    }
+    const APP_CONFIG: &str = include_str!("../../../tests/fixtures/app-profiles.toml");
+    const TERMINAL: &str = "org.gnome.Terminal.desktop";
+    const MX: &str = "12345678";
+
+    fn app_config() -> Config {
+        toml::from_str(APP_CONFIG).unwrap()
+    }
+
+    #[test]
+    fn config_with_apps_round_trips() {
+        let cfg = app_config();
+        let again: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg, again);
+        let apps = &cfg.devices[MX].apps;
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[TERMINAL].name, "Terminal");
+        assert_eq!(apps[TERMINAL].settings.dpi, Some(800));
+        assert_eq!(
+            apps["wm-class:blender"].settings.buttons["0x0053"],
+            Action::Pan
+        );
+    }
+
+    #[test]
+    fn config_without_apps_is_written_as_before() {
+        let cfg: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
+        let written = toml::to_string(&cfg).unwrap();
+        assert_eq!(
+            written,
+            include_str!("../../../tests/fixtures/example-config.written.toml")
+        );
+        assert!(!written.contains("apps"));
+    }
+
+    #[test]
+    fn effective_lays_the_profile_over_the_default() {
+        let device = &app_config().devices[MX];
+        let terminal = device.effective(Some(TERMINAL));
+        assert_eq!(terminal.dpi, Some(800));
+        assert_eq!(terminal.smartshift, device.default.smartshift);
+        assert_eq!(terminal.buttons["0x0053"], device.default.buttons["0x0053"]);
+        // `Default` in the profile stays: factory behaviour for a control the default binds.
+        assert_eq!(terminal.buttons["0x00C4"], Action::Default);
+        assert!(terminal.buttons.contains_key("0x0052"));
+        let blender = device.effective(Some("wm-class:blender"));
+        assert_eq!(blender.buttons["0x0053"], Action::Pan);
+        assert_eq!(blender.dpi, Some(1000));
+        assert!(blender.wheel.is_some());
+        for none in [None, Some("unknown.desktop"), Some("")] {
+            assert_eq!(device.effective(none), device.default, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_view_has_the_same_effective_rule() {
+        let device = app_config().devices[MX].clone();
+        let view = DeviceView {
+            id: MX.into(),
+            name: device.name.clone(),
+            online: false,
+            battery: None,
+            settings: device.default.clone(),
+            apps: device.apps.clone(),
+            caps: None,
+            gesture_threshold: GESTURE_THRESHOLD_DEFAULT,
+            errors: Vec::new(),
+        };
+        for app in [None, Some(TERMINAL), Some("wm-class:blender"), Some("x")] {
+            assert_eq!(view.effective(app), device.effective(app), "{app:?}");
+        }
+        // Without `apps` in the JSON, as an older daemon sends it.
+        let old: DeviceView =
+            toml::from_str("id = \"X\"\nname = \"M\"\nonline = true\n[settings]\n").unwrap();
+        assert!(old.apps.is_empty());
+        let out = toml::to_string(&old).unwrap();
+        assert!(!out.contains("apps"), "{out}");
+    }
+
+    #[test]
+    fn a_control_spelled_two_ways_is_one_control() {
+        let base = Settings {
+            buttons: BTreeMap::from([("0x00C3".to_string(), keys(&["KEY_A"]))]),
+            ..Settings::default()
+        };
+        let over = Settings {
+            buttons: BTreeMap::from([("0x00c3".to_string(), keys(&["KEY_B"]))]),
+            ..Settings::default()
+        };
+        let m = base.merged(&over);
+        assert_eq!(m.buttons.len(), 1, "{:?}", m.buttons);
+        assert_eq!(m.buttons["0x00c3"], keys(&["KEY_B"]));
+        assert!(over.only_differences(&base).buttons.contains_key("0x00c3"));
+        assert!(base.only_differences(&over).buttons.contains_key("0x00C3"));
+        let same = Settings {
+            buttons: BTreeMap::from([("0x00c3".to_string(), keys(&["KEY_A"]))]),
+            ..Settings::default()
+        };
+        assert!(same.only_differences(&base).buttons.is_empty());
+    }
+
+    fn wheel(inverted: bool) -> WheelCfg {
+        WheelCfg {
+            high_res: true,
+            inverted,
+        }
+    }
+
+    fn ss(threshold: u8) -> SmartShiftCfg {
+        SmartShiftCfg {
+            enabled: true,
+            threshold,
+        }
+    }
+
+    fn thumb(inverted: bool) -> ThumbWheelCfg {
+        ThumbWheelCfg {
+            inverted,
+            interval: 2,
+            left: None,
+            right: None,
+        }
+    }
+
+    #[test]
+    fn only_differences_drops_each_equal_field() {
+        let default = Settings {
+            dpi: Some(1000),
+            smartshift: Some(ss(10)),
+            wheel: Some(wheel(false)),
+            thumbwheel: Some(thumb(false)),
+            ..Settings::default()
+        };
+        assert_eq!(default.only_differences(&default), Settings::default());
+        let other = Settings {
+            dpi: Some(800),
+            smartshift: Some(ss(20)),
+            wheel: Some(wheel(true)),
+            thumbwheel: Some(thumb(true)),
+            ..Settings::default()
+        };
+        assert_eq!(other.only_differences(&default), other);
+        // Each field on its own.
+        for field in 0..4 {
+            let mut one = default.clone();
+            match field {
+                0 => one.dpi = other.dpi,
+                1 => one.smartshift = other.smartshift.clone(),
+                2 => one.wheel = other.wheel.clone(),
+                _ => one.thumbwheel = other.thumbwheel.clone(),
+            }
+            let only = one.only_differences(&default);
+            let mut want = Settings::default();
+            match field {
+                0 => want.dpi = other.dpi,
+                1 => want.smartshift = other.smartshift.clone(),
+                2 => want.wheel = other.wheel.clone(),
+                _ => want.thumbwheel = other.thumbwheel.clone(),
+            }
+            assert_eq!(only, want, "field {field}");
+        }
+        // Not managed in the profile inherits; managed only there is kept.
+        assert_eq!(
+            Settings::default().only_differences(&default),
+            Settings::default()
+        );
+        let bare = Settings::default();
+        assert_eq!(other.only_differences(&bare), other);
+    }
+
+    #[test]
+    fn only_differences_of_buttons() {
+        let default = Settings {
+            buttons: BTreeMap::from([
+                ("0x0053".to_string(), keys(&["KEY_A"])),
+                ("0x0056".to_string(), keys(&["KEY_B"])),
+                ("0x00C4".to_string(), keys(&["KEY_C"])),
+            ]),
+            ..Settings::default()
+        };
+        let mine = Settings {
+            buttons: BTreeMap::from([
+                // Equal to the default's: dropped.
+                ("0x0053".to_string(), keys(&["KEY_A"])),
+                // Another action: kept.
+                ("0x0056".to_string(), Action::Pan),
+                // `Default` against a bound control: kept, it is factory behaviour in the app.
+                ("0x00C4".to_string(), Action::Default),
+                // `Default` where the default binds nothing: the same, dropped.
+                ("0x00C3".to_string(), Action::Default),
+                // Bound only here: kept.
+                ("0x0052".to_string(), Action::Zoom),
+            ]),
+            ..Settings::default()
+        };
+        let keys_left: Vec<_> = mine
+            .only_differences(&default)
+            .buttons
+            .into_iter()
+            .collect();
+        assert_eq!(
+            keys_left,
+            [
+                ("0x0052".to_string(), Action::Zoom),
+                ("0x0056".to_string(), Action::Pan),
+                ("0x00C4".to_string(), Action::Default),
+            ]
+        );
+        // A control the profile leaves out inherits whatever the default binds.
+        assert!(
+            Settings::default()
+                .only_differences(&default)
+                .buttons
+                .is_empty()
+        );
+        // A control the default does not bind, against a profile that leaves it out.
+        assert!(default.only_differences(&Settings::default()).buttons.len() == 3);
+    }
+
+    #[test]
+    fn effective_then_only_differences_keeps_the_profile() {
+        let device = &app_config().devices[MX];
+        let profile = &device.apps[TERMINAL].settings;
+        let effective = device.effective(Some(TERMINAL));
+        assert_eq!(&effective.only_differences(&device.default), profile);
+    }
+
+    #[test]
+    fn app_limits() {
+        assert!(check_app("a.desktop", "A").is_ok());
+        let long = "x".repeat(APP_TEXT_MAX);
+        assert!(check_app(&long, &long).is_ok());
+        let too_long = "x".repeat(APP_TEXT_MAX + 1);
+        for (id, name) in [
+            ("", "A"),
+            ("a", ""),
+            (too_long.as_str(), "A"),
+            ("a", too_long.as_str()),
+            ("a\nb", "A"),
+            ("a", "A\u{7}"),
+            ("\u{0}", "A"),
+        ] {
+            assert!(check_app(id, name).is_err(), "{id:?} {name:?}");
+        }
+        // Characters, not bytes.
+        let wide = "\u{e9}".repeat(APP_TEXT_MAX);
+        assert!(check_app(&wide, "A").is_ok());
     }
 }

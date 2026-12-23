@@ -154,14 +154,14 @@ fn apply_writes_only_differences() {
         dpi: Some(1500),
         ..Settings::default()
     };
-    assert!(apply(&dev, &wanted).is_empty());
+    assert!(apply(&dev, &wanted).1.is_empty());
     assert_script_consumed(&dev);
     let dev = open(&[dpi_get(1500), dpi_set(1600), dpi_get(SENTINEL_DPI)]);
     let wanted = Settings {
         dpi: Some(1600),
         ..Settings::default()
     };
-    assert!(apply(&dev, &wanted).is_empty());
+    assert!(apply(&dev, &wanted).1.is_empty());
     assert_script_consumed(&dev);
 }
 
@@ -172,7 +172,7 @@ fn apply_enabled_smartshift_writes_ratchet_and_threshold() {
         smartshift: smartshift(true, 40),
         ..Settings::default()
     };
-    assert!(apply(&dev, &wanted).is_empty());
+    assert!(apply(&dev, &wanted).1.is_empty());
     assert_script_consumed(&dev);
 }
 
@@ -183,7 +183,7 @@ fn apply_disabled_smartshift_writes_255() {
         smartshift: smartshift(false, 40),
         ..Settings::default()
     };
-    assert!(apply(&dev, &wanted).is_empty());
+    assert!(apply(&dev, &wanted).1.is_empty());
     assert_script_consumed(&dev);
 }
 
@@ -198,7 +198,7 @@ fn apply_clears_main_wheel_diversion() {
     };
     for (wanted, written) in [(high_res(true), 0x02), (high_res(false), 0x00)] {
         let dev = open(&[wheel_get(0x01), wheel_set(written), dpi_get(SENTINEL_DPI)]);
-        assert!(apply(&dev, &wanted).is_empty());
+        assert!(apply(&dev, &wanted).1.is_empty());
         assert_script_consumed(&dev);
     }
 }
@@ -217,7 +217,7 @@ fn apply_continues_after_failure() {
         wheel: None,
         ..Settings::default()
     };
-    let errors = apply(&dev, &wanted);
+    let (_, errors) = apply(&dev, &wanted);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(matches!(errors[0], ("dpi", Error::Feature { code: 5 })));
     assert_script_consumed(&dev);
@@ -236,7 +236,7 @@ fn apply_reports_a_missing_feature_as_that_field() {
         }),
         ..Settings::default()
     };
-    let errors = apply(&dev, &wanted);
+    let (_, errors) = apply(&dev, &wanted);
     assert!(
         matches!(errors[..], [("wheel", Error::Unsupported(_))]),
         "{errors:?}"

@@ -5,7 +5,8 @@
 use crate::divert;
 use crate::exec::{Executor, Target};
 use crate::input::{Bindings, InputState};
-use crate::setup::{Outcome, Setup};
+use crate::profiles::{Baseline, Switches, Written};
+use crate::setup::{Outcome, Setup, SwitchFrom};
 use crate::state::State;
 use crate::validate::Caps;
 use hidpp::device::Device;
@@ -54,6 +55,9 @@ pub enum WorkerMsg {
     Report(Report),
     /// The config changed: set the device at `index` up again.
     Apply { index: u8 },
+    /// The application in front changed: the device at `index` goes to the settings for it,
+    /// when the focus has settled and no button is held.
+    Switch { index: u8 },
     /// The virtual input device, for a worker that started without it.
     Output(Executor),
     /// The setup under way is about to write what the buttons report: this is the device now.
@@ -73,6 +77,11 @@ pub struct Known {
     features: FeatureMap,
     /// Last successful setup; cleared when the link goes down or another setup starts.
     set_up: Option<Instant>,
+    /// What the last setup or switch left on the device. `None` whenever that may not be
+    /// true: link down, a reconnect, a failed write, another setup asked for.
+    written: Option<Written>,
+    /// What the device had before a profile that the default one does not manage wrote it.
+    baseline: Baseline,
     caps: Caps,
     bindings: Bindings,
     input: InputState,
@@ -91,6 +100,8 @@ impl Known {
             id: id.to_string(),
             features: FeatureMap::of(dev),
             set_up: None,
+            written: None,
+            baseline: Baseline::default(),
             caps,
             bindings,
             input: InputState::default(),
@@ -107,6 +118,8 @@ struct Running {
     index: u8,
     /// Attempts still allowed after this one.
     left: u32,
+    /// A switch, not a full setup.
+    switch: bool,
     thread: JoinHandle<Outcome>,
     /// Link and battery events of this device, handled when the setup is over.
     waiting: Vec<Event>,
@@ -128,8 +141,11 @@ struct Worker {
     tx: mpsc::Sender<WorkerMsg>,
     known: HashMap<u8, Known>,
     retries: HashMap<u8, Retry>,
-    /// Setups to do, in order: the device index and the attempts allowed after this one.
-    queue: VecDeque<(u8, u32)>,
+    /// Setups to do, in order: the device index, the attempts allowed after this one, and
+    /// whether it is a switch.
+    queue: VecDeque<(u8, u32, bool)>,
+    /// Switches asked for and waiting for the focus to settle or a button to be released.
+    switches: Switches,
     running: Option<Running>,
     /// Controls already reported as diverted by another program.
     foreign: HashSet<u16>,
@@ -203,6 +219,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         known: HashMap::new(),
         retries: HashMap::new(),
         queue: VecDeque::new(),
+        switches: Switches::default(),
         running: None,
         foreign: HashSet::new(),
         stopping: false,
@@ -218,15 +235,17 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
     worker.start(product);
     loop {
         worker.run_due_retries();
+        worker.queue_due_switches();
         worker.start_next();
         // Nothing pending: block until a message, so an offline mouse costs nothing.
-        let next = match worker.next_retry() {
+        let next = match worker.next_wake() {
             None => msgs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(due) => msgs.recv_timeout(due.saturating_duration_since(Instant::now())),
         };
         match next {
             Ok(WorkerMsg::Report(report)) => worker.handle(&report),
             Ok(WorkerMsg::Apply { index }) => worker.apply_requested(index),
+            Ok(WorkerMsg::Switch { index }) => worker.switches.ask(index, Instant::now()),
             Ok(WorkerMsg::Output(exec)) => {
                 release.0 = Some(exec.clone());
                 worker.output_ready(exec);
@@ -284,9 +303,13 @@ impl Worker {
     fn set_up(&mut self, index: u8, left: u32) {
         self.release_held(index);
         self.retries.remove(&index);
-        self.queue.retain(|(i, _)| *i != index);
+        self.switches.forget(index);
+        self.queue.retain(|(i, ..)| *i != index);
+        if let Some(k) = self.known.get_mut(&index) {
+            k.written = None;
+        }
         if !self.stopping {
-            self.queue.push_back((index, left));
+            self.queue.push_back((index, left, false));
         }
     }
 
@@ -295,10 +318,16 @@ impl Worker {
         if self.running.is_some() {
             return;
         }
-        let Some((index, left)) = self.queue.pop_front() else {
+        let Some((index, left, switch)) = self.queue.pop_front() else {
             return;
         };
-        let known = self.known.get_mut(&index);
+        let from = if switch {
+            self.switch_from(index)
+        } else {
+            None
+        };
+        // A switch goes on with the device it has and keeps `set_up`.
+        let known = self.known.get_mut(&index).filter(|_| from.is_none());
         let open = known.and_then(|k| k.set_up.take().map(|_| k.target.dev.clone()));
         let setup = Setup {
             channel: self.channel.clone(),
@@ -307,13 +336,28 @@ impl Worker {
             index,
             open,
             has_output: self.exec.is_some(),
+            switch: from,
         };
         self.running = Some(Running {
             index,
             left,
+            switch: setup.switch.is_some(),
             thread: setup.spawn(),
             waiting: Vec::new(),
         });
+    }
+
+    /// What a switch starts from, taken out of the device's `Known`: until it ends, nothing
+    /// is known of what is on the device. `None` when there is nothing to start from.
+    fn switch_from(&mut self, index: u8) -> Option<SwitchFrom> {
+        let k = self.known.get_mut(&index)?;
+        Some(SwitchFrom {
+            id: k.id.clone(),
+            dev: k.target.dev.clone(),
+            caps: k.caps.clone(),
+            written: k.written.take()?,
+            baseline: k.baseline.clone(),
+        })
     }
 
     fn is_running(&self, index: u8) -> bool {
@@ -326,12 +370,20 @@ impl Worker {
         let Some(index) = self.running.as_ref().map(|r| r.index) else {
             return;
         };
-        match self.known.get_mut(&index) {
-            // Nothing changes for what is held, nor for a gesture under way.
-            Some(old) if old.id == known.id && old.bindings == known.bindings => {
+        let switching = self.running.as_ref().is_some_and(|r| r.switch);
+        let same = self.known.get(&index).filter(|old| old.id == known.id);
+        // Nothing changes for what is held, nor for a gesture under way. A switch waited for the
+        // buttons to be up: one pressed since keeps its keys, which go up as pressed.
+        let keep_input = same.is_some_and(|old| switching || old.bindings == known.bindings);
+        if let Some(old) = self.known.get_mut(&index).filter(|old| old.id == known.id) {
+            known.baseline = old.baseline.clone();
+            known.set_up = old.set_up;
+            if keep_input {
                 known.input = std::mem::take(&mut old.input);
             }
-            _ => self.release_held(index),
+        }
+        if !keep_input {
+            self.release_held(index);
         }
         self.known.insert(index, known);
     }
@@ -347,7 +399,10 @@ impl Worker {
         match outcome.complete {
             Ok(true) => {
                 if let Some(k) = self.known.get_mut(&index) {
-                    k.set_up = Some(Instant::now());
+                    // A switch is no new setup: the device is still the one of the last.
+                    k.set_up = k.set_up.or_else(|| (!setup.switch).then(Instant::now));
+                    k.written = outcome.written;
+                    k.baseline = outcome.baseline.unwrap_or_else(|| k.baseline.clone());
                 }
             }
             Ok(false) => {
@@ -380,7 +435,7 @@ impl Worker {
     /// Returns true when it gives up. A newer setup of the device that already waits is the
     /// other attempt.
     fn schedule_retry(&mut self, index: u8, left: u32) -> bool {
-        if self.stopping || self.queue.iter().any(|(i, _)| *i == index) {
+        if self.stopping || self.queue.iter().any(|(i, ..)| *i == index) {
             return false;
         }
         if left == 0 {
@@ -392,8 +447,44 @@ impl Worker {
         false
     }
 
-    fn next_retry(&self) -> Option<Instant> {
-        self.retries.values().map(|r| r.due).min()
+    /// When the loop has to look again: a retry is due, or a switch is.
+    fn next_wake(&self) -> Option<Instant> {
+        let retry = self.retries.values().map(|r| r.due).min();
+        [retry, self.switches.wake()].into_iter().flatten().min()
+    }
+
+    /// Queues the switches whose time has come: the focus has settled and nothing is held, or
+    /// the wait for a release is over (the keys then go up at once, none stays down).
+    fn queue_due_switches(&mut self) {
+        let now = Instant::now();
+        for index in self.switches.ready(now) {
+            self.try_switch(index, now);
+        }
+    }
+
+    /// A switch needs no setup of its own when one is under way or waits for the device: that
+    /// reads the settings for the application in front, and if it started before the change it
+    /// asks again when it ends. One from nothing known is a full setup.
+    fn try_switch(&mut self, index: u8, now: Instant) {
+        let Some(k) = self.known.get(&index) else {
+            self.switches.forget(index);
+            return;
+        };
+        let idle = k.input.is_idle();
+        if !self.switches.take_turn(index, now, idle) {
+            return;
+        }
+        let busy = self.is_running(index) || self.retries.contains_key(&index);
+        if busy || self.queue.iter().any(|(i, ..)| *i == index) || self.stopping {
+            return;
+        }
+        if !idle {
+            self.release_held(index);
+        }
+        match self.known.get(&index).is_some_and(|k| k.written.is_some()) {
+            true => self.queue.push_back((index, MAX_RETRIES, true)),
+            false => self.set_up(index, MAX_RETRIES),
+        }
     }
 
     fn run_due_retries(&mut self) {
@@ -456,6 +547,7 @@ impl Worker {
     fn shutdown(&mut self, done: mpsc::Sender<()>) {
         self.stopping = true;
         self.retries.clear();
+        self.switches.clear();
         self.queue.clear();
         let known: Vec<u8> = self.known.keys().copied().collect();
         for index in known {
@@ -526,7 +618,13 @@ impl Worker {
             }
             Event::Buttons { index, .. }
             | Event::RawXy { index, .. }
-            | Event::Thumb { index, .. } => self.input_event(index, event),
+            | Event::Thumb { index, .. } => {
+                self.input_event(index, event);
+                // A release may be what a switch waits for.
+                if matches!(event, Event::Buttons { .. }) && self.switches.is_asked(index) {
+                    self.try_switch(index, Instant::now());
+                }
+            }
         }
     }
 
@@ -598,10 +696,12 @@ impl Worker {
 
     fn link_down(&mut self, index: u8) {
         self.retries.remove(&index);
-        self.queue.retain(|(i, _)| *i != index);
+        self.switches.forget(index);
+        self.queue.retain(|(i, ..)| *i != index);
         self.release_held(index);
         if let Some(k) = self.known.get_mut(&index) {
             k.set_up = None;
+            k.written = None;
             lock(&self.state).set_offline(&k.id);
         }
     }
@@ -686,6 +786,7 @@ mod tests {
             known: HashMap::from([(1, known)]),
             retries: HashMap::new(),
             queue: VecDeque::new(),
+            switches: Switches::default(),
             running: None,
             foreign: HashSet::new(),
             stopping: false,

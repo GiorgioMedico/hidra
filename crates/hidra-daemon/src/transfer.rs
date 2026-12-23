@@ -2,6 +2,7 @@
 //! devices in, with the same checks as `SetSettings`.
 
 use crate::dbus::{ApiError, HidraApi, READ_ONLY, check_dpi_unchecked};
+use crate::profiles::APP_ERROR_PREFIX;
 use crate::state::{State, Undo};
 use crate::validate;
 use crate::worker::lock;
@@ -70,6 +71,7 @@ impl HidraApi {
                     name: device.name.clone(),
                     default: Settings::default(),
                     gesture_threshold: None,
+                    apps: Default::default(),
                 };
                 config.devices.insert(id.clone(), bare);
             }
@@ -141,9 +143,9 @@ fn refusal(e: ImportError) -> ApiError {
 
 /// Makes the changed devices' settings fit what each can take, as `store` does: with caps, what
 /// it cannot take is dropped (returned per device, to report); without (not seen since start)
-/// `setup` does that at the next bring-up. A DPI cannot be range-checked when the device's
-/// range could not be read: an import that would change any DPI of that device is refused
-/// whole, as `SetSettings` does.
+/// `setup` does that at the next bring-up. Application profiles are made to fit the same way. A
+/// DPI cannot be range-checked when the device's range could not be read: an import that would
+/// change any DPI of that device, in a profile too, is refused whole, as `SetSettings` does.
 fn clean(
     state: &State,
     config: &mut Config,
@@ -157,18 +159,31 @@ fn clean(
         let Some(caps) = state.live.get(id).and_then(|l| l.caps.as_ref()) else {
             continue;
         };
-        let (settings, msgs) = validate::sanitize(&device.default, caps);
+        let before = state.config.devices.get(id);
+        let (settings, mut msgs) = validate::sanitize(&device.default, caps);
         if caps.dpi_range.is_none() {
-            let current = state
-                .config
-                .devices
-                .get(id)
-                .map_or_else(Settings::default, |d| {
-                    validate::sanitize(&d.default, caps).0
-                });
+            let current = before.map_or_else(Settings::default, |d| {
+                validate::sanitize(&d.default, caps).0
+            });
             check_dpi_unchecked(id, &current, &settings)?;
         }
         device.default = settings;
+        for (app, profile) in &mut device.apps {
+            let (settings, app_msgs) = validate::sanitize(&profile.settings, caps);
+            if caps.dpi_range.is_none() {
+                let mine = before.and_then(|d| d.apps.get(app));
+                let current = mine.map_or_else(Settings::default, |p| {
+                    validate::sanitize(&p.settings, caps).0
+                });
+                check_dpi_unchecked(id, &current, &settings)?;
+            }
+            profile.settings = settings;
+            msgs.extend(
+                app_msgs
+                    .into_iter()
+                    .map(|m| format!("{APP_ERROR_PREFIX}{app}.{m}")),
+            );
+        }
         dropped.push((id.clone(), msgs));
     }
     Ok(dropped)
@@ -197,6 +212,7 @@ mod tests {
                 name: NAME.into(),
                 default: default.clone(),
                 gesture_threshold: None,
+                apps: Default::default(),
             };
             cfg.devices.insert((*id).into(), device);
         }
@@ -210,6 +226,7 @@ mod tests {
             name: name.into(),
             default: dpi(800),
             gesture_threshold: None,
+            apps: Default::default(),
         };
         state.config.devices.insert(id.into(), device);
         let (sender, worker) = mpsc::channel();
@@ -618,6 +635,7 @@ mod tests {
                 name: "Later".into(),
                 default: dpi(900),
                 gesture_threshold: None,
+                apps: Default::default(),
             };
             state.config.devices.insert("LATER".into(), device);
         }
@@ -650,6 +668,106 @@ mod tests {
         }
         assert_eq!(f.api.undo_import(), Ok(()));
         assert_eq!(saved(&f.path), initial_settings());
+    }
+
+    fn app(name: &str, settings: Settings) -> hidra_config::AppProfile {
+        hidra_config::AppProfile {
+            name: name.into(),
+            settings,
+        }
+    }
+
+    /// A file with one device, `ID`, with the given default settings and profiles.
+    fn file_with_apps(default: Settings, apps: &[(&str, Settings)]) -> String {
+        let mut cfg = Config::default();
+        let apps = apps
+            .iter()
+            .map(|(id, s)| ((*id).to_string(), app(id, s.clone())));
+        let device = DeviceConfig {
+            name: NAME.into(),
+            default,
+            gesture_threshold: None,
+            apps: apps.collect(),
+        };
+        cfg.devices.insert(ID.into(), device);
+        export_text(&cfg).unwrap()
+    }
+
+    #[test]
+    fn apps_are_exported_imported_and_undone() {
+        let f = fixture("imp_apps", true, false);
+        let text = file_with_apps(initial_settings(), &[("a.desktop", dpi(800))]);
+        assert_eq!(f.api.import_settings(&text, true), Ok(()));
+        assert_eq!(view(&f, ID).apps["a.desktop"].settings, dpi(800));
+        assert!(f.api.export_settings().unwrap().contains("a.desktop"));
+        assert!(matches!(
+            f.worker.try_recv(),
+            Ok(WorkerMsg::Apply { index: 1 })
+        ));
+        // Merge: the file's profile wins, the other stays.
+        let more = file_with_apps(
+            initial_settings(),
+            &[("a.desktop", dpi(600)), ("b.desktop", dpi(500))],
+        );
+        assert_eq!(f.api.import_settings(&more, false), Ok(()));
+        let apps = view(&f, ID).apps;
+        assert_eq!(apps["a.desktop"].settings, dpi(600));
+        assert!(apps.contains_key("b.desktop"));
+        // Undo goes back to the first import, apps included.
+        assert_eq!(f.api.undo_import(), Ok(()));
+        let apps = view(&f, ID).apps;
+        assert_eq!(apps.keys().collect::<Vec<_>>(), ["a.desktop"]);
+        assert_eq!(apps["a.desktop"].settings, dpi(800));
+        // Replace with a file that has none empties them; undo brings them back.
+        assert_eq!(
+            f.api
+                .import_settings(&file(&[(ID, initial_settings())]), true),
+            Ok(())
+        );
+        assert!(view(&f, ID).apps.is_empty());
+        assert_eq!(f.api.undo_import(), Ok(()));
+        assert_eq!(view(&f, ID).apps.len(), 1);
+    }
+
+    #[test]
+    fn what_a_profile_cannot_take_is_dropped_and_reported() {
+        let f = fixture("imp_app_dropped", false, false);
+        let mut bad = dpi(1525);
+        bad.buttons.insert("0x0050".into(), Action::Pan);
+        bad.buttons.insert("0x0053".into(), Action::Pan);
+        let text = file_with_apps(initial_settings(), &[("a.desktop", bad)]);
+        assert_eq!(f.api.import_settings(&text, true), Ok(()));
+        let got = &view(&f, ID).apps["a.desktop"].settings;
+        assert_eq!(got.dpi, None);
+        assert_eq!(got.buttons.keys().collect::<Vec<_>>(), ["0x0053"]);
+        let errors = view(&f, ID).errors;
+        let dropped = |what: &str| {
+            let start = format!("dropped saved apps.a.desktop.{what}");
+            errors.iter().any(|e| e.starts_with(&start))
+        };
+        assert!(dropped("dpi") && dropped("buttons.0x0050"), "{errors:?}");
+    }
+
+    #[test]
+    fn unreadable_dpi_range_refuses_a_dpi_in_a_profile() {
+        let f = fixture("imp_app_no_range", false, false);
+        lock(&f.api.state).live.get_mut(ID).unwrap().caps = Some(Caps {
+            dpi_range: None,
+            ..mx3s_caps()
+        });
+        let before = fs::read(&f.path).unwrap();
+        let text = file_with_apps(initial_settings(), &[("a.desktop", dpi(800))]);
+        let r = f.api.import_settings(&text, true);
+        assert!(
+            matches!(&r, Err(ApiError::Invalid(m)) if m.contains("DPI range")),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&f.path).unwrap(), before);
+        assert!(backups(&f.path).is_empty());
+        let mut pan = Settings::default();
+        pan.buttons.insert("0x0053".into(), Action::Pan);
+        let text = file_with_apps(initial_settings(), &[("a.desktop", pan)]);
+        assert_eq!(f.api.import_settings(&text, true), Ok(()));
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(crate) fn fixture(test: &str, online: bool, read_only: bool) -> Fixture {
             name,
             default,
             gesture_threshold: None,
+            apps: Default::default(),
         },
     );
     hidra_config::save(&path, &config).unwrap();

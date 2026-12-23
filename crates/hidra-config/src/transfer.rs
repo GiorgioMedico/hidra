@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::action::Action;
 use crate::model::{
-    CONFIG_VERSION, Config, DeviceConfig, GESTURE_THRESHOLD_RANGE, Settings, parse_cid,
+    APPS_MAX, CONFIG_VERSION, Config, DeviceConfig, GESTURE_THRESHOLD_RANGE, Settings, check_app,
+    same_control,
 };
 
 /// Import text over this size is refused.
@@ -44,6 +45,14 @@ pub fn parse_import(text: &str) -> Result<Config, ImportError> {
         device.gesture_threshold = device
             .gesture_threshold
             .filter(|t| GESTURE_THRESHOLD_RANGE.contains(t));
+        // Left out, not refused, like the distance: `load` takes them, an export must import.
+        device
+            .apps
+            .retain(|id, app| check_app(id, &app.name).is_ok());
+        let beyond: Vec<String> = device.apps.keys().skip(APPS_MAX).cloned().collect();
+        for id in beyond {
+            device.apps.remove(&id);
+        }
     }
     Ok(cfg)
 }
@@ -55,9 +64,12 @@ pub fn export_text(cfg: &Config) -> Result<String, toml::ser::Error> {
 
 impl Config {
     /// `self` with the file's devices applied, and the local ids that changed or were added.
-    /// Devices the file does not mention stay as they are. Replace makes a device's `default`
-    /// and `gesture_threshold` the file's; merge overlays the file on them. The local `name`
-    /// is kept, and a button that is `default` in the file ends up not saved.
+    /// Devices the file does not mention stay as they are. Replace makes a device's `default`,
+    /// `gesture_threshold` and application profiles the file's; merge overlays the file on them,
+    /// and per application the file's profile wins while the others stay. The local `name` is
+    /// kept, and a button that is `default` in the file ends up not saved from the default
+    /// profile (in an application profile it stays when the default profile binds it). What
+    /// an imported profile has equal to the default is dropped.
     pub fn imported(&self, file: &Config, replace: bool) -> (Config, Vec<String>) {
         let mut out = self.clone();
         let mut changed = Vec::new();
@@ -69,12 +81,19 @@ impl Config {
                     name: mine.name.clone(),
                     default: theirs.default.clone(),
                     gesture_threshold: theirs.gesture_threshold,
+                    apps: theirs.apps.clone(),
                 },
                 Some(mine) => DeviceConfig {
                     name: mine.name.clone(),
                     default: without_controls_of(&mine.default, &theirs.default)
                         .merged(&theirs.default),
                     gesture_threshold: theirs.gesture_threshold.or(mine.gesture_threshold),
+                    apps: mine
+                        .apps
+                        .iter()
+                        .chain(&theirs.apps)
+                        .map(|(id, app)| (id.clone(), app.clone()))
+                        .collect(),
                 },
             };
             device.default.buttons.retain(|key, _| {
@@ -84,6 +103,11 @@ impl Config {
                     .iter()
                     .any(|(k, a)| *a == Action::Default && same_control(k, key))
             });
+            for id in theirs.apps.keys() {
+                if let Some(app) = device.apps.get_mut(id) {
+                    app.settings = app.settings.only_differences(&device.default);
+                }
+            }
             if self.devices.get(&id) != Some(&device) {
                 changed.push(id.clone());
             }
@@ -116,37 +140,33 @@ impl Config {
         }
     }
 
-    /// Whether a sequence anywhere presses keys by itself: with a terminal in focus that can
-    /// type a command.
+    /// Whether a sequence anywhere, in an application profile too, presses keys by itself: with
+    /// a terminal in focus that can type a command.
     pub fn has_key_sequences(&self) -> bool {
         self.devices.values().any(|d| {
-            let tw = d.default.thumbwheel.iter();
-            let actions = d
-                .default
-                .buttons
-                .values()
-                .chain(tw.flat_map(|t| [&t.left, &t.right]).flatten());
-            actions.into_iter().any(types_keys)
+            d.all_settings().any(|s| {
+                let tw = s.thumbwheel.iter();
+                let actions = s
+                    .buttons
+                    .values()
+                    .chain(tw.flat_map(|t| [&t.left, &t.right]).flatten());
+                actions.into_iter().any(types_keys)
+            })
         })
     }
 
-    /// Every shell command the config would run, anywhere in its actions, in order, once each.
+    /// Every shell command the config would run, anywhere in its actions and application
+    /// profiles, in order, once each.
     pub fn commands(&self) -> Vec<&str> {
         let mut found = Vec::new();
         for device in self.devices.values() {
-            settings_commands(&device.default, &mut found);
+            for settings in device.all_settings() {
+                settings_commands(settings, &mut found);
+            }
         }
         let mut seen = BTreeSet::new();
         found.retain(|c| seen.insert(*c));
         found
-    }
-}
-
-/// `0x00C3` and `0x00c3` name one control; a key that is no control id only equals itself.
-fn same_control(a: &str, b: &str) -> bool {
-    match (parse_cid(a), parse_cid(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
     }
 }
 
@@ -200,6 +220,7 @@ fn action_commands<'a>(action: &'a Action, out: &mut Vec<&'a str>) {
 mod tests {
     use super::*;
     use crate::action::{Gestures, Step, ThumbWheelCfg};
+    use std::collections::BTreeMap;
     fn cfg(text: &str) -> Config {
         toml::from_str(text).unwrap()
     }
@@ -209,6 +230,7 @@ mod tests {
             name: name.into(),
             default: settings,
             gesture_threshold: None,
+            apps: Default::default(),
         }
     }
 
@@ -563,6 +585,139 @@ not toml ["
             ),
             Err(ImportError::NotSettings(_))
         ));
+    }
+
+    fn app(name: &str, settings: Settings) -> crate::model::AppProfile {
+        crate::model::AppProfile {
+            name: name.into(),
+            settings,
+        }
+    }
+
+    fn with_apps(mut d: DeviceConfig, apps: &[(&str, crate::model::AppProfile)]) -> DeviceConfig {
+        d.apps = apps
+            .iter()
+            .map(|(id, a)| ((*id).to_string(), a.clone()))
+            .collect();
+        d
+    }
+
+    #[test]
+    fn replace_takes_the_files_apps_and_merge_keeps_the_others() {
+        let mine = with_apps(
+            device(MX, dpi(1000)),
+            &[("a", app("A", dpi(800))), ("b", app("B", dpi(600)))],
+        );
+        let local = config(&[("X", mine)]);
+        let theirs = with_apps(
+            device(MX, dpi(1000)),
+            &[("b", app("B file", dpi(500))), ("c", app("C", dpi(400)))],
+        );
+        let file = config(&[("X", theirs)]);
+        let (out, changed) = local.imported(&file, true);
+        assert_eq!(changed, ["X"]);
+        let ids: Vec<_> = out.devices["X"].apps.keys().collect();
+        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(out.devices["X"].apps["b"].name, "B file");
+        let (out, _) = local.imported(&file, false);
+        let ids: Vec<_> = out.devices["X"].apps.keys().collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(out.devices["X"].apps["a"].settings, dpi(800));
+        assert_eq!(out.devices["X"].apps["b"].settings, dpi(500));
+        // A file without apps leaves the profiles of a merge alone, and a replace empties them.
+        let plain = config(&[("X", device(MX, dpi(1000)))]);
+        assert_eq!(local.imported(&plain, false).1, Vec::<String>::new());
+        let (out, changed) = local.imported(&plain, true);
+        assert_eq!(changed, ["X"]);
+        assert!(out.devices["X"].apps.is_empty());
+    }
+
+    #[test]
+    fn an_imported_profile_keeps_default_where_the_default_binds_and_drops_what_is_equal() {
+        let default = buttons(&[("0x0053", keys("KEY_A"))]);
+        let profile = Settings {
+            dpi: Some(1000),
+            buttons: BTreeMap::from([
+                ("0x0053".to_string(), Action::Default),
+                ("0x0056".to_string(), Action::Default),
+            ]),
+            ..Settings::default()
+        };
+        let mut default = default;
+        default.dpi = Some(1000);
+        let file = config(&[(
+            "N",
+            with_apps(device(MX, default), &[("a", app("A", profile))]),
+        )]);
+        for replace in [true, false] {
+            let (out, _) = Config::default().imported(&file, replace);
+            let got = &out.devices["N"].apps["a"].settings;
+            assert_eq!(got.dpi, None, "equal to the default");
+            let keys: Vec<_> = got.buttons.keys().collect();
+            assert_eq!(keys, ["0x0053"], "replace={replace}");
+            assert_eq!(got.buttons["0x0053"], Action::Default);
+        }
+    }
+
+    #[test]
+    fn commands_and_key_sequences_are_found_in_app_profiles() {
+        let step = |a: Action| Step {
+            delay_ms: 0,
+            action: a,
+        };
+        let sequence = Action::Sequence {
+            steps: vec![step(keys("KEY_A"))],
+        };
+        let thumb = Settings {
+            thumbwheel: Some(ThumbWheelCfg {
+                inverted: false,
+                interval: 2,
+                left: Some(command("in-thumb")),
+                right: None,
+            }),
+            ..Settings::default()
+        };
+        let profiles = [
+            ("a", app("A", buttons(&[("0x0053", command("in-app"))]))),
+            ("b", app("B", buttons(&[("0x0056", sequence)]))),
+            ("c", app("C", thumb)),
+        ];
+        let c = config(&[("A", with_apps(device(MX, dpi(1)), &profiles))]);
+        assert_eq!(c.commands(), ["in-app", "in-thumb"]);
+        assert!(c.has_key_sequences());
+        let plain = config(&[("A", with_apps(device(MX, dpi(1)), &profiles[..1]))]);
+        assert!(!plain.has_key_sequences());
+        assert_eq!(plain.commands(), ["in-app"]);
+    }
+
+    #[test]
+    fn apps_outside_the_limits_are_left_out_of_an_import() {
+        let mut text = String::from(GOOD);
+        text.push_str("[devices.A.apps.\"ok.desktop\"]\nname = \"Fine\"\n");
+        text.push_str("[devices.A.apps.\"bad.desktop\"]\nname = \"Tab\\there\"\n");
+        text.push_str("[devices.A.apps.\"\"]\nname = \"No id\"\n");
+        let c = parse_import(&text).unwrap();
+        let ids: Vec<_> = c.devices["A"].apps.keys().collect();
+        assert_eq!(ids, ["ok.desktop"]);
+        let mut many = String::from(GOOD);
+        for i in 0..=APPS_MAX {
+            many.push_str(&format!("[devices.A.apps.\"app{i:03}\"]\nname = \"N\"\n"));
+        }
+        let c = parse_import(&many).unwrap();
+        assert_eq!(c.devices["A"].apps.len(), APPS_MAX);
+        assert!(
+            !c.devices["A"]
+                .apps
+                .contains_key(&format!("app{APPS_MAX:03}"))
+        );
+    }
+
+    #[test]
+    fn a_config_with_apps_exports_and_imports_equal() {
+        let local = cfg(include_str!("../../../tests/fixtures/app-profiles.toml"));
+        let text = export_text(&local).unwrap();
+        let (out, _) = Config::default().imported(&parse_import(&text).unwrap(), true);
+        assert_eq!(out, local);
     }
 
     #[test]

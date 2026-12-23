@@ -1,0 +1,58 @@
+version = 1
+
+[devices.12345678]
+name = "MX Master 3S"
+
+[devices.12345678.default]
+dpi = 1000
+
+[devices.12345678.default.smartshift]
+enabled = true
+threshold = 10
+
+[devices.12345678.default.buttons.0x0053]
+type = "keys"
+keys = ["KEY_LEFTALT", "KEY_LEFT"]
+
+[devices.12345678.default.buttons.0x0056]
+type = "keys"
+keys = ["KEY_LEFTALT", "KEY_RIGHT"]
+
+[devices.12345678.default.buttons.0x00C3]
+type = "gestures"
+
+[devices.12345678.default.buttons.0x00C3.none]
+type = "keys"
+keys = ["KEY_LEFTMETA"]
+
+[devices.12345678.default.buttons.0x00C3.up]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_T"]
+
+[devices.12345678.default.buttons.0x00C3.down]
+type = "keys"
+keys = ["KEY_LEFTMETA", "KEY_D"]
+
+[devices.12345678.default.buttons.0x00C3.left]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_LEFT"]
+
+[devices.12345678.default.buttons.0x00C3.right]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_RIGHT"]
+
+[devices.12345678.default.buttons.0x00C4]
+type = "keys"
+keys = ["KEY_PLAYPAUSE"]
+
+[devices.12345678.default.thumbwheel]
+inverted = false
+interval = 2
+
+[devices.12345678.default.thumbwheel.left]
+type = "keys"
+keys = ["KEY_VOLUMEDOWN"]
+
+[devices.12345678.default.thumbwheel.right]
+type = "keys"
+keys = ["KEY_VOLUMEUP"]

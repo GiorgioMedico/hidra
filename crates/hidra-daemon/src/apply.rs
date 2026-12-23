@@ -25,46 +25,67 @@ fn optional<T>(r: hidpp::Result<T>) -> hidpp::Result<Option<T>> {
 /// hold. A failed read is an error: saving `None` for it would stick.
 pub fn snapshot(dev: &Device) -> hidpp::Result<Settings> {
     Ok(Settings {
-        dpi: optional(dpi::get(dev))?.map(|(current, _)| current),
-        smartshift: optional(smartshift::get(dev))?
-            .filter(|s| s.mode == WheelMode::Ratchet)
-            .map(|s| SmartShiftCfg {
-                enabled: s.auto_disengage != NEVER_DISENGAGE,
-                // When never-disengage (255) the stored threshold is the device default.
-                threshold: if s.auto_disengage == NEVER_DISENGAGE {
-                    s.default_auto_disengage
-                } else {
-                    s.auto_disengage
-                }
-                .clamp(THRESHOLD_MIN, THRESHOLD_MAX),
-            }),
-        wheel: optional(hires::get(dev))?.map(|w| WheelCfg {
-            high_res: w.high_res,
-            inverted: w.inverted,
-        }),
+        dpi: read_dpi(dev)?,
+        smartshift: read_smartshift(dev)?,
+        wheel: read_wheel(dev)?,
         ..Settings::default()
     })
 }
 
-/// Writes every `Some` field. One failure does not stop the others; each is
-/// returned with its field name.
-pub fn apply(dev: &Device, s: &Settings) -> Vec<(&'static str, hidpp::Error)> {
+pub(crate) fn read_dpi(dev: &Device) -> hidpp::Result<Option<u16>> {
+    Ok(optional(dpi::get(dev))?.map(|(current, _)| current))
+}
+
+pub(crate) fn read_smartshift(dev: &Device) -> hidpp::Result<Option<SmartShiftCfg>> {
+    Ok(optional(smartshift::get(dev))?
+        .filter(|s| s.mode == WheelMode::Ratchet)
+        .map(|s| SmartShiftCfg {
+            enabled: s.auto_disengage != NEVER_DISENGAGE,
+            // When never-disengage (255) the stored threshold is the device default.
+            threshold: if s.auto_disengage == NEVER_DISENGAGE {
+                s.default_auto_disengage
+            } else {
+                s.auto_disengage
+            }
+            .clamp(THRESHOLD_MIN, THRESHOLD_MAX),
+        }))
+}
+
+pub(crate) fn read_wheel(dev: &Device) -> hidpp::Result<Option<WheelCfg>> {
+    Ok(optional(hires::get(dev))?.map(|w| WheelCfg {
+        high_res: w.high_res,
+        inverted: w.inverted,
+    }))
+}
+
+/// Writes every `Some` field. One failure does not stop the others; each is returned with its
+/// field name. Also returns the fields that went through.
+pub fn apply(dev: &Device, s: &Settings) -> (Settings, Vec<(&'static str, hidpp::Error)>) {
+    let mut written = Settings::default();
     let mut errors = Vec::new();
-    let mut note = |field: &'static str, r: hidpp::Result<()>| {
-        if let Err(e) = r {
+    let mut note = |field: &'static str, r: hidpp::Result<()>| match r {
+        Ok(()) => true,
+        Err(e) => {
             errors.push((field, e));
+            false
         }
     };
-    if let Some(dpi) = s.dpi {
-        note("dpi", apply_dpi(dev, dpi));
+    if let Some(dpi) = s.dpi
+        && note("dpi", apply_dpi(dev, dpi))
+    {
+        written.dpi = Some(dpi);
     }
-    if let Some(ss) = &s.smartshift {
-        note("smartshift", apply_smartshift(dev, ss));
+    if let Some(ss) = &s.smartshift
+        && note("smartshift", apply_smartshift(dev, ss))
+    {
+        written.smartshift = Some(ss.clone());
     }
-    if let Some(w) = &s.wheel {
-        note("wheel", apply_wheel(dev, w));
+    if let Some(w) = &s.wheel
+        && note("wheel", apply_wheel(dev, w))
+    {
+        written.wheel = Some(w.clone());
     }
-    errors
+    (written, errors)
 }
 
 /// Skips the write when the mouse already has the value (every reconnect applies).
@@ -76,7 +97,7 @@ fn apply_dpi(dev: &Device, wanted: u16) -> hidpp::Result<()> {
     dpi::set(dev, wanted)
 }
 
-fn apply_smartshift(dev: &Device, s: &SmartShiftCfg) -> hidpp::Result<()> {
+pub(crate) fn apply_smartshift(dev: &Device, s: &SmartShiftCfg) -> hidpp::Result<()> {
     let auto_disengage = if s.enabled {
         s.threshold.clamp(THRESHOLD_MIN, THRESHOLD_MAX)
     } else {
@@ -87,7 +108,7 @@ fn apply_smartshift(dev: &Device, s: &SmartShiftCfg) -> hidpp::Result<()> {
 
 /// The main wheel is never diverted, so `diverted` is always written clear. The read
 /// first makes a device without the wheel fail before any write.
-fn apply_wheel(dev: &Device, w: &WheelCfg) -> hidpp::Result<()> {
+pub(crate) fn apply_wheel(dev: &Device, w: &WheelCfg) -> hidpp::Result<()> {
     hires::get(dev)?;
     hires::set(
         dev,

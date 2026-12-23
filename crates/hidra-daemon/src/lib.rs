@@ -9,6 +9,7 @@ pub mod exec;
 mod fixture;
 pub mod input;
 pub mod output;
+pub mod profiles;
 pub(crate) mod setup;
 pub mod startup;
 pub mod state;

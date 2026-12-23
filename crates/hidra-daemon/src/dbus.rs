@@ -157,7 +157,7 @@ impl HidraApi {
 
 /// Without caps (device not seen since start) only fields that cannot reach the device
 /// may change: an unchecked DPI or binding would be written at every reconnect.
-fn check_merged(
+pub(crate) fn check_merged(
     id: &str,
     current: &Settings,
     merged: &Settings,
@@ -251,6 +251,22 @@ impl Hidra1 {
     /// Gesture distance in raw XY units, 10..=500.
     fn set_gesture_threshold(&self, id: &str, value: u16) -> Result<(), ApiError> {
         self.0.set_gesture_threshold(id, value)
+    }
+
+    /// Adds the profile of an application (`app`: its `.desktop` id or `wm-class:<class>`) with
+    /// the name the user sees, or renames it when it is there.
+    fn add_app(&self, id: &str, app: &str, name: &str) -> Result<(), ApiError> {
+        self.0.add_app(id, app, name)
+    }
+
+    fn remove_app(&self, id: &str, app: &str) -> Result<(), ApiError> {
+        self.0.remove_app(id, app)
+    }
+
+    /// As `SetSettings`, for the effective settings of the app; only what differs from the
+    /// default profile is kept.
+    fn set_app_settings(&self, id: &str, app: &str, json: &str) -> Result<(), ApiError> {
+        self.0.set_app_settings(id, app, json)
     }
 
     /// The whole config as the text of a settings file.

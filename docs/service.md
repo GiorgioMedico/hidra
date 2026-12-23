@@ -79,6 +79,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
 
 - `caps`: what the device can do, read when `hidrad` last brought it up, or `null` if it has not been seen since `hidrad` started (then do not send settings the daemon would reject). It has `dpi` (`{"min","max","step"}` or `{"list":[...]}`, `null` if unreadable), `controls` (a list of `{"cid","divertable","raw_xy","virtual"}`), `thumb_wheel` and `hosts` (`null` if unknown).
 - `gesture_threshold`: the effective gesture distance in raw movement units (50 when not set in the config).
+- `apps`: the profiles per application, `{"<app id>": {"name", "settings"}}`, only what differs from `settings` (the default profile); left out when the device has none. See "Profiles per application".
 
 `SetGestureThreshold(id, value)` (`s`, `q`) saves `gesture_threshold` for the device (10 to 500; anything else is rejected with `Invalid`), applies it and emits `DeviceChanged`. For example, `busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico/Hidra io.github.giorgiomedico.Hidra1 SetGestureThreshold sq <id> 80`.
 
@@ -160,6 +161,29 @@ right = { type = "keys", keys = ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_RIGHT"] }
 
 On the MX Master 3S the bindable controls are `0x0052` middle, `0x0053` back, `0x0056` forward, `0x00C3` gesture button and `0x00C4` wheel-mode button. `interval` is how many thumb wheel steps make one action. A thumb wheel with neither `left` nor `right` bound is not diverted and scrolls natively (`{ inverted = true }` just inverts it). `gesture_threshold` (per device, next to `default`; default 50 raw movement units) sets how far the mouse must move while the gesture button is held to count as a swipe.
 
+### Profiles per application
+
+A device can behave differently in each application the user chooses. The config has a default profile and, per application, only what differs from it:
+
+```toml
+[devices.12345678.apps."org.gnome.Terminal.desktop"]
+name = "Terminal"
+
+[devices.12345678.apps."org.gnome.Terminal.desktop".settings]
+dpi = 800
+
+[devices.12345678.apps."org.gnome.Terminal.desktop".settings.buttons."0x0053"]
+type = "default"
+```
+
+The key is the application's id: its `.desktop` file id, or `wm-class:<WM_CLASS>`; `name` is what the user sees. The settings in force for an application (the effective settings) are the default profile with the application's laid over it: `thumbwheel`, `wheel` and `smartshift` are replaced whole, `buttons` per control. `default` in an application profile means the factory behaviour of that control in that application, and is kept only where the default profile binds the control. Whatever equals the default profile is dropped when a profile is saved through the service, and a missing button equals `default`; a change of the default profile does not touch the stored differences. An application with no profile, no application in front, and one the daemon is not told of get the default profile. `gesture_threshold` is one per device. An import or export carries the profiles; `ImportSettings` with `replace` makes the file's profiles the device's, without it the file's profile of an application wins and the others stay, and profiles whose id or name is outside the limits below are left out of the file. `commands` and key sequences in a profile are shown to the user like those of the default one (see `ImportSettings`).
+
+`AddApp(id, app, name)` (`s`, `s`, `s`) adds the profile of `app` to the device `id`, with no differences, or renames it when it is there. `RemoveApp(id, app)` removes it. `SetAppSettings(id, app, json)` takes the same overlay as `SetSettings`, lays it over the effective settings of that application, checks the result with the same rules (the same errors) and saves only what differs from the default profile. An application with no profile is refused with `Invalid("no profile for this app")`. An id or a name of 0 or over 255 characters, or with control characters, and a 65th profile of a device are refused with `Invalid`. All three signal `DeviceChanged`; the device is asked to apply only when its effective settings for the application in front change.
+
+The application in front is told to the daemon in memory (`State::set_active_app`); it is not saved. When it changes, each online device whose effective settings differ between the old and the new application switches. A switch is a short setup on the same thread as the others: it waits 150 ms for the focus to settle (a burst of changes ends on the last one), then until no button of that mouse is held, so a key held by a button is not cut and a gesture does not change meaning half way (it stops waiting after 5 s, releasing what is held), and then writes only what differs from what the last setup or switch wrote: the DPI, SmartShift and wheel when they differ, and the controls and thumb wheel whose reporting differs. It does not read the mouse for that, so what a button changed for the moment (a DPI cycle, a SmartShift toggle) is left alone unless the two profiles differ in that field. A save, a reconnect, a failed write and the arrival of the virtual input device make the full setup run again; what failed to be written is never taken as written. On a simulated MX Master 3S a switch between two profiles that differ in the DPI and two controls sends 3 requests, a full setup after a save 26, and one after a reconnect 65. A stop undoes the diversion of every divertable control, whatever profile bound it.
+
+A field that the application's profile manages and the default profile does not (a DPI in the profile only, say) cannot go back to a value the config has. Entering the application reads the mouse's value first and leaving writes it back, as long as `hidrad` has not been restarted since; the thumb wheel's direction is treated the same way. If `hidrad` starts, or the mouse is set up from nothing, while such an application is in front, nothing is known to go back to and the value stays until the user chooses one. A value of a profile that the mouse cannot take is skipped and listed in `errors` as `apps.<app id>.<field>: ...`; the default profile's value is used for that field.
+
 ### Actions
 
 Each binding has a `type`:
@@ -222,6 +246,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 
 - A device that stops answering while it is being set up can use up the 3 s that a stop has, so the diversion is not undone everywhere. The next start of `hidrad` clears it.
 - While a device does not answer (2 s for each request), changes and DPI, SmartShift and host actions for the other devices on the same receiver wait. Keys and scrolling do not.
+- A profile switch waits for every button of the mouse to be up (5 s at most), and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
 - The app cannot remove a device from its list.

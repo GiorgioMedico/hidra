@@ -179,6 +179,11 @@ impl InputState {
         out
     }
 
+    /// Nothing is held and no gesture is under way.
+    pub fn is_idle(&self) -> bool {
+        self.held.is_empty() && self.owner.is_none()
+    }
+
     /// Link down, host switch or shutdown: release held keys, drop any gesture unfired.
     pub fn reset(&mut self, _b: &Bindings) -> Vec<Intent> {
         let out = self
