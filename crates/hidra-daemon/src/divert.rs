@@ -48,11 +48,7 @@ pub fn write(
         if !c.divertable() || c.cid == LEFT_CLICK || c.cid == RIGHT_CLICK {
             continue;
         }
-        let bound = b.buttons.get(&c.cid);
-        let reporting = Reporting {
-            divert: bound.is_some(),
-            raw_xy: bound.is_some_and(wants_raw_xy),
-        };
+        let reporting = reporting(b, c.cid);
         if last.is_some_and(|l| l.controls.get(&c.cid) == Some(&reporting)) {
             done.controls.insert(c.cid, reporting);
             continue;
@@ -61,7 +57,7 @@ pub fn write(
         if r.is_ok() {
             done.controls.insert(c.cid, reporting);
         }
-        note(format!("control {:#06x}", c.cid), r);
+        note(control_name(c.cid), r);
     }
     if caps.thumb_wheel {
         let wanted = b.thumb.is_some();
@@ -74,6 +70,20 @@ pub fn write(
         note("main wheel".into(), clear_wheel_diversion(dev));
     }
     (done, errors)
+}
+
+/// How a failure of a control is named.
+pub fn control_name(cid: u16) -> String {
+    format!("control {cid:#06x}")
+}
+
+/// What the bindings ask of a control.
+pub fn reporting(b: &Bindings, cid: u16) -> Reporting {
+    let bound = b.buttons.get(&cid);
+    Reporting {
+        divert: bound.is_some(),
+        raw_xy: bound.is_some_and(wants_raw_xy),
+    }
 }
 
 /// Diverts nothing: `write` with no bindings and no thumb wheel config.

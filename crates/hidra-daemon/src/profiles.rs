@@ -9,7 +9,7 @@ use crate::input::Bindings;
 use crate::validate::{Caps, sanitize};
 use crate::worker::lock;
 use hidpp::device::Device;
-use hidpp::features::dpi;
+use hidpp::features::{dpi, thumb};
 use hidra_config::{APPS_MAX, DeviceConfig, Settings, check_app};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -27,10 +27,14 @@ pub struct Written {
     /// DPI, SmartShift and wheel; `thumbwheel` is the one the thumb wheel got.
     pub settings: Settings,
     pub diverted: Diverted,
-    /// What refused its write for good (not a timeout) the last time: a switch does not count
-    /// it as a failure again.
-    pub refused: BTreeSet<String>,
 }
+
+const DPI: &str = "dpi";
+const SMARTSHIFT: &str = "smartshift";
+const WHEEL: &str = "wheel";
+const THUMBWHEEL: &str = "thumbwheel";
+/// How the failure of a thumb wheel write is named.
+pub const THUMB_WHAT: &str = "thumb wheel";
 
 /// What a field of the mouse was before the first profile that the default one does not manage
 /// wrote it, to put it back when that profile is left. Kept while the worker lives; nothing is
@@ -41,6 +45,50 @@ pub struct Baseline {
     pub smartshift: Option<hidra_config::SmartShiftCfg>,
     pub wheel: Option<hidra_config::WheelCfg>,
     pub thumb_inverted: Option<bool>,
+    /// The fields `hidrad` wrote from a profile that the default one does not manage and has not
+    /// put back: what is on the mouse for them is `hidrad`'s, not a value to go back to, with or
+    /// without a baseline. It survives `Written`, which a reconnect clears.
+    unrestored: BTreeSet<&'static str>,
+    /// What refused its write for good (not a timeout), as `refusal_key` names it: a switch does
+    /// not count it as a failure again. A name goes when the same write succeeds.
+    pub refused: BTreeSet<String>,
+}
+
+impl Baseline {
+    /// The default profile manages a field now: there is always a value to go back to.
+    pub fn forget_managed(&mut self, default: &Settings) {
+        let mut forget = |managed: bool, name| managed.then(|| self.unrestored.remove(name));
+        forget(default.dpi.is_some(), DPI);
+        forget(default.smartshift.is_some(), SMARTSHIFT);
+        forget(default.wheel.is_some(), WHEEL);
+        forget(default.thumbwheel.is_some(), THUMBWHEEL);
+        let keep = |managed: bool| !managed;
+        self.dpi = self.dpi.filter(|_| keep(default.dpi.is_some()));
+        self.smartshift = self
+            .smartshift
+            .take()
+            .filter(|_| keep(default.smartshift.is_some()));
+        self.wheel = self.wheel.take().filter(|_| keep(default.wheel.is_some()));
+        self.thumb_inverted = self
+            .thumb_inverted
+            .filter(|_| keep(default.thumbwheel.is_some()));
+    }
+
+    /// A setup wrote `written` for `wanted`: what only a profile manages is `hidrad`'s now.
+    pub fn note_written(&mut self, default: &Settings, written: &Settings) {
+        let mut note = |name, own: bool, done: bool| {
+            if done && !own {
+                self.unrestored.insert(name);
+            }
+        };
+        note(DPI, default.dpi.is_some(), written.dpi.is_some());
+        note(
+            SMARTSHIFT,
+            default.smartshift.is_some(),
+            written.smartshift.is_some(),
+        );
+        note(WHEEL, default.wheel.is_some(), written.wheel.is_some());
+    }
 }
 
 /// The settings of a device for the application in front, each profile with what its device
@@ -89,6 +137,7 @@ impl<T: Clone + PartialEq> Field<'_, T> {
     fn switch(
         self,
         baseline: &mut Option<T>,
+        unrestored: &mut BTreeSet<&'static str>,
         errors: &mut Vec<(String, hidpp::Error)>,
         read: impl FnOnce() -> hidpp::Result<Option<T>>,
         write: impl FnOnce(&T) -> hidpp::Result<()>,
@@ -98,7 +147,7 @@ impl<T: Clone + PartialEq> Field<'_, T> {
             Some(v) if self.last.as_ref() == Some(v) => return self.last.clone(),
             Some(v) => {
                 // Not a value `hidrad` wrote: that one is no baseline.
-                if !self.own && baseline.is_none() && self.last.is_none() {
+                if !self.own && baseline.is_none() && !unrestored.contains(self.name) {
                     match read() {
                         Ok(value) => *baseline = value,
                         Err(e) => {
@@ -113,6 +162,7 @@ impl<T: Clone + PartialEq> Field<'_, T> {
                 // The profile's value was the one the mouse had: nothing to write.
                 Some(back) if self.last.as_ref() == Some(&back) => {
                     *baseline = None;
+                    unrestored.remove(self.name);
                     return None;
                 }
                 Some(back) => (back, true),
@@ -124,9 +174,15 @@ impl<T: Clone + PartialEq> Field<'_, T> {
             // It is forgotten only now: a write that failed leaves it to the next try.
             Ok(()) if restoring => {
                 *baseline = None;
+                unrestored.remove(self.name);
                 None
             }
-            Ok(()) => Some(value),
+            Ok(()) => {
+                if !self.own {
+                    unrestored.insert(self.name);
+                }
+                Some(value)
+            }
             Err(e) => {
                 note(e);
                 None
@@ -146,6 +202,7 @@ pub fn switch(
     base: &mut Baseline,
 ) -> (Written, Vec<(String, hidpp::Error)>) {
     let (own, wanted) = (&to.default, &to.effective);
+    base.forget_managed(own);
     let mut errors = Vec::new();
     let mut settings = Settings {
         dpi: Field {
@@ -156,6 +213,7 @@ pub fn switch(
         }
         .switch(
             &mut base.dpi,
+            &mut base.unrestored,
             &mut errors,
             || read_dpi(dev),
             |v| dpi::set(dev, *v),
@@ -168,6 +226,7 @@ pub fn switch(
         }
         .switch(
             &mut base.smartshift,
+            &mut base.unrestored,
             &mut errors,
             || read_smartshift(dev),
             |v| apply_smartshift(dev, v),
@@ -180,6 +239,7 @@ pub fn switch(
         }
         .switch(
             &mut base.wheel,
+            &mut base.unrestored,
             &mut errors,
             || read_wheel(dev),
             |v| apply_wheel(dev, v),
@@ -189,17 +249,20 @@ pub fn switch(
     let inverted = thumb_inverted(last, to, base);
     let (diverted, failed) = divert::write(dev, caps, bindings, inverted, Some(&last.diverted));
     errors.extend(failed);
-    thumb_restored(base, to.effective.thumbwheel.is_some(), &diverted);
+    thumb_restored(
+        base,
+        own.thumbwheel.is_some(),
+        wanted.thumbwheel.is_some(),
+        &diverted,
+    );
     settings.thumbwheel = wanted
         .thumbwheel
         .clone()
         .filter(|_| diverted.thumb.is_some());
-    let written = Written {
-        settings,
-        diverted,
-        refused: BTreeSet::new(),
-    };
-    (written, errors)
+    let new = errors.iter().filter(|(_, e)| !is_transient(e));
+    let new: Vec<String> = new.map(|(w, _)| refusal_key(w, caps, bindings)).collect();
+    note_refusals(base, (&settings, &diverted), new);
+    (Written { settings, diverted }, errors)
 }
 
 /// The direction the thumb wheel gets: the profile's, or, when no profile manages it, the one
@@ -207,7 +270,8 @@ pub fn switch(
 fn thumb_inverted(last: &Written, to: &Clean, base: &mut Baseline) -> Option<bool> {
     match &to.effective.thumbwheel {
         Some(cfg) => {
-            let untouched = to.default.thumbwheel.is_none() && last.settings.thumbwheel.is_none();
+            let untouched =
+                to.default.thumbwheel.is_none() && !base.unrestored.contains(THUMBWHEEL);
             if untouched && base.thumb_inverted.is_none() {
                 base.thumb_inverted = last.diverted.thumb.map(|(_, inverted)| inverted);
             }
@@ -217,11 +281,121 @@ fn thumb_inverted(last: &Written, to: &Clean, base: &mut Baseline) -> Option<boo
     }
 }
 
-/// The direction the thumb wheel had is forgotten once it is back on the wheel.
-pub fn thumb_restored(base: &mut Baseline, managed: bool, diverted: &Diverted) {
-    if !managed && diverted.thumb.map(|(_, inverted)| inverted) == base.thumb_inverted {
+/// After a write of the thumb wheel: a direction a profile set is `hidrad`'s until it is back
+/// to the one the wheel had, which is forgotten then.
+pub fn thumb_restored(base: &mut Baseline, own: bool, managed: bool, diverted: &Diverted) {
+    let Some((_, inverted)) = diverted.thumb else {
+        return;
+    };
+    if managed && !own {
+        base.unrestored.insert(THUMBWHEEL);
+    } else if !managed && base.thumb_inverted == Some(inverted) {
         base.thumb_inverted = None;
+        base.unrestored.remove(THUMBWHEEL);
     }
+}
+
+/// Before a full setup writes a field that only a profile manages: with no baseline and none
+/// of `hidrad`'s own value on the mouse, what the mouse has is read, to be put back. A field
+/// that cannot be read is taken out of `writes` and returned with its error: not written now.
+pub fn capture(
+    dev: &Device,
+    to: &Clean,
+    base: &mut Baseline,
+    writes: &mut Settings,
+) -> Vec<(String, hidpp::Error)> {
+    let mut errors = Vec::new();
+    let (own, wanted) = (&to.default, &to.effective);
+    let unrestored = &mut base.unrestored;
+    let mut field =
+        |name: &'static str, needed: bool, read: &mut dyn FnMut() -> hidpp::Result<()>| {
+            if needed
+                && !unrestored.contains(name)
+                && let Err(e) = read()
+            {
+                errors.push((name.to_string(), e));
+                return false;
+            }
+            true
+        };
+    let ok = field(
+        DPI,
+        wanted.dpi.is_some() && own.dpi.is_none() && base.dpi.is_none(),
+        &mut || read_dpi(dev).map(|v| base.dpi = v),
+    );
+    writes.dpi = writes.dpi.filter(|_| ok);
+    let ok = field(
+        SMARTSHIFT,
+        wanted.smartshift.is_some() && own.smartshift.is_none() && base.smartshift.is_none(),
+        &mut || read_smartshift(dev).map(|v| base.smartshift = v),
+    );
+    writes.smartshift = writes.smartshift.take().filter(|_| ok);
+    let ok = field(
+        WHEEL,
+        wanted.wheel.is_some() && own.wheel.is_none() && base.wheel.is_none(),
+        &mut || read_wheel(dev).map(|v| base.wheel = v),
+    );
+    writes.wheel = writes.wheel.take().filter(|_| ok);
+    errors
+}
+
+/// `capture` for the direction of the thumb wheel; `Err` when it could not be read.
+pub fn capture_thumb(
+    dev: &Device,
+    caps: &Caps,
+    (default, effective): (&Settings, &Settings),
+    base: &mut Baseline,
+) -> hidpp::Result<()> {
+    let needed = caps.thumb_wheel
+        && effective.thumbwheel.is_some()
+        && default.thumbwheel.is_none()
+        && base.thumb_inverted.is_none()
+        && !base.unrestored.contains(THUMBWHEEL);
+    if needed {
+        base.thumb_inverted = Some(thumb::status(dev)?.inverted);
+    }
+    Ok(())
+}
+
+/// A write that did not get an answer in time: another attempt may do better.
+pub(crate) fn is_transient(e: &hidpp::Error) -> bool {
+    matches!(e, hidpp::Error::Timeout | hidpp::Error::Io(_))
+}
+
+/// What refused is named by what was written: a control that refuses to divert may well undivert.
+pub(crate) fn refusal_key(what: &str, caps: &Caps, b: &Bindings) -> String {
+    let control = caps
+        .controls
+        .iter()
+        .find(|c| divert::control_name(c.cid) == what);
+    match control {
+        Some(c) => format!("{what} {:?}", divert::reporting(b, c.cid)),
+        None => what.to_string(),
+    }
+}
+
+/// Notes what refused for good (`new`, as `refusal_key` names it) and forgets what has been
+/// written since.
+pub fn note_refusals(
+    base: &mut Baseline,
+    done: (&Settings, &Diverted),
+    new: impl IntoIterator<Item = String>,
+) {
+    let (settings, diverted) = done;
+    for (cid, r) in &diverted.controls {
+        base.refused
+            .remove(&format!("{} {r:?}", divert::control_name(*cid)));
+    }
+    let written = [
+        (DPI, settings.dpi.is_some()),
+        (SMARTSHIFT, settings.smartshift.is_some()),
+        (WHEEL, settings.wheel.is_some()),
+        (THUMB_WHAT, diverted.thumb.is_some()),
+    ];
+    for (name, _) in written.iter().filter(|(_, ok)| *ok) {
+        base.refused.remove(*name);
+    }
+    base.refused.extend(new);
 }
 
 /// A full setup puts back what the settings leave unmanaged and a profile changed before: the
@@ -240,19 +414,22 @@ pub fn restore(
         ok
     };
     if let (None, Some(v)) = (&wanted.dpi, base.dpi)
-        && put("dpi", dpi::set(dev, v))
+        && put(DPI, dpi::set(dev, v))
     {
         base.dpi = None;
+        base.unrestored.remove(DPI);
     }
     if let (None, Some(v)) = (&wanted.smartshift, &base.smartshift)
-        && put("smartshift", apply_smartshift(dev, v))
+        && put(SMARTSHIFT, apply_smartshift(dev, v))
     {
         base.smartshift = None;
+        base.unrestored.remove(SMARTSHIFT);
     }
     if let (None, Some(v)) = (&wanted.wheel, &base.wheel)
-        && put("wheel", apply_wheel(dev, v))
+        && put(WHEEL, apply_wheel(dev, v))
     {
         base.wheel = None;
+        base.unrestored.remove(WHEEL);
     }
     errors
 }
@@ -825,13 +1002,13 @@ mod tests {
         let leaving = thumb_inverted(&on_mouse(true), &app_with_thumb(None), &mut base);
         assert_eq!(leaving, Some(false));
         let failed = Diverted::default();
-        thumb_restored(&mut base, false, &failed);
+        thumb_restored(&mut base, false, false, &failed);
         assert_eq!(base.thumb_inverted, Some(false), "the write failed");
         let done = Diverted {
             thumb: Some((false, false)),
             ..Diverted::default()
         };
-        thumb_restored(&mut base, false, &done);
+        thumb_restored(&mut base, false, false, &done);
         assert_eq!(base.thumb_inverted, None);
     }
 
@@ -843,7 +1020,7 @@ mod tests {
         // Leaving: nothing to write, and the baseline is gone for the next app to read again.
         let back = thumb_inverted(&on_mouse(false), &app_with_thumb(None), &mut base);
         assert_eq!(back, Some(false));
-        thumb_restored(&mut base, false, &on_mouse(false).diverted);
+        thumb_restored(&mut base, false, false, &on_mouse(false).diverted);
         assert_eq!(base.thumb_inverted, None);
         thumb_inverted(&on_mouse(false), &app_with_thumb(Some(true)), &mut base);
         assert_eq!(base.thumb_inverted, Some(false));
@@ -855,7 +1032,53 @@ mod tests {
             thumb_inverted: Some(true),
             ..Baseline::default()
         };
-        thumb_restored(&mut base, true, &on_mouse(true).diverted);
+        thumb_restored(&mut base, true, true, &on_mouse(true).diverted);
         assert_eq!(base.thumb_inverted, Some(true));
+    }
+
+    #[test]
+    fn a_baseline_goes_when_the_default_starts_to_manage_the_field() {
+        let mut base = Baseline {
+            dpi: Some(1500),
+            smartshift: Some(SmartShiftCfg {
+                enabled: true,
+                threshold: 10,
+            }),
+            thumb_inverted: Some(true),
+            ..Baseline::default()
+        };
+        base.unrestored.extend([DPI, SMARTSHIFT, THUMBWHEEL]);
+        let default = Settings {
+            dpi: Some(1000),
+            thumbwheel: Some(thumb(false)),
+            ..Settings::default()
+        };
+        base.forget_managed(&default);
+        assert_eq!((base.dpi, base.thumb_inverted), (None, None));
+        assert!(
+            base.smartshift.is_some(),
+            "the default leaves it to the apps"
+        );
+        assert_eq!(base.unrestored, BTreeSet::from([SMARTSHIFT]));
+    }
+
+    #[test]
+    fn what_a_profile_wrote_is_no_value_to_go_back_to() {
+        let mut base = Baseline::default();
+        let written = Settings {
+            dpi: Some(800),
+            smartshift: Some(SmartShiftCfg {
+                enabled: true,
+                threshold: 10,
+            }),
+            ..Settings::default()
+        };
+        // The default manages the SmartShift: only the DPI is the profile's.
+        let default = Settings {
+            smartshift: written.smartshift.clone(),
+            ..Settings::default()
+        };
+        base.note_written(&default, &written);
+        assert_eq!(base.unrestored, BTreeSet::from([DPI]));
     }
 }

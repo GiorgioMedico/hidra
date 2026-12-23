@@ -86,7 +86,7 @@ struct Wanted {
 struct Progress {
     complete: bool,
     errors: Vec<String>,
-    /// What refused its write for good.
+    /// What refused its write for good, by `profiles::refusal_key`.
     refused: BTreeSet<String>,
 }
 
@@ -96,9 +96,6 @@ impl Progress {
         eprintln!("hidrad: {id}: cannot apply {what}: {e}");
         self.errors.push(format!("{what}: {e}"));
         self.complete &= !retry;
-        if !is_transient(e) {
-            self.refused.insert(what.to_string());
-        }
     }
 }
 
@@ -150,7 +147,26 @@ impl Setup {
             _ => Bindings::none(),
         };
         let thumb_cfg = clean.as_ref().and_then(|c| c.thumbwheel.as_ref());
-        let inverted = thumb_cfg.map(|t| t.inverted).or(baseline.thumb_inverted);
+        // A direction that cannot be read first is not written now: a retry follows.
+        let direction = match (&clean, &wanted.default) {
+            (Some(effective), Some(default)) => {
+                let both = (default, effective);
+                profiles::capture_thumb(&dev, &caps, both, &mut baseline)
+            }
+            _ => Ok(()),
+        };
+        let inverted = match &direction {
+            Ok(()) => thumb_cfg.map(|t| t.inverted).or(baseline.thumb_inverted),
+            Err(_) => None,
+        };
+        if let Err(e) = &direction {
+            progress.failed(
+                &id,
+                profiles::THUMB_WHAT,
+                e,
+                !matches!(e, hidpp::Error::Unsupported(_)),
+            );
+        }
         let threshold = clean
             .as_ref()
             .and_then(|c| c.smartshift.as_ref())
@@ -161,16 +177,22 @@ impl Setup {
         let _ = self.tx.send(WorkerMsg::Bind(Box::new(known)));
         let (diverted, failures) = divert::write(&dev, &caps, &bindings, inverted, None);
         for (what, e) in failures {
-            progress.failed(&id, &what, &e, is_transient(&e));
+            if !profiles::is_transient(&e) {
+                progress
+                    .refused
+                    .insert(profiles::refusal_key(&what, &caps, &bindings));
+            }
+            progress.failed(&id, &what, &e, profiles::is_transient(&e));
         }
         settings.thumbwheel = thumb_cfg.cloned().filter(|_| diverted.thumb.is_some());
-        profiles::thumb_restored(&mut baseline, thumb_cfg.is_some(), &diverted);
+        let own_thumb = wanted
+            .default
+            .as_ref()
+            .is_some_and(|d| d.thumbwheel.is_some());
+        profiles::thumb_restored(&mut baseline, own_thumb, thumb_cfg.is_some(), &diverted);
+        profiles::note_refusals(&mut baseline, (&settings, &diverted), progress.refused);
         out.baseline = Some(baseline);
-        out.written = Some(Written {
-            settings,
-            diverted,
-            refused: progress.refused,
-        });
+        out.written = Some(Written { settings, diverted });
         let live = Live {
             name,
             online: true,
@@ -224,19 +246,17 @@ impl Setup {
         );
         let _ = self.tx.send(WorkerMsg::Bind(Box::new(known)));
         let mut baseline = from.baseline;
+        let refused = baseline.refused.clone();
         let (dev, caps, last) = (&from.dev, &from.caps, &from.written);
         let (written, failures) =
             profiles::switch(dev, caps, last, &clean, &bindings, &mut baseline);
-        let mut written = written;
         let mut complete = true;
         for (what, e) in failures {
             eprintln!("hidrad: {id}: cannot switch {what}: {e}");
-            // What the full setup found refusing for good is no reason for another one.
-            let known = !is_transient(&e) && last.refused.contains(&what);
+            // What refused for good before is no reason for a full setup.
+            let key = profiles::refusal_key(&what, caps, &bindings);
+            let known = !profiles::is_transient(&e) && refused.contains(&key);
             complete &= known || matches!(e, hidpp::Error::Unsupported(_));
-            if !is_transient(&e) {
-                written.refused.insert(what);
-            }
         }
         out.written = Some(written);
         out.baseline = Some(baseline);
@@ -326,11 +346,6 @@ fn cleaned(wanted: &Wanted, caps: &Caps) -> Option<profiles::Clean> {
     Some(profiles::clean(default, app, caps))
 }
 
-/// A write that did not get an answer in time: another attempt may do better.
-fn is_transient(e: &hidpp::Error) -> bool {
-    matches!(e, hidpp::Error::Timeout | hidpp::Error::Io(_))
-}
-
 /// Applies the sanitized settings of a known device, or snapshots a new one. Returns
 /// the clean settings (known device) or the snapshot (new device), and what was written.
 fn settings_phase(
@@ -344,16 +359,23 @@ fn settings_phase(
     let Some(clean) = cleaned(wanted, caps) else {
         return Ok((None, Settings::default(), Some(snapshot(dev)?)));
     };
-    for msg in clean.skipped {
+    for msg in &clean.skipped {
         eprintln!("hidrad: {id}: skipped {msg}");
-        progress.errors.push(msg);
+        progress.errors.push(msg.clone());
     }
-    let (written, errors) = apply(dev, &clean.effective);
+    baseline.forget_managed(&clean.default);
+    let mut writes = clean.effective.clone();
+    let unread = profiles::capture(dev, &clean, baseline, &mut writes);
+    let (written, errors) = apply(dev, &writes);
+    baseline.note_written(&clean.default, &written);
     let errors = errors.into_iter().map(|(field, e)| (field.to_string(), e));
     let restored = profiles::restore(dev, &clean.effective, baseline);
-    for (field, e) in errors.chain(restored) {
+    for (field, e) in unread.into_iter().chain(errors).chain(restored) {
         // A feature the device lacks will not appear on a retry.
         let retry = !matches!(e, hidpp::Error::Unsupported(_));
+        if !profiles::is_transient(&e) {
+            progress.refused.insert(field.clone());
+        }
         progress.failed(id, &field, &e, retry);
     }
     Ok((Some(clean.effective), written, None))

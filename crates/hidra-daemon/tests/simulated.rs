@@ -48,6 +48,7 @@ type Hook = Box<dyn FnOnce() + Send>;
 const TERM: &str = "term.desktop";
 const TERM2: &str = "term2.desktop";
 const SAME: &str = "same.desktop";
+const THUMB: &str = "thumb.desktop";
 const PAN: &str = "pan.desktop";
 const BAD: &str = "bad.desktop";
 const APPS: &str = r#"
@@ -70,6 +71,12 @@ type = "keys"
 keys = ["KEY_LEFTCTRL", "KEY_C"]
 [devices.12345678.apps."term2.desktop".settings.buttons."0x0053"]
 type = "default"
+
+[devices.12345678.apps."thumb.desktop"]
+name = "Thumb"
+[devices.12345678.apps."thumb.desktop".settings.thumbwheel]
+inverted = true
+interval = 2
 
 [devices.12345678.apps."same.desktop"]
 name = "Same"
@@ -102,6 +109,7 @@ struct Mouse {
     diverted: BTreeSet<u16>,
     dpi: Option<u16>,
     thumb: bool,
+    thumb_inverted: bool,
     pressed: BTreeSet<u16>,
     requests: usize,
     /// What was written to it, as sent: DPI, SmartShift, main wheel, controls and thumb wheel.
@@ -114,6 +122,8 @@ struct Mouse {
     fail_control: Option<u16>,
     /// Every write to this control ends in an error.
     refuse_control: Option<u16>,
+    /// Every write that diverts this control ends in an error; undiverting it works.
+    refuse_divert: Option<u16>,
     /// Called once, when that many requests have come, before the answer.
     hook: Option<(usize, Hook)>,
 }
@@ -195,7 +205,9 @@ impl Mouse {
         let control = u16::from_be_bytes([request[4], request[5]]);
         let control_write = what == SET_CONTROL;
         let failing = control_write && self.fail_control == Some(control);
-        let refusing = control_write && self.refuse_control == Some(control);
+        let refusing = control_write
+            && (self.refuse_control == Some(control)
+                || (self.refuse_divert == Some(control) && request[6] & DIVERT != 0));
         if std::mem::take(&mut self.fail)
             || refusing
             || (failing && self.fail_control.take().is_some())
@@ -220,9 +232,17 @@ impl Mouse {
             request.to_vec()
         } else if what == SET_THUMB {
             self.thumb = request[4] == 1;
+            self.thumb_inverted = request[5] == 1;
             request.to_vec()
         } else if what == GET_THUMB {
-            long(&[0x11, 1, 0x10, 0x1B, u8::from(self.thumb)])
+            long(&[
+                0x11,
+                1,
+                0x10,
+                0x1B,
+                u8::from(self.thumb),
+                u8::from(self.thumb_inverted),
+            ])
         } else if CONFIRMED.contains(&what) {
             request.to_vec()
         } else {
@@ -382,6 +402,7 @@ fn rig(
         diverted: BTreeSet::new(),
         dpi: None,
         thumb: false,
+        thumb_inverted: false,
         pressed: BTreeSet::new(),
         requests: 0,
         writes: Vec::new(),
@@ -389,6 +410,7 @@ fn rig(
         fail: false,
         fail_control: None,
         refuse_control: None,
+        refuse_divert: None,
         hook: None,
     })));
     let (s, st) = (sim.clone(), state.clone());
@@ -1410,16 +1432,47 @@ fn a_control_that_refuses_does_not_cost_a_setup() {
     rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
     rig.wait("the setup", |r| r.sim.mouse().dpi() == Some(1100));
     quiet(&rig);
-    for app in [Some(TERM), None, Some(TERM)] {
+    // Each way of writing it is found out once, by a full setup.
+    for app in [Some(TERM), None] {
         in_front(&rig, app);
-        rig.wait("the switch", |r| {
-            r.sim.mouse().dpi() == Some(app.map_or(1100, |_| 800))
-        });
+        thread::sleep(SETTLE_AND_MORE + PAST_DELAYS);
         quiet(&rig);
+    }
+    no_setup_follows(&rig, [Some(TERM), None, Some(TERM)], 1100);
+    rig.unplug();
+}
+
+/// Each switch in `apps` ends with the DPI the app has (`other` for none), and no full setup
+/// follows it.
+fn no_setup_follows<const N: usize>(rig: &Rig, apps: [Option<&str>; N], other: u16) {
+    for app in apps {
+        in_front(rig, app);
+        rig.wait("the switch", |r| {
+            r.sim.mouse().dpi() == Some(app.map_or(other, |_| 800))
+        });
+        quiet(rig);
         let made = rig.requests();
         thread::sleep(PAST_DELAYS);
         assert_eq!(rig.requests(), made, "a setup followed the switch");
     }
+}
+
+/// A control that refuses only to be diverted costs one full setup, not one at each entry to
+/// the app that binds it.
+#[test]
+fn a_control_that_refuses_to_divert_costs_one_setup() {
+    let rig = ready("refusing_divert");
+    rig.sim.mouse().refuse_divert = Some(0x53);
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("the setup", |r| r.sim.mouse().dpi() == Some(1100));
+    quiet(&rig);
+    // The terminal undiverts 0x53, which works; leaving it diverts 0x53 again, which does not.
+    for app in [Some(TERM), None] {
+        in_front(&rig, app);
+        thread::sleep(SETTLE_AND_MORE + PAST_DELAYS);
+        quiet(&rig);
+    }
+    no_setup_follows(&rig, [Some(TERM), None, Some(TERM), None], 1100);
     rig.unplug();
 }
 
@@ -1443,5 +1496,61 @@ fn a_key_pressed_as_a_switch_starts_is_not_left_down() {
     rig.sim.mouse().press(0x53, false);
     quiet(&rig);
     assert_eq!(rig.keys.down(), BTreeSet::new());
+    rig.unplug();
+}
+
+/// The app comes to the front while the mouse is offline, and the full setup that follows writes
+/// its value: it read what the mouse had first, so leaving the app puts that back.
+#[test]
+fn an_app_entered_while_offline_goes_back() {
+    let rig = ready_without_default_dpi("baseline_entered_offline");
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    in_front(&rig, Some(TERM));
+    rig.sim.mouse().set_link(true);
+    rig.wait("the app's DPI", |r| r.sim.mouse().dpi() == Some(800));
+    quiet(&rig);
+    in_front(&rig, None);
+    rig.wait("the DPI is back", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
+
+/// The read of the baseline fails at a switch; the full setup that follows reads it again before
+/// it writes the app's value.
+#[test]
+fn a_baseline_that_could_not_be_read_is_read_by_the_next_setup() {
+    let rig = ready_without_default_dpi("baseline_read_failed");
+    let sim = rig.sim.clone();
+    // The first request of the switch is the read of the DPI.
+    at_request(&rig, 1, move || sim.mouse().fail = true);
+    in_front(&rig, Some(TERM));
+    rig.wait("the failure", |r| r.hook_was_called());
+    rig.wait("the app's DPI", |r| r.sim.mouse().dpi() == Some(800));
+    quiet(&rig);
+    in_front(&rig, None);
+    rig.wait("the DPI is back", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
+
+/// The same for the direction of the thumb wheel, which only an app manages.
+#[test]
+fn a_thumb_direction_entered_by_a_setup_goes_back() {
+    let rig = start("baseline_thumb", usize::MAX, |_, _| {});
+    rig.wait("first setup", |r| r.online() && r.as_configured());
+    quiet(&rig);
+    let mut config = rig.state.lock().unwrap().config.clone();
+    config.devices.get_mut(ID).unwrap().default.thumbwheel = None;
+    rig.state.lock().unwrap().config = config;
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("setup", |r| r.sim.mouse().dpi() == Some(1100));
+    quiet(&rig);
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    in_front(&rig, Some(THUMB));
+    rig.sim.mouse().set_link(true);
+    rig.wait("inverted", |r| r.sim.mouse().thumb_inverted);
+    quiet(&rig);
+    in_front(&rig, None);
+    rig.wait("back", |r| !r.sim.mouse().thumb_inverted);
     rig.unplug();
 }
