@@ -137,14 +137,21 @@ impl AppsBar {
         &self.root
     }
 
-    /// Shows the profiles `apps` and marks `chosen` (`None`: "All apps").
-    pub fn set(self: &Rc<Self>, apps: &BTreeMap<String, AppProfile>, chosen: Option<&str>) {
+    /// Shows the profiles `apps` and marks `chosen` (`None`: "All apps"). `editable`: the device
+    /// takes settings now, so a profile can be removed (an undo would be refused otherwise).
+    pub fn set(
+        self: &Rc<Self>,
+        apps: &BTreeMap<String, AppProfile>,
+        chosen: Option<&str>,
+        editable: bool,
+    ) {
         let list = entries(apps);
         if *self.built.borrow() != list {
             self.rebuild(&list);
         }
         *self.chosen.borrow_mut() = chosen.map(str::to_string);
         self.remove.set_visible(chosen.is_some());
+        self.remove.set_sensitive(editable);
         let at = chosen.and_then(|c| list.iter().position(|e| e.id == c));
         self.updating.set(true);
         let toggles = self.toggles.borrow();
@@ -174,8 +181,16 @@ impl AppsBar {
             group.get_or_insert_with(|| toggle.clone());
             let bar = Rc::downgrade(self);
             toggle.connect_toggled(move |t| {
-                if let Some(bar) = bar.upgrade().filter(|b| t.is_active() && !b.updating.get()) {
+                let Some(bar) = bar.upgrade().filter(|b| !b.updating.get()) else {
+                    return;
+                };
+                if t.is_active() {
                     (bar.callbacks.on_choose)(id.clone());
+                } else if bar.toggles.borrow().len() == 1 {
+                    // A group of one lets its button be switched off: it stays chosen.
+                    bar.updating.set(true);
+                    t.set_active(true);
+                    bar.updating.set(false);
                 }
             });
             self.chips.append(&toggle);

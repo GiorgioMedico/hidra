@@ -255,7 +255,7 @@ impl ButtonsPage {
             tr("Restore defaults")
         });
         let anything_to_reset = match (&*raw, &*app) {
-            (Some(raw), Some(app)) => can_reset(raw, app, &BUTTONS_PAGE),
+            (Some(raw), Some(app)) => !read_only(view) && can_reset(raw, app, &BUTTONS_PAGE),
             _ => !resettable_keys(view, &rows).is_empty(),
         };
         self.reset.set_sensitive(anything_to_reset);
@@ -417,7 +417,17 @@ impl ButtonsPage {
         Some((raw.id.clone(), edit))
     }
 
+    /// The device and profile the page is for now.
+    fn asking(&self) -> Option<Asked> {
+        let id = self.view.borrow().as_ref()?.id.clone();
+        Some(Asked {
+            id,
+            app: self.app.borrow().clone(),
+        })
+    }
+
     fn confirm_reset(self: &Rc<Self>) {
+        let Some(asked) = self.asking() else { return };
         if self.reset_edit().is_none() {
             return;
         }
@@ -451,14 +461,28 @@ impl ButtonsPage {
             if dialog.choose_future(Some(&parent)).await != "reset" {
                 return;
             }
-            // Worked out again: the dialog took time, and the view may have changed.
+            // Worked out again: the dialog took time, and the view may have changed. If the
+            // device or the profile did, the answer was for something else: nothing is sent.
             if let Some(page) = page.upgrade()
+                && still_asked(&asked, page.asking())
                 && let Some((id, edit)) = page.reset_edit()
             {
                 (page.callbacks.on_reset)(id, edit);
             }
         });
     }
+}
+
+/// What a question was asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    id: String,
+    app: Option<String>,
+}
+
+/// Whether the answer to a question asked about `asked` still applies to `now`.
+fn still_asked(asked: &Asked, now: Option<Asked>) -> bool {
+    now.as_ref() == Some(asked)
 }
 
 /// Battery and the like change often and do not concern this page.
@@ -484,4 +508,31 @@ pub fn descriptor_for(model: &str) -> Option<Rc<Descriptor>> {
             .or_insert_with(|| find_descriptor(model).map(Rc::new))
             .clone()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(id: &str, app: Option<&str>) -> Asked {
+        Asked {
+            id: id.into(),
+            app: app.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_answer_applies_only_to_the_device_and_profile_it_was_asked_about() {
+        let q = asked("A", Some("t.desktop"));
+        assert!(still_asked(&q, Some(asked("A", Some("t.desktop")))));
+        // Another profile, All apps, another device, nothing open: do nothing.
+        assert!(!still_asked(&q, Some(asked("A", Some("f.desktop")))));
+        assert!(!still_asked(&q, Some(asked("A", None))));
+        assert!(!still_asked(&q, Some(asked("B", Some("t.desktop")))));
+        assert!(!still_asked(&q, None));
+        assert!(!still_asked(
+            &asked("A", None),
+            Some(asked("A", Some("t.desktop")))
+        ));
+    }
 }

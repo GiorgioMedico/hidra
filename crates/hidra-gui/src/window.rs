@@ -256,8 +256,9 @@ impl Ui {
                 .filter(|ui| *page == ui.device.page && !reopened(ui))
             {
                 ui.selected.take();
+                // Sends what the pages still have waiting, for the profile it was made for.
+                ui.settle_pending();
                 ui.forget_profile();
-                ui.panel.close(true);
                 ui.buttons.clear_selection();
                 ui.device.pages.set_visible_child_name("keys");
             }
@@ -356,7 +357,7 @@ impl Ui {
         let app = self.profile.borrow().clone();
         self.panel.follow(&d.id);
         self.device.show(&d);
-        self.apps_bar.set(&d.apps, app.as_deref());
+        self.apps_bar.set(&d.apps, app.as_deref(), !read_only(&d));
         self.buttons.set_device(Some(&d), app.as_deref());
         self.pointer.set_device(Some(&d), app.as_deref());
         self.battery_page.set_device(Some(&d));
@@ -369,7 +370,7 @@ impl Ui {
             return;
         }
         if self.selected.replace(Some(id.to_string())).as_deref() != Some(id) {
-            self.panel.close(true);
+            self.settle_pending();
             self.forget_profile();
         }
         self.render_device();

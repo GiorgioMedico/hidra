@@ -113,6 +113,9 @@ pub struct Scope {
     panel: Weak<Panel>,
     pub device: Rc<str>,
     pub label: Rc<str>,
+    /// The profile the pages were opened for. Kept here, not asked of the panel: a page's
+    /// edit that is sent later (a debounce, when the panel closes) is still for this one.
+    app: Option<String>,
 }
 
 impl Panel {
@@ -175,6 +178,7 @@ impl Panel {
             panel: Rc::downgrade(self),
             device: view.id.as_str().into(),
             label: label.into(),
+            app: self.app(),
         }
     }
 
@@ -218,6 +222,7 @@ impl Panel {
                 panel: Rc::downgrade(self),
                 device: device.as_str().into(),
                 label: label.into(),
+                app: self.app(),
             };
             thumb::push_side(&scope, view, side);
         }
@@ -259,8 +264,8 @@ impl Panel {
     /// does at its turn, from the daemon's view then, and what the default profile has for it
     /// (`None`: nothing to send). Only what the user chose, and the profile it is for, are
     /// fixed when they click; an undo goes back to that profile.
-    fn commit(&self, id: &str, label: &str, ctl: Control, make: Make) {
-        let (host, device, app) = (self.host.clone(), id.to_string(), self.app());
+    fn commit(&self, id: &str, app: Option<String>, label: &str, ctl: Control, make: Make) {
+        let (host, device) = (self.host.clone(), id.to_string());
         let label = ctl.toast_label(label);
         let edit: Edit = Box::new(move |raw| {
             let view = view_for(raw, app.as_deref())?;
@@ -296,21 +301,21 @@ impl Scope {
     pub fn view(&self) -> Option<DeviceView> {
         let panel = self.panel()?;
         let raw = (panel.host.view)(&self.device)?;
-        match panel.app() {
-            Some(app) => project(&raw, &app),
+        match &self.app {
+            Some(app) => project(&raw, app),
             None => Some(raw),
         }
     }
 
     /// True when the pages are for an application's profile.
     pub fn is_app(&self) -> bool {
-        self.panel().is_some_and(|p| p.app.borrow().is_some())
+        self.app.is_some()
     }
 
     /// What the default profile has for `ctl`, when the pages are for an application.
     pub fn inherited(&self, ctl: Control) -> Option<Action> {
         let panel = self.panel()?;
-        panel.app.borrow().as_ref()?;
+        self.app.as_ref()?;
         (panel.host.view)(&self.device).map(|raw| ctl.current(&raw))
     }
 
@@ -328,7 +333,13 @@ impl Scope {
     pub fn commit_inherited(&self, ctl: Control) {
         if let Some(p) = self.panel() {
             let make = |_: &Action, inherited: &Action| Some(inherited.clone());
-            p.commit(&self.device, &self.label, ctl, Box::new(make));
+            p.commit(
+                &self.device,
+                self.app.clone(),
+                &self.label,
+                ctl,
+                Box::new(make),
+            );
         }
     }
 
@@ -340,7 +351,13 @@ impl Scope {
     ) {
         if let Some(p) = self.panel() {
             let make = move |before: &Action, _: &Action| make(before);
-            p.commit(&self.device, &self.label, ctl, Box::new(make));
+            p.commit(
+                &self.device,
+                self.app.clone(),
+                &self.label,
+                ctl,
+                Box::new(make),
+            );
         }
     }
 
