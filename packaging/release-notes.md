@@ -2,6 +2,8 @@ First public version of Hidra, an app to set up Logitech mice on Linux by clicki
 
 **This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S on a Logi Bolt receiver.
 
+If you use profiles per application and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
+
 ## Which file
 
 | your system | file |
