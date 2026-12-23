@@ -7,7 +7,8 @@ use crate::state::{State, Undo};
 use crate::validate;
 use crate::worker::lock;
 use hidra_config::{
-    Config, DeviceConfig, ImportError, Settings, backup_before_import, export_text, parse_import,
+    APPS_MAX, Config, DeviceConfig, ImportError, Settings, backup_before_import, export_text,
+    parse_import,
 };
 use std::collections::BTreeSet;
 use std::sync::MutexGuard;
@@ -30,6 +31,13 @@ impl HidraApi {
             return Err(ApiError::Io(READ_ONLY.to_string()));
         }
         let (mut config, changed) = state.config.imported(&file, replace);
+        // A merge adds the file's profiles to the ones the device has.
+        if changed
+            .iter()
+            .any(|id| config.devices[id].apps.len() > APPS_MAX)
+        {
+            return Err(ApiError::Invalid("too many app profiles".to_string()));
+        }
         let dropped = clean(&state, &mut config, &changed)?;
         backup_before_import(&state.config_path).map_err(|e| {
             ApiError::Io(format!(
@@ -196,7 +204,7 @@ mod tests {
     use crate::state::Live;
     use crate::validate::{Caps, mx3s_caps};
     use crate::worker::WorkerMsg;
-    use hidra_config::{Action, DeviceConfig, DeviceView, LoadOutcome, SmartShiftCfg};
+    use hidra_config::{Action, AppProfile, DeviceConfig, DeviceView, LoadOutcome, SmartShiftCfg};
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -500,6 +508,41 @@ mod tests {
             initial_settings()
         );
         assert_eq!(f.changes.load(Ordering::SeqCst), 0);
+        assert!(f.worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_merge_that_gives_a_device_too_many_apps_is_refused() {
+        let f = fixture("imp_too_many_apps", true, false);
+        let profile = || AppProfile {
+            name: "App".into(),
+            ..AppProfile::default()
+        };
+        let apps = |prefix: &str| -> std::collections::BTreeMap<String, AppProfile> {
+            (0..APPS_MAX / 2 + 1)
+                .map(|i| (format!("{prefix}{i}.desktop"), profile()))
+                .collect()
+        };
+        let device = |apps| DeviceConfig {
+            name: NAME.into(),
+            default: initial_settings(),
+            gesture_threshold: None,
+            apps,
+        };
+        lock(&f.api.state)
+            .config
+            .devices
+            .insert(ID.into(), device(apps("mine")));
+        let mut cfg = Config::default();
+        cfg.devices.insert(ID.into(), device(apps("theirs")));
+        let text = export_text(&cfg).unwrap();
+        let before = fs::read(&f.path).unwrap();
+        let r = f.api.import_settings(&text, false);
+        assert!(
+            matches!(&r, Err(ApiError::Invalid(m)) if m == "too many app profiles"),
+            "{r:?}"
+        );
+        assert_eq!(fs::read(&f.path).unwrap(), before);
         assert!(f.worker.try_recv().is_err());
     }
 

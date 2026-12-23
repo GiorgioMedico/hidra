@@ -80,8 +80,6 @@ pub struct Known {
     /// What the last setup or switch left on the device. `None` whenever that may not be
     /// true: link down, a reconnect, a failed write, another setup asked for.
     written: Option<Written>,
-    /// What the device had before a profile that the default one does not manage wrote it.
-    baseline: Baseline,
     caps: Caps,
     bindings: Bindings,
     input: InputState,
@@ -101,7 +99,6 @@ impl Known {
             features: FeatureMap::of(dev),
             set_up: None,
             written: None,
-            baseline: Baseline::default(),
             caps,
             bindings,
             input: InputState::default(),
@@ -146,6 +143,9 @@ struct Worker {
     queue: VecDeque<(u8, u32, bool)>,
     /// Switches asked for and waiting for the focus to settle or a button to be released.
     switches: Switches,
+    /// What each device had before a profile that the default one does not manage wrote it,
+    /// by device id. It outlives the `Known` of a device: a reconnect puts the value back.
+    baselines: HashMap<String, Baseline>,
     running: Option<Running>,
     /// Controls already reported as diverted by another program.
     foreign: HashSet<u16>,
@@ -220,6 +220,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         retries: HashMap::new(),
         queue: VecDeque::new(),
         switches: Switches::default(),
+        baselines: HashMap::new(),
         running: None,
         foreign: HashSet::new(),
         stopping: false,
@@ -315,12 +316,20 @@ impl Worker {
 
     /// Starts the next setup, unless one is under way.
     fn start_next(&mut self) {
-        if self.running.is_some() {
-            return;
+        while self.running.is_none() {
+            let Some((index, left, switch)) = self.queue.pop_front() else {
+                return;
+            };
+            // A button pressed while the switch waited its turn: it waits for the release.
+            if switch && self.known.get(&index).is_some_and(|k| !k.input.is_idle()) {
+                self.switches.wait(index, Instant::now());
+                continue;
+            }
+            self.spawn_setup(index, left, switch);
         }
-        let Some((index, left, switch)) = self.queue.pop_front() else {
-            return;
-        };
+    }
+
+    fn spawn_setup(&mut self, index: u8, left: u32, switch: bool) {
         let from = if switch {
             self.switch_from(index)
         } else {
@@ -337,6 +346,7 @@ impl Worker {
             open,
             has_output: self.exec.is_some(),
             switch: from,
+            baselines: self.baselines.clone(),
         };
         self.running = Some(Running {
             index,
@@ -356,7 +366,7 @@ impl Worker {
             dev: k.target.dev.clone(),
             caps: k.caps.clone(),
             written: k.written.take()?,
-            baseline: k.baseline.clone(),
+            baseline: self.baselines.get(&k.id).cloned().unwrap_or_default(),
         })
     }
 
@@ -373,10 +383,10 @@ impl Worker {
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
         let same = self.known.get(&index).filter(|old| old.id == known.id);
         // Nothing changes for what is held, nor for a gesture under way. A switch waited for the
-        // buttons to be up: one pressed since keeps its keys, which go up as pressed.
+        // buttons to be up: one pressed since keeps its keys, which go up as pressed, unless
+        // the new bindings no longer divert its control.
         let keep_input = same.is_some_and(|old| switching || old.bindings == known.bindings);
         if let Some(old) = self.known.get_mut(&index).filter(|old| old.id == known.id) {
-            known.baseline = old.baseline.clone();
             known.set_up = old.set_up;
             if keep_input {
                 known.input = std::mem::take(&mut old.input);
@@ -384,6 +394,10 @@ impl Worker {
         }
         if !keep_input {
             self.release_held(index);
+        } else if switching && let Some(exec) = &self.exec {
+            for intent in known.input.drop_undiverted(&known.bindings) {
+                exec.perform(intent, &known.target);
+            }
         }
         self.known.insert(index, known);
     }
@@ -396,13 +410,16 @@ impl Worker {
         let index = setup.index;
         // A panic ends the worker, as one of its own would: the poll loop starts another.
         let outcome = setup.thread.join().unwrap_or_else(|p| resume_unwind(p));
+        // Kept whatever the outcome: a value read or put back is true also when the rest failed.
+        if let (Some(id), Some(baseline)) = (outcome.id.clone(), outcome.baseline) {
+            self.baselines.insert(id, baseline);
+        }
         match outcome.complete {
             Ok(true) => {
                 if let Some(k) = self.known.get_mut(&index) {
                     // A switch is no new setup: the device is still the one of the last.
                     k.set_up = k.set_up.or_else(|| (!setup.switch).then(Instant::now));
                     k.written = outcome.written;
-                    k.baseline = outcome.baseline.unwrap_or_else(|| k.baseline.clone());
                 }
             }
             Ok(false) => {
@@ -453,11 +470,14 @@ impl Worker {
         [retry, self.switches.wake()].into_iter().flatten().min()
     }
 
-    /// Queues the switches whose time has come: the focus has settled and nothing is held, or
-    /// the wait for a release is over (the keys then go up at once, none stays down).
+    /// Queues the switches whose time has come: the focus has settled and nothing is held. One
+    /// that waits for a release is looked at in every pass of the loop, which a release, the
+    /// end of a setup or a link down each make.
     fn queue_due_switches(&mut self) {
         let now = Instant::now();
-        for index in self.switches.ready(now) {
+        let known = &self.known;
+        let idle = |i| known.get(&i).is_none_or(|k| k.input.is_idle());
+        for index in self.switches.ready(now, idle) {
             self.try_switch(index, now);
         }
     }
@@ -477,9 +497,6 @@ impl Worker {
         let busy = self.is_running(index) || self.retries.contains_key(&index);
         if busy || self.queue.iter().any(|(i, ..)| *i == index) || self.stopping {
             return;
-        }
-        if !idle {
-            self.release_held(index);
         }
         match self.known.get(&index).is_some_and(|k| k.written.is_some()) {
             true => self.queue.push_back((index, MAX_RETRIES, true)),
@@ -618,13 +635,7 @@ impl Worker {
             }
             Event::Buttons { index, .. }
             | Event::RawXy { index, .. }
-            | Event::Thumb { index, .. } => {
-                self.input_event(index, event);
-                // A release may be what a switch waits for.
-                if matches!(event, Event::Buttons { .. }) && self.switches.is_asked(index) {
-                    self.try_switch(index, Instant::now());
-                }
-            }
+            | Event::Thumb { index, .. } => self.input_event(index, event),
         }
     }
 
@@ -654,7 +665,7 @@ impl Worker {
                 }
                 k.input.buttons(b, cids)
             }
-            Event::RawXy { dx, dy, .. } => k.input.raw_xy(b, dx, dy),
+            Event::RawXy { dx, dy, .. } => k.input.raw_xy(dx, dy),
             Event::Thumb {
                 rotation, start, ..
             } => {
@@ -787,6 +798,7 @@ mod tests {
             retries: HashMap::new(),
             queue: VecDeque::new(),
             switches: Switches::default(),
+            baselines: HashMap::new(),
             running: None,
             foreign: HashSet::new(),
             stopping: false,

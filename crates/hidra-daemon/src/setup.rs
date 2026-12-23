@@ -16,6 +16,7 @@ use hidpp::features::battery::{self, Battery};
 use hidpp::features::dpi::{self, DpiRange};
 use hidpp::features::{THUMB_WHEEL, fw, host, name, reprog};
 use hidra_config::{GESTURE_THRESHOLD_DEFAULT, Settings};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -31,6 +32,8 @@ pub(crate) struct Setup {
     pub has_output: bool,
     /// Set: not a full setup but a switch from what that device has.
     pub switch: Option<SwitchFrom>,
+    /// What the devices of the worker had before a profile changed them, by device id.
+    pub baselines: HashMap<String, Baseline>,
 }
 
 /// The device a switch starts from.
@@ -50,7 +53,7 @@ pub(crate) struct Outcome {
     pub complete: hidpp::Result<bool>,
     /// What it left on the device; only good when `complete` is `Ok(true)`.
     pub written: Option<Written>,
-    /// What a switch changed in what it remembers of the device.
+    /// What the setup changed in what is remembered of the device before a profile changed it.
     pub baseline: Option<Baseline>,
 }
 
@@ -72,6 +75,8 @@ struct Wanted {
     /// The default profile, and the profile of the application in front if it has one.
     default: Option<Settings>,
     app: Option<(String, Settings)>,
+    /// The application that was in front, with or without a profile.
+    active: Option<String>,
     threshold: u16,
     battery: Option<Battery>,
     dpi_range: Option<DpiRange>,
@@ -81,6 +86,8 @@ struct Wanted {
 struct Progress {
     complete: bool,
     errors: Vec<String>,
+    /// What refused its write for good.
+    refused: BTreeSet<String>,
 }
 
 impl Progress {
@@ -89,6 +96,9 @@ impl Progress {
         eprintln!("hidrad: {id}: cannot apply {what}: {e}");
         self.errors.push(format!("{what}: {e}"));
         self.complete &= !retry;
+        if !is_transient(e) {
+            self.refused.insert(what.to_string());
+        }
     }
 }
 
@@ -128,9 +138,11 @@ impl Setup {
         let mut progress = Progress {
             complete: true,
             errors: Vec::new(),
+            refused: BTreeSet::new(),
         };
+        let mut baseline = self.baselines.get(&id).cloned().unwrap_or_default();
         let (clean, mut settings, snapshot) =
-            settings_phase(&dev, &id, &wanted, &caps, &mut progress)?;
+            settings_phase(&dev, &id, &wanted, &caps, &mut progress, &mut baseline)?;
         // A failed re-read keeps what was known.
         let battery = battery::status(&dev).ok().or(wanted.battery);
         let bindings = match &clean {
@@ -138,7 +150,7 @@ impl Setup {
             _ => Bindings::none(),
         };
         let thumb_cfg = clean.as_ref().and_then(|c| c.thumbwheel.as_ref());
-        let inverted = thumb_cfg.map(|t| t.inverted);
+        let inverted = thumb_cfg.map(|t| t.inverted).or(baseline.thumb_inverted);
         let threshold = clean
             .as_ref()
             .and_then(|c| c.smartshift.as_ref())
@@ -152,7 +164,13 @@ impl Setup {
             progress.failed(&id, &what, &e, is_transient(&e));
         }
         settings.thumbwheel = thumb_cfg.cloned().filter(|_| diverted.thumb.is_some());
-        out.written = Some(Written { settings, diverted });
+        profiles::thumb_restored(&mut baseline, thumb_cfg.is_some(), &diverted);
+        out.baseline = Some(baseline);
+        out.written = Some(Written {
+            settings,
+            diverted,
+            refused: progress.refused,
+        });
         let live = Live {
             name,
             online: true,
@@ -168,8 +186,11 @@ impl Setup {
         }
         // Saved, or another application in front, while this setup ran for a device that still
         // counted as offline: nobody else asks for it to be applied.
-        if wanted.settings.is_some() && saved(&state, &id) != (wanted.settings, wanted.threshold) {
-            let _ = self.tx.send(WorkerMsg::Apply { index: self.index });
+        let now = saved(&state, &id);
+        if wanted.settings.is_some() && now != (wanted.settings.clone(), wanted.threshold) {
+            let _ = self
+                .tx
+                .send(changed_since(&state, &id, &wanted, self.index));
         }
         Ok(progress.complete)
     }
@@ -206,10 +227,16 @@ impl Setup {
         let (dev, caps, last) = (&from.dev, &from.caps, &from.written);
         let (written, failures) =
             profiles::switch(dev, caps, last, &clean, &bindings, &mut baseline);
+        let mut written = written;
         let mut complete = true;
         for (what, e) in failures {
             eprintln!("hidrad: {id}: cannot switch {what}: {e}");
-            complete &= matches!(e, hidpp::Error::Unsupported(_));
+            // What the full setup found refusing for good is no reason for another one.
+            let known = !is_transient(&e) && last.refused.contains(&what);
+            complete &= known || matches!(e, hidpp::Error::Unsupported(_));
+            if !is_transient(&e) {
+                written.refused.insert(what);
+            }
         }
         out.written = Some(written);
         out.baseline = Some(baseline);
@@ -222,6 +249,25 @@ impl Setup {
             let _ = self.tx.send(WorkerMsg::Switch { index: self.index });
         }
         Ok(complete)
+    }
+}
+
+/// What the worker is told when the settings changed while a setup ran: a switch when only the
+/// application in front did (a setup would cut a key that is held), a setup when a save did.
+fn changed_since(state: &State, id: &str, wanted: &Wanted, index: u8) -> WorkerMsg {
+    let device = state.config.devices.get(id);
+    let profile = |d: &hidra_config::DeviceConfig| {
+        let app = wanted.active.as_deref().and_then(|a| d.apps.get(a));
+        app.map(|p| p.settings.clone())
+    };
+    let saved_again = device.is_none_or(|d| {
+        Some(&d.default) != wanted.default.as_ref()
+            || d.gesture_threshold.unwrap_or(GESTURE_THRESHOLD_DEFAULT) != wanted.threshold
+            || profile(d) != wanted.app.as_ref().map(|(_, s)| s.clone())
+    });
+    match saved_again {
+        true => WorkerMsg::Apply { index },
+        false => WorkerMsg::Switch { index },
     }
 }
 
@@ -247,6 +293,7 @@ fn wanted(state: &Mutex<State>, id: &str) -> Wanted {
         settings,
         default: device.map(|d| d.default.clone()),
         app: profile.map(|(id, p)| (id.to_string(), p.settings.clone())),
+        active: state.active_app.clone(),
         threshold,
         battery: old.and_then(|l| l.battery),
         dpi_range: old.and_then(|l| l.caps.as_ref()?.dpi_range.clone()),
@@ -292,6 +339,7 @@ fn settings_phase(
     wanted: &Wanted,
     caps: &Caps,
     progress: &mut Progress,
+    baseline: &mut Baseline,
 ) -> hidpp::Result<(Option<Settings>, Settings, Option<Settings>)> {
     let Some(clean) = cleaned(wanted, caps) else {
         return Ok((None, Settings::default(), Some(snapshot(dev)?)));
@@ -301,10 +349,12 @@ fn settings_phase(
         progress.errors.push(msg);
     }
     let (written, errors) = apply(dev, &clean.effective);
-    for (field, e) in errors {
+    let errors = errors.into_iter().map(|(field, e)| (field.to_string(), e));
+    let restored = profiles::restore(dev, &clean.effective, baseline);
+    for (field, e) in errors.chain(restored) {
         // A feature the device lacks will not appear on a retry.
         let retry = !matches!(e, hidpp::Error::Unsupported(_));
-        progress.failed(id, field, &e, retry);
+        progress.failed(id, &field, &e, retry);
     }
     Ok((Some(clean.effective), written, None))
 }

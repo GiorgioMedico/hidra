@@ -66,13 +66,22 @@ pub enum Intent {
     Zoom(i32),
 }
 
+#[derive(Debug)]
+struct Owner {
+    cid: u16,
+    action: Action,
+    dx: i32,
+    dy: i32,
+}
+
 #[derive(Debug, Default)]
 pub struct InputState {
     /// Pressed CIDs, each with the `Keys` action pressed for it, so it is released even
     /// after the bindings changed.
     held: Vec<(u16, Option<Action>)>,
-    /// The one button that gets raw XY: `(cid, sum_dx, sum_dy)`.
-    owner: Option<(u16, i32, i32)>,
+    /// The one button that gets raw XY: its CID and action, as pressed, and the sums of
+    /// dx and dy.
+    owner: Option<Owner>,
     thumb_acc: i32,
 }
 
@@ -100,10 +109,16 @@ impl InputState {
                     keys = Some(a.clone());
                 }
                 Some(a) if wants_raw_xy(a) => {
-                    self.owner.get_or_insert((*cid, 0, 0));
+                    self.owner.get_or_insert(Owner {
+                        cid: *cid,
+                        action: a.clone(),
+                        dx: 0,
+                        dy: 0,
+                    });
                 }
                 Some(a) => out.push(Intent::Tap(a.clone())),
-                None => {}
+                // Not ours: its release may never come (a control that is undiverted now).
+                None => continue,
             }
             new_held.push((*cid, keys));
         }
@@ -113,36 +128,37 @@ impl InputState {
 
     /// The raw-XY owner was released: fire its gesture, if any, and free the slot.
     fn release_owner(&mut self, b: &Bindings, cid: u16, out: &mut Vec<Intent>) {
-        let Some((c, dx, dy)) = self.owner.filter(|(c, ..)| *c == cid) else {
+        let Some(owner) = self.owner.take_if(|o| o.cid == cid) else {
             return;
         };
-        if let Some(Action::Gestures(g)) = b.buttons.get(&c) {
-            let dir = direction(dx, dy, b.threshold);
+        if let Action::Gestures(g) = &owner.action {
+            let dir = direction(owner.dx, owner.dy, b.threshold);
             out.extend(
                 g.resolve(dir)
                     .filter(|a| *a != Action::Default)
                     .map(Intent::Tap),
             );
         }
-        self.owner = None;
     }
 
-    pub fn raw_xy(&mut self, b: &Bindings, dx: i16, dy: i16) -> Vec<Intent> {
+    pub fn raw_xy(&mut self, dx: i16, dy: i16) -> Vec<Intent> {
         let (dx, dy) = (i32::from(dx), i32::from(dy));
-        let Some((cid, sx, sy)) = self.owner.as_mut().map(|(c, x, y)| (*c, x, y)) else {
+        let Some(owner) = self.owner.as_mut() else {
             return Vec::new();
         };
-        match b.buttons.get(&cid) {
-            Some(Action::Gestures(_)) => {
-                *sx += dx;
-                *sy += dy;
+        // The action it had when pressed, so a switch cannot change its meaning half way.
+        match owner.action {
+            Action::Gestures(_) => {
+                owner.dx += dx;
+                owner.dy += dy;
                 Vec::new()
             }
-            Some(Action::Pan) if dx != 0 || dy != 0 => vec![Intent::Scroll {
+            Action::Pan if dx != 0 || dy != 0 => vec![Intent::Scroll {
                 vertical_hi: -dy * PAN_HI_PER_COUNT,
                 horizontal_hi: dx * PAN_HI_PER_COUNT,
             }],
-            Some(Action::Zoom) => {
+            Action::Zoom => {
+                let sy = &mut owner.dy;
                 *sy += dy;
                 let mut out = Vec::new();
                 while sy.abs() >= ZOOM_COUNTS_PER_STEP {
@@ -182,6 +198,24 @@ impl InputState {
     /// Nothing is held and no gesture is under way.
     pub fn is_idle(&self) -> bool {
         self.held.is_empty() && self.owner.is_none()
+    }
+
+    /// New bindings under a switch: what is held on a control they no longer divert goes up and
+    /// is forgotten, and so does a gesture on it, because its release will not be reported.
+    /// What stays diverted goes on with the action it was pressed with.
+    pub fn drop_undiverted(&mut self, b: &Bindings) -> Vec<Intent> {
+        let mut out = Vec::new();
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(cid, _)| b.buttons.contains_key(cid));
+        out.extend(
+            gone.into_iter()
+                .filter_map(|(_, keys)| keys)
+                .map(Intent::Release),
+        );
+        self.held = kept;
+        self.owner.take_if(|o| !b.buttons.contains_key(&o.cid));
+        out
     }
 
     /// Link down, host switch or shutdown: release held keys, drop any gesture unfired.
@@ -247,7 +281,7 @@ mod tests {
         let (b, mut st) = (example(), InputState::default());
         st.buttons(&b, [GESTURE, 0, 0, 0]);
         for &(dx, dy) in moves {
-            assert!(st.raw_xy(&b, dx, dy).is_empty());
+            assert!(st.raw_xy(dx, dy).is_empty());
         }
         st.buttons(&b, [0; 4])
     }
@@ -295,7 +329,7 @@ mod tests {
         let b = with_button(GESTURE, Action::Gestures(g));
         let mut st = InputState::default();
         st.buttons(&b, [GESTURE, 0, 0, 0]);
-        st.raw_xy(&b, 0, 90);
+        st.raw_xy(0, 90);
         assert!(st.buttons(&b, [0; 4]).is_empty());
     }
 
@@ -305,14 +339,14 @@ mod tests {
         let mut st = InputState::default();
         assert!(st.buttons(&b, [GESTURE, 0, 0, 0]).is_empty());
         assert_eq!(
-            st.raw_xy(&b, 4, -2),
+            st.raw_xy(4, -2),
             [Intent::Scroll {
                 vertical_hi: 6,
                 horizontal_hi: 12
             }]
         );
         assert!(st.buttons(&b, [0; 4]).is_empty());
-        assert!(st.raw_xy(&b, 4, -2).is_empty());
+        assert!(st.raw_xy(4, -2).is_empty());
     }
 
     #[test]
@@ -320,11 +354,11 @@ mod tests {
         let b = with_button(GESTURE, Action::Zoom);
         let mut st = InputState::default();
         st.buttons(&b, [GESTURE, 0, 0, 0]);
-        let out: Vec<Intent> = (0..3).flat_map(|_| st.raw_xy(&b, 0, -40)).collect();
+        let out: Vec<Intent> = (0..3).flat_map(|_| st.raw_xy(0, -40)).collect();
         assert_eq!(out, [Intent::Zoom(1), Intent::Zoom(1)]);
         // Remainder (-20) is kept: 30 more counts up make a third step.
-        assert_eq!(st.raw_xy(&b, 0, -30), [Intent::Zoom(1)]);
-        assert_eq!(st.raw_xy(&b, 0, 120), [Intent::Zoom(-1), Intent::Zoom(-1)]);
+        assert_eq!(st.raw_xy(0, -30), [Intent::Zoom(1)]);
+        assert_eq!(st.raw_xy(0, 120), [Intent::Zoom(-1), Intent::Zoom(-1)]);
     }
 
     fn thumb_bindings() -> Bindings {
@@ -349,7 +383,7 @@ mod tests {
     fn reset_mid_gesture_fires_nothing() {
         let (b, mut st) = (example(), InputState::default());
         st.buttons(&b, [GESTURE, 0, 0, 0]);
-        st.raw_xy(&b, 0, -90);
+        st.raw_xy(0, -90);
         assert!(st.reset(&b).is_empty());
         assert!(st.buttons(&b, [0; 4]).is_empty());
     }
@@ -452,7 +486,7 @@ mod tests {
         let mut st = InputState::default();
         st.buttons(&b, [GESTURE, 0, 0, 0]);
         assert!(st.buttons(&b, [GESTURE, 0xC4, 0, 0]).is_empty());
-        assert!(st.raw_xy(&b, 0, -90).is_empty());
+        assert!(st.raw_xy(0, -90).is_empty());
         // Releasing the non-owner leaves the gesture running.
         assert!(st.buttons(&b, [GESTURE, 0, 0, 0]).is_empty());
         assert_eq!(
@@ -474,11 +508,55 @@ mod tests {
         st.buttons(&b, [0; 4]);
         st.buttons(&b, [0xC4, 0, 0, 0]);
         assert_eq!(
-            st.raw_xy(&b, 1, 0),
+            st.raw_xy(1, 0),
             [Intent::Scroll {
                 vertical_hi: 0,
                 horizontal_hi: 3
             }]
         );
+    }
+
+    #[test]
+    fn a_control_that_is_not_bound_is_not_held() {
+        let mut st = InputState::default();
+        assert!(st.buttons(&Bindings::none(), [0x53, 0, 0, 0]).is_empty());
+        assert!(st.is_idle(), "its release may never be reported");
+    }
+
+    #[test]
+    fn new_bindings_release_what_they_no_longer_divert() {
+        let mut old = with_button(0x53, keys(&["KEY_A"]));
+        old.buttons.insert(0x56, Action::Pan);
+        let mut st = InputState::default();
+        st.buttons(&old, [0x53, 0x56, 0, 0]);
+        let mut new = with_button(0x56, Action::Pan);
+        let out = st.drop_undiverted(&new);
+        assert_eq!(out, [Intent::Release(keys(&["KEY_A"]))]);
+        assert!(!st.is_idle(), "0x56 is still held and still diverted");
+        new.buttons.clear();
+        assert!(st.drop_undiverted(&new).is_empty());
+        assert!(st.is_idle());
+    }
+
+    #[test]
+    fn a_gesture_keeps_its_meaning_through_a_switch() {
+        let old = with_button(GESTURE, Action::Pan);
+        let mut st = InputState::default();
+        st.buttons(&old, [GESTURE, 0, 0, 0]);
+        // The control is bound as a zoom now, and is still diverted.
+        let new = with_button(GESTURE, Action::Zoom);
+        assert!(st.drop_undiverted(&new).is_empty());
+        assert_eq!(
+            st.raw_xy(1, 0),
+            [Intent::Scroll {
+                vertical_hi: 0,
+                horizontal_hi: 3
+            }]
+        );
+        // And one on a control that is not diverted any more is dropped.
+        let none = with_button(0x53, Action::Pan);
+        st.drop_undiverted(&none);
+        assert!(st.raw_xy(1, 0).is_empty());
+        assert!(st.is_idle());
     }
 }

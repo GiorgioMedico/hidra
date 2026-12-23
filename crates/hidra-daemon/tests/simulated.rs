@@ -11,7 +11,6 @@ use hidra_config::{Action, Config};
 use hidra_daemon::dbus::HidraApi;
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;
-use hidra_daemon::profiles::SWITCH_HELD_MAX;
 use hidra_daemon::state::State;
 use hidra_daemon::worker::{WorkerMsg, run};
 use std::collections::{BTreeSet, HashMap};
@@ -48,6 +47,7 @@ type Hook = Box<dyn FnOnce() + Send>;
 /// same controls and another DPI, `PAN` one control, `BAD` has a DPI the mouse cannot take and a binding on left click.
 const TERM: &str = "term.desktop";
 const TERM2: &str = "term2.desktop";
+const SAME: &str = "same.desktop";
 const PAN: &str = "pan.desktop";
 const BAD: &str = "bad.desktop";
 const APPS: &str = r#"
@@ -70,6 +70,11 @@ type = "keys"
 keys = ["KEY_LEFTCTRL", "KEY_C"]
 [devices.12345678.apps."term2.desktop".settings.buttons."0x0053"]
 type = "default"
+
+[devices.12345678.apps."same.desktop"]
+name = "Same"
+[devices.12345678.apps."same.desktop".settings]
+dpi = 1500
 
 [devices.12345678.apps."pan.desktop"]
 name = "Pan"
@@ -107,6 +112,8 @@ struct Mouse {
     fail: bool,
     /// The next write to this control ends in an error.
     fail_control: Option<u16>,
+    /// Every write to this control ends in an error.
+    refuse_control: Option<u16>,
     /// Called once, when that many requests have come, before the answer.
     hook: Option<(usize, Hook)>,
 }
@@ -186,8 +193,13 @@ impl Mouse {
             return vec![0x10, 1, 0x8F, what[0], what[1], 0x04, 0];
         }
         let control = u16::from_be_bytes([request[4], request[5]]);
-        let failing = what == SET_CONTROL && self.fail_control == Some(control);
-        if std::mem::take(&mut self.fail) || (failing && self.fail_control.take().is_some()) {
+        let control_write = what == SET_CONTROL;
+        let failing = control_write && self.fail_control == Some(control);
+        let refusing = control_write && self.refuse_control == Some(control);
+        if std::mem::take(&mut self.fail)
+            || refusing
+            || (failing && self.fail_control.take().is_some())
+        {
             // HID++ 2.0 error: hardware error.
             return long(&[0x11, 1, 0xFF, what[0], what[1], 0x04]);
         }
@@ -376,6 +388,7 @@ fn rig(
         pings: 0,
         fail: false,
         fail_control: None,
+        refuse_control: None,
         hook: None,
     })));
     let (s, st) = (sim.clone(), state.clone());
@@ -928,30 +941,21 @@ fn a_switch_waits_for_the_buttons() {
     rig.unplug();
 }
 
-/// The release is never reported: the switch is not held back for ever, and no key stays down.
+/// A button held for as long as the user likes: the switch waits, nothing is cut, and it comes
+/// right after the release.
 #[test]
-fn a_switch_does_not_wait_for_ever() {
-    let rig = ready("switch_stuck");
-    // The control is held as far as the daemon knows, and its release is lost: the mouse
-    // stops reporting it (it is undiverted behind our back).
+fn a_held_key_is_never_cut_by_a_switch() {
+    let rig = ready("switch_long_hold");
     rig.sim.mouse().press(0x53, true);
     rig.wait("press", |r| !r.keys.down().is_empty());
-    rig.sim.mouse().diverted.remove(&0x53);
-    rig.sim.mouse().pressed.remove(&0x53);
     in_front(&rig, Some(TERM));
-    let begin = Instant::now();
-    let wait = SWITCH_HELD_MAX + Duration::from_secs(3);
-    let end = Instant::now() + wait;
-    while !rig.as_configured() {
-        assert!(Instant::now() < end, "it waited for ever");
-        thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        begin.elapsed() > SWITCH_HELD_MAX / 2,
-        "it did not wait at all"
-    );
-    quiet(&rig);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(writes(&rig).is_empty(), "switched with a key held");
+    assert!(!rig.keys.down().is_empty(), "the key was cut");
+    rig.sim.mouse().press(0x53, false);
+    rig.wait("the switch", |r| r.as_configured());
     assert_eq!(rig.keys.down(), BTreeSet::new());
+    quiet(&rig);
     rig.unplug();
 }
 
@@ -1286,5 +1290,154 @@ fn a_control_that_failed_in_a_setup_is_written_by_the_next_switch() {
     );
     in_front(&rig, Some(PAN));
     settled(&rig, "the switch after the failed setup");
+    rig.unplug();
+}
+
+/// A control pressed after the switch bound its bindings and before it was undiverted: its release
+/// is never reported, and that does not hold up the next switch.
+#[test]
+fn a_press_during_a_switch_does_not_block_the_next() {
+    let rig = ready("press_in_switch");
+    let sim = rig.sim.clone();
+    // The first request of the switch to the terminal, which unbinds 0x53.
+    at_request(&rig, 1, move || sim.mouse().press(0x53, true));
+    in_front(&rig, Some(TERM));
+    rig.wait("the switch", |r| r.hook_was_called());
+    settled(&rig, "to the terminal");
+    rig.sim.mouse().press(0x53, false);
+    writes(&rig);
+    let begin = Instant::now();
+    in_front(&rig, None);
+    settled(&rig, "back");
+    assert!(
+        begin.elapsed() < Duration::from_secs(3),
+        "it waited for a release"
+    );
+    assert_eq!(writes(&rig).len(), 3);
+    rig.unplug();
+}
+
+/// Only the app changes while a full setup runs, and a key is held by then: the key is not cut.
+#[test]
+fn an_app_change_during_a_setup_does_not_cut_a_key() {
+    let rig = ready("app_in_setup");
+    let (sim, state) = (rig.sim.clone(), rig.state.clone());
+    at_request(&rig, 20, move || {
+        sim.mouse().press(0x53, true);
+        state.lock().unwrap().set_active_app(Some(TERM.into()));
+    });
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("the setup", |r| r.hook_was_called());
+    rig.wait("press", |r| !r.keys.down().is_empty());
+    thread::sleep(Duration::from_millis(1000));
+    assert!(!rig.keys.down().is_empty(), "the key was cut");
+    rig.sim.mouse().press(0x53, false);
+    settled(&rig, "after the release");
+    assert_eq!(rig.keys.down(), BTreeSet::new());
+    rig.unplug();
+}
+
+/// Leaving the app while the mouse is offline, or with a removed profile: the full setup puts
+/// back the value the mouse had.
+#[test]
+fn a_full_setup_puts_back_what_an_app_changed() {
+    let rig = ready_without_default_dpi("baseline_setup");
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal");
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    in_front(&rig, None);
+    rig.sim.mouse().set_link(true);
+    rig.wait("the DPI is back", |r| r.sim.mouse().dpi() == Some(1500));
+    quiet(&rig);
+    // A profile that is removed while in front.
+    in_front(&rig, Some(TERM));
+    settled(&rig, "to the terminal again");
+    rig.api.remove_app(ID, TERM).unwrap();
+    rig.wait("the DPI is back again", |r| {
+        r.sim.mouse().dpi() == Some(1500)
+    });
+    rig.unplug();
+}
+
+/// A switch that read the value and wrote the DPI, then failed on a control, keeps what it read.
+#[test]
+fn a_failed_switch_keeps_the_value_it_read() {
+    let rig = ready_without_default_dpi("baseline_failed");
+    let sim = rig.sim.clone();
+    // Read the DPI, write it, then the first control.
+    at_request(&rig, 3, move || sim.mouse().fail = true);
+    in_front(&rig, Some(TERM));
+    rig.wait("the failure", |r| r.hook_was_called());
+    // The retry is a full setup, which writes the app's DPI again.
+    rig.wait("the retry", |r| r.as_configured());
+    quiet(&rig);
+    in_front(&rig, None);
+    rig.wait("back", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
+
+/// The app's DPI is the one the mouse had: leaving it must not lose the value for the next app.
+#[test]
+fn an_app_that_sets_what_the_mouse_had() {
+    let rig = ready_without_default_dpi("baseline_same");
+    let dpi_is = |rig: &Rig, dpi| rig.wait("the DPI", |r| r.sim.mouse().dpi() == Some(dpi));
+    in_front(&rig, Some(SAME));
+    dpi_is(&rig, 1500);
+    quiet(&rig);
+    // Leaving it writes nothing: the mouse has the value it had.
+    writes(&rig);
+    in_front(&rig, None);
+    thread::sleep(SETTLE_AND_MORE);
+    quiet(&rig);
+    assert_eq!(writes(&rig), Vec::<String>::new());
+    in_front(&rig, Some(TERM));
+    dpi_is(&rig, 800);
+    quiet(&rig);
+    writes(&rig);
+    in_front(&rig, None);
+    dpi_is(&rig, 1500);
+    quiet(&rig);
+    assert!(writes(&rig).contains(&"dpi 1500".to_string()));
+    rig.unplug();
+}
+
+/// A control that refuses its write for good does not cost a full setup at every switch.
+#[test]
+fn a_control_that_refuses_does_not_cost_a_setup() {
+    let rig = ready("refusing");
+    rig.sim.mouse().refuse_control = Some(0x53);
+    rig.api.set_settings(ID, r#"{"dpi":1100}"#).unwrap();
+    rig.wait("the setup", |r| r.sim.mouse().dpi() == Some(1100));
+    quiet(&rig);
+    in_front(&rig, Some(TERM));
+    rig.wait("the switch", |r| r.sim.mouse().dpi() == Some(800));
+    quiet(&rig);
+    let made = rig.requests();
+    thread::sleep(PAST_DELAYS);
+    assert_eq!(rig.requests(), made, "a setup followed the switch");
+    rig.unplug();
+}
+
+/// A button pressed after the switch was cleared to start and before its bindings are handed
+/// over, on a control the new profile does not divert: its key goes up with the new bindings,
+/// it is not left down for a release that is never reported.
+#[test]
+fn a_key_pressed_as_a_switch_starts_is_not_left_down() {
+    let rig = ready("press_at_switch_start");
+    in_front(&rig, Some(TERM));
+    // The switch starts when the focus has settled and then reads the state: held up there.
+    let state = rig.state.lock().unwrap();
+    thread::sleep(SETTLE_AND_MORE);
+    rig.sim.mouse().press(0x53, true);
+    thread::sleep(Duration::from_millis(100));
+    assert!(!rig.keys.down().is_empty(), "the key is down");
+    drop(state);
+    rig.wait("the switch", |r| r.as_configured());
+    quiet(&rig);
+    rig.wait("the key goes up", |r| r.keys.down().is_empty());
+    rig.sim.mouse().press(0x53, false);
+    quiet(&rig);
+    assert_eq!(rig.keys.down(), BTreeSet::new());
     rig.unplug();
 }

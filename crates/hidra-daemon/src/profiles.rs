@@ -11,16 +11,13 @@ use crate::worker::lock;
 use hidpp::device::Device;
 use hidpp::features::dpi;
 use hidra_config::{APPS_MAX, DeviceConfig, Settings, check_app};
-use std::collections::HashMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 /// A switch waits this long after the last request for the focus to settle (alt-tab passes
 /// through windows).
 pub const SWITCH_SETTLE: Duration = Duration::from_millis(150);
-/// A switch waits this long at most for the buttons to be released: a release that is never
-/// reported must not keep the mouse on the wrong profile for ever.
-pub const SWITCH_HELD_MAX: Duration = Duration::from_secs(5);
 /// Starts the errors of a device that come from an application profile.
 pub const APP_ERROR_PREFIX: &str = "apps.";
 
@@ -30,6 +27,9 @@ pub struct Written {
     /// DPI, SmartShift and wheel; `thumbwheel` is the one the thumb wheel got.
     pub settings: Settings,
     pub diverted: Diverted,
+    /// What refused its write for good (not a timeout) the last time: a switch does not count
+    /// it as a failure again.
+    pub refused: BTreeSet<String>,
 }
 
 /// What a field of the mouse was before the first profile that the default one does not manage
@@ -109,14 +109,24 @@ impl<T: Clone + PartialEq> Field<'_, T> {
                 }
                 (v.clone(), false)
             }
-            None => match (self.last, baseline.take()) {
-                (Some(last), Some(back)) if *last != back => (back, true),
-                _ => return self.last.clone(),
+            None => match baseline.clone() {
+                // The profile's value was the one the mouse had: nothing to write.
+                Some(back) if self.last.as_ref() == Some(&back) => {
+                    *baseline = None;
+                    return None;
+                }
+                Some(back) => (back, true),
+                None => return self.last.clone(),
             },
         };
         match write(&value) {
             // What the mouse had is not a value of a profile: nothing of `hidrad`'s is on it.
-            Ok(()) => Some(value).filter(|_| !restoring),
+            // It is forgotten only now: a write that failed leaves it to the next try.
+            Ok(()) if restoring => {
+                *baseline = None;
+                None
+            }
+            Ok(()) => Some(value),
             Err(e) => {
                 note(e);
                 None
@@ -179,11 +189,17 @@ pub fn switch(
     let inverted = thumb_inverted(last, to, base);
     let (diverted, failed) = divert::write(dev, caps, bindings, inverted, Some(&last.diverted));
     errors.extend(failed);
+    thumb_restored(base, to.effective.thumbwheel.is_some(), &diverted);
     settings.thumbwheel = wanted
         .thumbwheel
         .clone()
         .filter(|_| diverted.thumb.is_some());
-    (Written { settings, diverted }, errors)
+    let written = Written {
+        settings,
+        diverted,
+        refused: BTreeSet::new(),
+    };
+    (written, errors)
 }
 
 /// The direction the thumb wheel gets: the profile's, or, when no profile manages it, the one
@@ -197,8 +213,48 @@ fn thumb_inverted(last: &Written, to: &Clean, base: &mut Baseline) -> Option<boo
             }
             Some(cfg.inverted)
         }
-        None => base.thumb_inverted.take(),
+        None => base.thumb_inverted,
     }
+}
+
+/// The direction the thumb wheel had is forgotten once it is back on the wheel.
+pub fn thumb_restored(base: &mut Baseline, managed: bool, diverted: &Diverted) {
+    if !managed && diverted.thumb.map(|(_, inverted)| inverted) == base.thumb_inverted {
+        base.thumb_inverted = None;
+    }
+}
+
+/// A full setup puts back what the settings leave unmanaged and a profile changed before: the
+/// DPI, SmartShift and wheel the mouse had. A value is forgotten once it is written back.
+pub fn restore(
+    dev: &Device,
+    wanted: &Settings,
+    base: &mut Baseline,
+) -> Vec<(String, hidpp::Error)> {
+    let mut errors = Vec::new();
+    let mut put = |name: &str, r: hidpp::Result<()>| {
+        let ok = r.is_ok();
+        if let Err(e) = r {
+            errors.push((name.to_string(), e));
+        }
+        ok
+    };
+    if let (None, Some(v)) = (&wanted.dpi, base.dpi)
+        && put("dpi", dpi::set(dev, v))
+    {
+        base.dpi = None;
+    }
+    if let (None, Some(v)) = (&wanted.smartshift, &base.smartshift)
+        && put("smartshift", apply_smartshift(dev, v))
+    {
+        base.smartshift = None;
+    }
+    if let (None, Some(v)) = (&wanted.wheel, &base.wheel)
+        && put("wheel", apply_wheel(dev, v))
+    {
+        base.wheel = None;
+    }
+    errors
 }
 
 /// The switches a worker has been asked for and has not started.
@@ -208,8 +264,9 @@ pub struct Switches(HashMap<u8, Pending>);
 struct Pending {
     /// The focus has settled at this time.
     due: Instant,
-    /// Set once the switch waits for a button to be released: when it stops waiting.
-    give_up: Option<Instant>,
+    /// The focus has settled and a button is held: it goes on when none is, as long as that
+    /// takes. Such a switch has no time of its own.
+    waiting: bool,
 }
 
 impl Switches {
@@ -217,11 +274,20 @@ impl Switches {
     pub fn ask(&mut self, index: u8, now: Instant) {
         let pending = self.0.entry(index).or_insert(Pending {
             due: now,
-            give_up: None,
+            waiting: false,
         });
-        if pending.give_up.is_none() {
+        if !pending.waiting {
             pending.due = now + SWITCH_SETTLE;
         }
+    }
+
+    /// A switch that was about to start found a button held: it waits for the release.
+    pub fn wait(&mut self, index: u8, now: Instant) {
+        let pending = self.0.entry(index).or_insert(Pending {
+            due: now,
+            waiting: true,
+        });
+        pending.waiting = true;
     }
 
     pub fn forget(&mut self, index: u8) {
@@ -232,40 +298,36 @@ impl Switches {
         self.0.clear();
     }
 
-    pub fn is_asked(&self, index: u8) -> bool {
-        self.0.contains_key(&index)
-    }
-
-    fn time(p: &Pending) -> Instant {
-        p.give_up.unwrap_or(p.due)
-    }
-
-    /// When the worker has to look again.
+    /// When the worker has to look again for the focus to settle. A waiting switch needs no
+    /// time: a release wakes the worker.
     pub fn wake(&self) -> Option<Instant> {
-        self.0.values().map(Self::time).min()
+        self.0.values().filter(|p| !p.waiting).map(|p| p.due).min()
     }
 
-    /// The devices whose time has come.
-    pub fn ready(&self, now: Instant) -> Vec<u8> {
-        let ready = self.0.iter().filter(|(_, p)| Self::time(p) <= now);
+    /// The devices to look at: the focus has settled, or a switch waits and `idle` says that
+    /// nothing is held any more.
+    pub fn ready(&self, now: Instant, idle: impl Fn(u8) -> bool) -> Vec<u8> {
+        let ready = self.0.iter().filter(|(i, p)| match p.waiting {
+            true => idle(**i),
+            false => p.due <= now,
+        });
         ready.map(|(index, _)| *index).collect()
     }
 
-    /// Whether `index` may switch now: the focus has settled and nothing is held, or the
-    /// wait for the release is over. Takes it off the list when it may.
+    /// Whether `index` may switch now: the focus has settled and nothing is held. Takes it off
+    /// the list when it may; otherwise it waits for the release.
     pub fn take_turn(&mut self, index: u8, now: Instant, idle: bool) -> bool {
         let Some(pending) = self.0.get_mut(&index) else {
             return false;
         };
-        if pending.give_up.is_none() && pending.due > now {
+        if !pending.waiting && pending.due > now {
             return false;
         }
-        let give_up = *pending.give_up.get_or_insert(now + SWITCH_HELD_MAX);
-        let go = idle || now >= give_up;
-        if go {
+        pending.waiting = true;
+        if idle {
             self.0.remove(&index);
         }
-        go
+        idle
     }
 }
 
@@ -704,23 +766,21 @@ mod tests {
         s.ask(1, later);
         assert!(!s.take_turn(1, t0 + SWITCH_SETTLE, true));
         assert_eq!(s.wake(), Some(later + SWITCH_SETTLE));
-        assert_eq!(s.ready(later + SWITCH_SETTLE), [1]);
+        assert_eq!(s.ready(later + SWITCH_SETTLE, |_| false), [1]);
         // A button is held: it waits, and a new request does not make it wait longer.
         let due = later + SWITCH_SETTLE;
         assert!(!s.take_turn(1, due, false));
         s.ask(1, due + Duration::from_secs(1));
-        assert_eq!(s.wake(), Some(due + SWITCH_HELD_MAX));
-        assert!(!s.take_turn(1, due + SWITCH_HELD_MAX / 2, false));
-        assert!(
-            s.take_turn(1, due + Duration::from_secs(5), true),
-            "released"
-        );
-        assert!(!s.is_asked(1));
-        // A release never reported: it stops waiting.
-        s.ask(2, t0);
-        let due = t0 + SWITCH_SETTLE;
-        assert!(!s.take_turn(2, due, false));
-        assert!(s.take_turn(2, due + SWITCH_HELD_MAX, false));
+        assert_eq!(s.wake(), None, "a waiting switch has no time to wake for");
+        let long = due + Duration::from_secs(3600);
+        assert!(s.ready(long, |_| false).is_empty(), "held for an hour");
+        assert_eq!(s.ready(long, |_| true), [1], "released");
+        assert!(s.take_turn(1, long, true));
         assert_eq!(s.wake(), None);
+        assert!(s.ready(long, |_| true).is_empty());
+        // A switch that found a button held when it was about to start waits as well.
+        s.wait(2, long);
+        assert_eq!(s.wake(), None);
+        assert_eq!(s.ready(long, |_| true), [2]);
     }
 }
