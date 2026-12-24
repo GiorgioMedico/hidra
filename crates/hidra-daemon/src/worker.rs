@@ -50,7 +50,7 @@ fn trace_input() -> bool {
 /// `first_foreign` key for the thumb wheel, which has no CID (0 is never a real one).
 const THUMB_KEY: u16 = 0;
 /// Device index of a directly connected (USB/Bluetooth) device.
-const DIRECT_INDEX: u8 = 0xFF;
+pub(crate) const DIRECT_INDEX: u8 = 0xFF;
 
 /// Everything a worker thread reacts to.
 pub enum WorkerMsg {
@@ -186,6 +186,8 @@ struct Worker {
 /// record a handle to this one.
 impl Drop for Worker {
     fn drop(&mut self) {
+        // After a normal end there is nothing left to release.
+        self.receiver_abandon();
         if let Some(setup) = self.running.take() {
             let _ = setup.thread.join(); // its own panic was printed already
         }
@@ -425,6 +427,10 @@ impl Worker {
             return;
         };
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
+        // Another device in the slot: the old one is no longer there.
+        if let Some(old) = self.known.get(&index).filter(|old| old.id != known.id) {
+            lock(&self.state).set_offline(&old.id);
+        }
         let same = self.known.get(&index).filter(|old| old.id == known.id);
         // Nothing changes for what is held, nor for a gesture under way. A switch waited for the
         // buttons to be up: one pressed since keeps its keys, which go up as pressed, unless
@@ -927,6 +933,49 @@ mod tests {
             released,
             [KeyCode::KEY_LEFT.code(), KeyCode::KEY_LEFTALT.code()]
         );
+    }
+
+    /// A device that leaves its slot: its keys go up and nothing is left waiting for it, while
+    /// the other slots keep theirs.
+    #[test]
+    fn a_device_leaving_its_slot_leaves_nothing_waiting() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = worker_holding_alt_left(log.clone());
+        let down = log.lock().unwrap().len();
+        let due = Instant::now() + Duration::from_secs(60);
+        for index in [1, 2] {
+            worker.retries.insert(index, Retry { due, left: 2 });
+            worker.queue.push_back((index, 1, false));
+            worker.switches.wait(index, Instant::now());
+        }
+        worker.running = Some(Running {
+            index: 1,
+            left: 1,
+            switch: false,
+            thread: thread::spawn(|| Outcome {
+                id: None,
+                complete: Ok(false),
+                written: None,
+                baseline: None,
+            }),
+            waiting: vec![Event::Link {
+                index: 1,
+                online: true,
+            }],
+            gone: false,
+        });
+        worker.drop_slot(1);
+        assert!(!worker.retries.contains_key(&1) && worker.retries.contains_key(&2));
+        assert_eq!(worker.queue, [(2, 1, false)]);
+        assert_eq!(worker.switches.ready(Instant::now(), |_| true), [2]);
+        let running = worker.running.as_ref().unwrap();
+        assert!(running.gone && running.waiting.is_empty());
+        assert!(worker.known.is_empty());
+        let released = log.lock().unwrap()[down..]
+            .iter()
+            .filter(|e| e.value() == 0 && e.event_type() == evdev::EventType::KEY)
+            .count();
+        assert_eq!(released, 2, "the keys went up");
     }
 
     /// A switch that waited in the queue behind another setup finds a button pressed since it

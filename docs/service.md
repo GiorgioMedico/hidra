@@ -270,7 +270,7 @@ A `done` or `failed` stays until the next `StartPairing` or `CancelPairing`. The
 
 Errors are the usual ones. `Invalid("busy")`: a session is under way, anywhere in the service, so `StartPairing` and `Unpair` wait for it to end. `Invalid("full")`: the receiver lists 6 devices. `UnknownDevice`: no such receiver or device. `Invalid`: a slot outside 1 to 6, something that is not a unit id, a slot that holds another device or none (nothing is written), or a channel that is out of range, empty or the current one. `Io`: the receiver or the device did not answer in time.
 
-`Unpair` and `SwitchChannel` answer when the write was done or refused, after 5 s at most, and do not hold up other calls meanwhile. They never write twice. If `Unpair` ends in `Io`, read `ListReceivers`: the list is what tells. `Unpair` releases the buttons of that device, forgets what was queued for it and marks it offline; its saved settings stay.
+`Unpair` and `SwitchChannel` answer when the write was done or refused, after 5 s at most, and do not hold up other calls meanwhile. They never write twice, and not at all once the caller has stopped waiting (the answer is then `Io`). `Unpair` answers after the list it read is in the service: `ListReceivers` right after it shows the result. A refusal (the slot is empty or holds another device) also reads the list again, because the list the caller saw was old. If `Unpair` ends in `Io`, it is not known whether the device is gone: read `ListReceivers`, the list is what tells. `Unpair` releases the buttons of that device, forgets what was queued for it and marks it offline; its saved settings stay. `SwitchChannel` only sends the request: it answers `Ok` before the device has left, so `ListDevices` right after may still show it online until the receiver reports the link down. A device that is not behind a Bolt receiver shows no Easy-Switch channels.
 
 `DeviceView.paired` is `true` when a receiver's list has the device and `false` when none does; it is left out for a device that did not come through a Bolt receiver and until a list was read. An offline Bluetooth device that was not seen since the service started shows `false`. `caps.channels` is `{current, channels: [{name, paired}]}`, numbered from 1 like the `host` action, and is left out when the mouse has no Easy-Switch or could not be read.
 
@@ -302,7 +302,8 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - The app cannot remove a device from its list.
 - Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers and has not been tried against a real receiver.
 - A receiver that does not answer holds up the requests that wait behind it: a DPI, SmartShift or host action, and a device's setup, for 2 s each. Key and scroll actions do not wait.
-- Stopping the service in the middle of a pairing cancels it on the receiver first, within the 3 s a stop has.
+- Stopping the service in the middle of a pairing, or right after a cancel, closes it on the receiver first, within the 3 s a stop has: a request under way can take 2 s to give up, and the stop waits 2.3 s for it before the cancel is written. When the receiver does not answer, the stop goes on without it.
+- A receiver that does not answer the first read at start is asked again 3 times, 2 s apart.
 - A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
 - A receiver plugged in is found within 3 s, by polling.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.

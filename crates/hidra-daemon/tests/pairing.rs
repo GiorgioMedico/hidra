@@ -12,6 +12,10 @@ use hidra_daemon::dbus::ApiError;
 
 const NEW_UNIT: [u8; 4] = [0xB0, 0, 0, 5];
 const NEW_ID: &str = "B0000005";
+const OTHER_UNIT: [u8; 4] = [0xB0, 0, 0, 1];
+const OTHER_ID: &str = "B0000001";
+/// What a stop has to end in: `startup::SHUTDOWN_DEADLINE`.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
 /// Longer than the delay of a retry (1 s): nothing is tried again in this time.
 const PAST_RETRIES: Duration = Duration::from_millis(1300);
 
@@ -83,6 +87,37 @@ impl Rig {
         self.sim.mouse().send(frame);
     }
 
+    /// The device `id` is set up and online.
+    fn up(&self, id: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.live.get(id).is_some_and(|l| l.online)
+    }
+
+    /// Waits as long as `how_long` for `done`.
+    fn wait_up_to(&self, how_long: Duration, what: &str, done: impl Fn(&Rig) -> bool) {
+        let begin = Instant::now();
+        while !done(self) {
+            assert!(begin.elapsed() < how_long, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Asks for the stop and waits for the acknowledgement: how long that took.
+    fn stop_time(&self) -> Duration {
+        let (done, stopped) = mpsc::channel();
+        let begin = Instant::now();
+        ask_stop(&self.state, &done);
+        stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stop was acknowledged");
+        begin.elapsed()
+    }
+
+    fn closed(&self) -> bool {
+        let rx = &self.sim.mouse().receiver;
+        !rx.discovery_open && !rx.pairing_open
+    }
+
     fn receivers(&self) -> Vec<ReceiverView> {
         serde_json::from_str(&self.api.list_receivers()).unwrap()
     }
@@ -113,6 +148,9 @@ impl Rig {
         let rig = start(test, usize::MAX, |_, _| {});
         rig.wait("first setup", |r| r.online() && r.as_configured());
         rig.wait("receiver listed", |r| !r.receivers().is_empty());
+        rig.wait("channels read", |r| {
+            r.view(ID).caps.is_some_and(|c| c.channels.is_some())
+        });
         rig
     }
 
@@ -509,7 +547,7 @@ fn unpairing_at_every_request_of_a_setup() {
         rig.unplug();
         if !called {
             eprintln!("unpair tried at {} requests of the setup", at - START - 1);
-            assert!(at > START + 70, "the whole setup was tried: {at}");
+            assert!(at > START + 60, "the whole setup was tried: {at}");
             return;
         }
     }
@@ -684,5 +722,241 @@ fn a_late_error_after_a_silent_read_empties_no_slot() {
     let slots: Vec<u8> = rig.receivers()[0].devices.iter().map(|d| d.slot).collect();
     assert_eq!(slots, [1, 2, 3, 4, 5]);
     assert!(rig.online());
+    rig.unplug();
+}
+
+/// A stop while the pair write waits for its answer: the cancel still reaches the receiver.
+#[test]
+fn a_stop_cancels_a_pairing_whose_write_got_no_answer() {
+    let rig = Rig::ready("stop_mute_pair");
+    let keys = searching(&rig);
+    rig.sim.mouse().receiver.mute_pair = true;
+    rig.api.choose_device(keys[0]).unwrap();
+    rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
+    let took = rig.stop_time();
+    eprintln!("stop with the pair write unanswered: {took:?}");
+    assert!(took < STOP_LIMIT, "{took:?}");
+    assert!(rig.closed(), "the receiver was left open");
+    rig.unplug();
+}
+
+/// The user cancels and the service stops at once, the receiver thread being busy: the cancel
+/// that was only queued is still written.
+#[test]
+fn a_cancel_and_a_stop_at_once_still_close_the_receiver() {
+    let rig = Rig::ready("cancel_stop");
+    rig.sim.mouse().receiver.silent = true;
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    thread::sleep(Duration::from_millis(100)); // the first write is under way, unanswered
+    rig.api.cancel_pairing().unwrap();
+    rig.sim.mouse().receiver.silent = false;
+    let took = rig.stop_time();
+    eprintln!("cancel and stop at once, receiver thread busy: {took:?}");
+    assert!(took < STOP_LIMIT, "{took:?}");
+    let last = rig.sim.mouse().receiver.discovery_writes.last().copied();
+    assert_eq!(
+        last.map(|w| w[1]),
+        Some(2),
+        "the cancel was written: {last:?}"
+    );
+    rig.unplug();
+}
+
+/// Another program swapped the device in a slot, without a word: the list read shows it and the
+/// worker sets the new one up and lets the old one go.
+#[test]
+fn a_new_device_in_a_slot_used_before_is_set_up() {
+    let rig = Rig::ready("new_in_used");
+    rig.seat(1, OTHER_UNIT, 2, "Other Mouse");
+    rig.sim.mouse().unit = Some(OTHER_UNIT);
+    rig.seat(5, NEW_UNIT, 2, "Five");
+    rig.raise(link_up(5)); // the list is read
+    rig.wait("the new device is up", |r| r.up(OTHER_ID));
+    rig.wait("the old one is not", |r| !r.online());
+    rig.unplug();
+}
+
+/// A mouse paired a moment ago may not be in the list the receiver gave: its setup stays.
+#[test]
+fn a_list_read_does_not_cut_off_a_setup_that_is_under_way() {
+    let rig = Rig::ready("list_in_setup");
+    rig.sim.mouse().latency = Duration::from_millis(2);
+    rig.seat(1, OTHER_UNIT, 2, "Other Mouse");
+    rig.sim.mouse().unit = Some(OTHER_UNIT);
+    rig.seat(5, NEW_UNIT, 2, "Five");
+    thread::sleep(Duration::from_millis(600)); // past the debounce of a repeated link-up
+    rig.raise(link_up(1)); // its setup starts
+    rig.raise(link_up(5)); // and a list is read meanwhile
+    rig.wait("the new device is up", |r| r.up(OTHER_ID));
+    rig.unplug();
+}
+
+fn first_read_tweak(m: &mut Mouse) {
+    m.receiver.mute_id = 1;
+}
+
+/// The first read of the receiver got no answer and nothing is paired: no event will come, so
+/// the read is repeated.
+#[test]
+fn a_failed_first_read_is_tried_again_with_nothing_paired() {
+    let rig = start_with(
+        "first_read_empty",
+        usize::MAX,
+        |_, _| {},
+        |m| {
+            first_read_tweak(m);
+            m.receiver.slots = Default::default();
+        },
+    );
+    rig.wait_up_to(
+        Duration::from_secs(9),
+        "the receiver was never listed",
+        |r| !r.receivers().is_empty(),
+    );
+    assert!(rig.receivers()[0].devices.is_empty());
+    rig.unplug();
+}
+
+#[test]
+fn a_failed_first_list_read_is_tried_again() {
+    let rig = start_with(
+        "first_list",
+        usize::MAX,
+        |_, _| {},
+        |m| {
+            m.receiver.mute_info = 1;
+            m.receiver.slots = Default::default();
+        },
+    );
+    rig.wait_up_to(
+        Duration::from_secs(9),
+        "the receiver was never listed",
+        |r| !r.receivers().is_empty(),
+    );
+    rig.unplug();
+}
+
+#[test]
+fn a_failed_first_read_does_not_hide_the_first_device() {
+    let rig = start_with("first_read_mouse", usize::MAX, |_, _| {}, first_read_tweak);
+    rig.wait_up_to(
+        Duration::from_secs(9),
+        "the receiver was never listed",
+        |r| {
+            r.receivers()
+                .first()
+                .is_some_and(|rx| rx.devices.len() == 4)
+        },
+    );
+    rig.unplug();
+}
+
+/// A timeout at the start counts for the cooldown: the next read waits for it.
+#[test]
+fn the_cooldown_starts_with_the_first_read() {
+    let rig = start_with("cooldown_start", usize::MAX, |_, _| {}, first_read_tweak);
+    rig.wait_up_to(
+        Duration::from_secs(9),
+        "the receiver was never listed",
+        |r| !r.receivers().is_empty(),
+    );
+    let times = rig.sim.mouse().receiver.req_times.clone();
+    // The id read that was never answered, then the next request to the receiver.
+    let id_read = times[times.iter().position(|_| true).unwrap()..]
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap();
+    eprintln!("longest gap between receiver requests at the start: {id_read:?}");
+    assert!(id_read >= Duration::from_millis(3900), "{id_read:?}");
+    rig.unplug();
+}
+
+/// The answer to an unpair is given when the list already shows it.
+#[test]
+fn an_unpair_is_over_when_the_list_says_so() {
+    let rig = Rig::ready("unpair_state");
+    for round in 0..20 {
+        rig.seat(5, NEW_UNIT, 2, "Five");
+        rig.raise(link_up(5));
+        rig.wait("listed", |r| {
+            r.receivers()[0].devices.iter().any(|d| d.slot == 5)
+        });
+        assert_eq!(unpair(&rig, 5, NEW_ID), Ok(()), "round {round}");
+        let still = rig.receivers()[0].devices.iter().any(|d| d.slot == 5);
+        assert!(!still, "round {round}: still listed");
+    }
+    rig.unplug();
+}
+
+/// A refused unpair shows the list was old: it is read again.
+#[test]
+fn a_refused_unpair_reads_the_list_again() {
+    let rig = Rig::ready("refused_reads");
+    // The receiver lost slot 3 without a word.
+    rig.sim.mouse().receiver.slots[2] = None;
+    assert!(matches!(
+        unpair(&rig, 3, "A0000003"),
+        Err(ApiError::Invalid(_))
+    ));
+    rig.wait("the list was read again", |r| {
+        r.receivers()[0].devices.len() == 3
+    });
+    rig.unplug();
+}
+
+/// A worker that panics in the middle of a session lets it go: the next one can start and the
+/// receiver is closed.
+#[test]
+fn a_worker_that_panics_during_a_session_releases_it() {
+    let rig = Rig::ready("panic_session");
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait("discovery open", |r| r.sim.mouse().receiver.discovery_open);
+    rig.keys.panic.store(true, SeqCst);
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("the worker ended", |r| r.worker.is_finished());
+    assert_eq!(
+        rig.pairing(),
+        PairingView::Failed {
+            reason: "gone".into()
+        }
+    );
+    rig.wait("the receiver is closed", |r| r.closed());
+}
+
+/// Without the Easy-Switch features answering, the device is online at once.
+#[test]
+fn a_device_is_online_before_its_channels_are_read() {
+    let begin = Instant::now();
+    let rig = start_with(
+        "channels_late",
+        usize::MAX,
+        |_, _| {},
+        |m| m.silent_hosts = true,
+    );
+    rig.wait("online", |r| r.online());
+    let took = begin.elapsed();
+    eprintln!("online with the channels unanswered after {took:?}");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert!(rig.view(ID).caps.unwrap().channels.is_none());
+    rig.unplug();
+}
+
+/// A read that fails keeps the channels that were known.
+#[test]
+fn channels_that_cannot_be_read_stay_as_they_were() {
+    let rig = Rig::ready("channels_kept");
+    assert!(rig.view(ID).caps.unwrap().channels.is_some());
+    rig.sim.mouse().silent_hosts = true;
+    rig.sim.mouse().set_link(false);
+    rig.wait("down", |r| !r.online());
+    rig.sim.mouse().set_link(true);
+    rig.wait("up again", |r| r.online() && r.as_configured());
+    // The setup is over when the channels have been tried.
+    rig.wait_up_to(Duration::from_secs(6), "no channels", |r| {
+        r.view(ID).caps.unwrap().channels.is_some()
+    });
+    thread::sleep(Duration::from_millis(2300));
+    assert!(rig.view(ID).caps.unwrap().channels.is_some());
     rig.unplug();
 }

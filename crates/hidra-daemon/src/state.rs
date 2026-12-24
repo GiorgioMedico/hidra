@@ -193,6 +193,14 @@ impl State {
         }
     }
 
+    /// The view of the session, from the worker of receiver `id`: ignored when the session is
+    /// another receiver's.
+    pub fn publish_pairing(&mut self, id: &str, view: PairingView) {
+        if self.receivers.publish(id, view) {
+            self.signal(Signal::Pairing);
+        }
+    }
+
     /// A device set up through a worker that is no receiver's.
     pub fn note_direct(&mut self, id: &str) {
         self.receivers_changed(|r| {
@@ -303,8 +311,24 @@ impl State {
                 eprintln!("hidrad: cannot save {}: {e}", self.config_path.display());
             }
         }
+        let mut live = live;
+        // What the last setup read stays until a read says otherwise.
+        live.channels = live
+            .channels
+            .or_else(|| self.live.get(id).and_then(|l| l.channels.clone()));
         self.live.insert(id.to_string(), live);
         self.changed(id);
+    }
+
+    /// The Easy-Switch channels as the device has them now; told to clients only if they
+    /// differ from what was shown.
+    pub fn set_channels(&mut self, id: &str, channels: ChannelsView) {
+        if let Some(live) = self.live.get_mut(id)
+            && live.channels.as_ref() != Some(&channels)
+        {
+            live.channels = Some(channels);
+            self.changed(id);
+        }
     }
 
     /// A setup was given up: `error` stays until the next one that works. The device may be

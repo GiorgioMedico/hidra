@@ -2,19 +2,25 @@
 //! pairing session and what a device leaving a slot means for what the worker knows. The
 //! requests run on the receiver thread (`receiver_ops`); this side only decides and records.
 
-use super::{Worker, lock};
+use super::{MAX_RETRIES, Worker, lock};
 use crate::pairing::{Command, Session};
 use crate::receiver_ops::{Cooldown, Done, Job, Op, Ops, REPLY_WITHIN, Refused, What, refresh};
 use hidpp::Report;
 use hidpp::pairing::{self as proto, Paired};
 use hidpp::receiver::{BOLT_PRODUCT_ID, MAX_SLOTS};
 use hidra_config::{ERR_BUSY, PairingView};
+use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// A stop waits this long for the cancel of a session: it must fit the stop's time limit with
-/// the undo that follows.
-const STOP_CANCEL_WAIT: Duration = Duration::from_millis(1200);
+/// A stop waits this long for the receiver to be closed: a request under way can take
+/// `DEFAULT_TIMEOUT` to give up, and the cancel is written at once after that. What is left of
+/// the stop's time limit is for the undo that follows.
+const STOP_CANCEL_WAIT: Duration = Duration::from_millis(2300);
+/// The first read of the receiver is tried again this many times, this far apart, when it got
+/// no answer: with nothing paired no event would ever ask again.
+const START_READ_ATTEMPTS: u32 = 3;
+const START_READ_RETRY: Duration = Duration::from_secs(2);
 
 /// What the worker keeps for the receiver; nothing for a node that is not one.
 pub(super) struct Side {
@@ -27,6 +33,10 @@ pub(super) struct Side {
     shown: PairingView,
     /// A read of the list that a link-up asked for is under way.
     refreshing: bool,
+    /// Slots that had a link-up since the list read now under way began.
+    fresh: BTreeSet<u8>,
+    /// The first read of the receiver failed: tries left and when the next one is due.
+    first_read: Option<(u32, Instant)>,
 }
 
 impl Side {
@@ -38,16 +48,47 @@ impl Side {
             id: None,
             shown: PairingView::Idle,
             refreshing: false,
+            fresh: BTreeSet::new(),
+            first_read: None,
         }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.session.deadline()
+        let retry = self.first_read.map(|(_, due)| due);
+        [self.session.deadline(), retry].into_iter().flatten().min()
     }
 }
 
 fn valid_slot(index: u8) -> bool {
     (1..=MAX_SLOTS).contains(&index)
+}
+
+/// The list was never read, or it lacks the device: it is out of date.
+fn unlisted(list: Option<&[Paired]>, unit_id: &str) -> bool {
+    list.is_none_or(|l| l.iter().all(|p| p.unit_id != unit_id))
+}
+
+/// The slots that the list contradicts, each with whether the list has a device online there.
+/// `known` is what the worker has set up, `running` the slot of the setup under way (whose
+/// device is not known yet). A slot in `fresh` had a link-up since the read began: the list may
+/// be older than the device, so it says nothing of it.
+fn stale_slots(
+    known: &[(u8, &str)],
+    running: Option<u8>,
+    list: &[Paired],
+    fresh: &BTreeSet<u8>,
+) -> Vec<(u8, bool)> {
+    let slots = known.iter().map(|(i, id)| (*i, Some(*id)));
+    let slots = slots.chain(running.map(|i| (i, None)));
+    let mut stale: Vec<(u8, bool)> = Vec::new();
+    for (index, id) in slots.filter(|(i, _)| valid_slot(*i) && !fresh.contains(i)) {
+        let there = list.iter().find(|p| p.slot == index);
+        let differs = there.is_none_or(|p| id.is_some_and(|id| id != p.unit_id));
+        if differs && !stale.iter().any(|(i, _)| *i == index) {
+            stale.push((index, there.is_some_and(|p| p.online)));
+        }
+    }
+    stale
 }
 
 impl Worker {
@@ -58,9 +99,32 @@ impl Worker {
         if !self.pair.bolt {
             return;
         }
-        self.pair.ops = Some(Ops::spawn(self.channel.clone(), self.tx.clone()));
-        let (id, list) = refresh(&self.channel, true, &mut Cooldown::default());
+        let mut cooldown = Cooldown::default();
+        let (id, list) = refresh(&self.channel, true, &mut cooldown);
+        let failed = id.is_none() || list.is_err();
+        let ops = Ops::spawn(self.channel.clone(), self.tx.clone(), cooldown);
+        self.pair.ops = Some(ops);
         self.refreshed(id, list);
+        if failed {
+            let due = Instant::now() + START_READ_RETRY;
+            self.pair.first_read = Some((START_READ_ATTEMPTS, due));
+        }
+    }
+
+    /// Time for the next try of a first read that failed.
+    fn first_read_tick(&mut self) {
+        let Some((left, due)) = self.pair.first_read else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due {
+            return;
+        }
+        let again = left.checked_sub(1).filter(|n| *n > 0);
+        self.pair.first_read = again.map(|n| (n, now + START_READ_RETRY));
+        if !self.pair.refreshing {
+            self.ask_for_list();
+        }
     }
 
     /// A read of the list ended. A failed one leaves everything as it was: the next event
@@ -72,26 +136,27 @@ impl Worker {
         let (Ok(list), Some(id)) = (list, self.pair.id.clone()) else {
             return;
         };
+        self.pair.first_read = None;
         self.reconcile(&list);
         lock(&self.state).receiver_list(&id, list, &self.tx);
     }
 
     /// What the worker knows of a slot that the list no longer has, or has another device in,
-    /// is dropped.
+    /// is dropped; a device the list has online there is then set up from nothing.
     fn reconcile(&mut self, list: &[Paired]) {
         let running = self.running.as_ref().map(|r| r.index);
-        let known = self.known.iter().map(|(i, k)| (*i, Some(k.id.clone())));
-        let gone: Vec<u8> = known
-            .chain(running.map(|i| (i, None)))
-            .filter(|(i, id)| {
-                let there = list.iter().find(|p| p.slot == *i);
-                there.is_none_or(|p| id.as_ref().is_some_and(|id| *id != p.unit_id))
-            })
-            .map(|(i, _)| i)
-            .filter(|i| valid_slot(*i))
+        let known: Vec<(u8, &str)> = self
+            .known
+            .iter()
+            .map(|(i, k)| (*i, k.id.as_str()))
             .collect();
-        for index in gone {
+        let stale = stale_slots(&known, running, list, &self.pair.fresh);
+        self.pair.fresh.clear();
+        for (index, set_up) in stale {
             self.drop_slot(index);
+            if set_up {
+                self.set_up(index, MAX_RETRIES);
+            }
         }
     }
 
@@ -127,8 +192,13 @@ impl Worker {
                 slot,
                 written,
                 list,
+                reply,
+                answer,
             } => {
                 self.unpaired(slot, written, list);
+                // After the state has it: the caller may ask for the list at once.
+                // Fails only for a caller that gave up.
+                let _ = reply.send(answer);
                 Vec::new()
             }
         };
@@ -180,13 +250,16 @@ impl Worker {
         let view = self.pair.session.view();
         if view != self.pair.shown {
             self.pair.shown = view.clone();
-            lock(&self.state).set_pairing(view);
+            if let Some(id) = &self.pair.id {
+                lock(&self.state).publish_pairing(id, view);
+            }
         }
     }
 
     pub(super) fn session_tick(&mut self) {
         let commands = self.pair.session.tick(Instant::now());
         self.run_commands(commands);
+        self.first_read_tick();
     }
 
     /// Notices of the receiver go to the session. True when `report` was one.
@@ -204,6 +277,9 @@ impl Worker {
     pub(super) fn link_seen(&mut self, index: u8, online: bool) {
         if !self.pair.bolt || !valid_slot(index) {
             return;
+        }
+        if online {
+            self.pair.fresh.insert(index);
         }
         let commands = self.pair.session.link(index, online, Instant::now());
         self.run_commands(commands);
@@ -305,8 +381,9 @@ impl Worker {
         }
     }
 
-    /// For the stop: a session under way is cancelled on the receiver, and the wait for it
-    /// is bounded. Nothing else is written to the receiver after this.
+    /// For the stop: a session under way is cancelled on the receiver, and so is one that was
+    /// only asked to be cancelled; the wait for the receiver to be closed is bounded. Nothing
+    /// else is written to the receiver after this.
     pub(super) fn receiver_stop(&mut self) {
         let commands = self.pair.session.stop();
         self.publish_session();
@@ -314,22 +391,29 @@ impl Worker {
             return;
         };
         if let Some(Command::Cancel { pairing }) = commands.first() {
-            let (done, ended) = mpsc::channel();
-            let job = Job {
-                epoch: self.pair.session.epoch(),
-                op: Op::Cancel { pairing: *pairing },
-                done: Some(done),
-            };
-            ops.push_first(job);
-            // On a timeout the cancel is still being written: the undo goes on.
-            let _ = ended.recv_timeout(STOP_CANCEL_WAIT);
+            let epoch = self.pair.session.epoch();
+            ops.push_first(Job::new(epoch, Op::Release { pairing: *pairing }));
         }
-        ops.close();
+        // On a timeout the cancel is still to be written: the undo goes on.
+        ops.finish(STOP_CANCEL_WAIT);
+    }
+
+    /// The worker ends without a stop, a panic for one: the session ends with it and the
+    /// receiver is closed, if the node is still there to be asked.
+    pub(super) fn receiver_abandon(&mut self) {
+        if self.pair.session.active()
+            && let Some(ops) = &self.pair.ops
+        {
+            let epoch = self.pair.session.epoch();
+            ops.push_first(Job::new(epoch, Op::Release { pairing: true }));
+        }
+        self.receiver_gone();
     }
 
     /// The node is gone.
     pub(super) fn receiver_gone(&mut self) {
         self.pair.session.receiver_gone();
+        self.pair.first_read = None;
         if let Some(ops) = self.pair.ops.take() {
             ops.close();
         }
@@ -345,12 +429,15 @@ impl Worker {
             lock(&self.state).note_direct(id);
             return;
         }
-        let listed = self.pair.id.as_ref().is_none_or(|rid| {
-            let state = lock(&self.state);
-            let list = state.receivers.list(rid);
-            list.is_some_and(|l| l.iter().any(|p| p.unit_id == id))
-        });
-        if !listed && !self.pair.refreshing {
+        let state = lock(&self.state);
+        let list = self
+            .pair
+            .id
+            .as_ref()
+            .and_then(|rid| state.receivers.list(rid));
+        let unlisted = unlisted(list, id);
+        drop(state);
+        if unlisted && !self.pair.refreshing {
             self.ask_for_list();
         }
     }
@@ -361,5 +448,77 @@ impl Worker {
         if let Some(ops) = &self.pair.ops {
             ops.push(Job::new(0, Op::Refresh { id: want_id }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hidpp::pairing::Kind;
+
+    fn listed(slot: u8, id: &str, online: bool) -> Paired {
+        Paired {
+            slot,
+            unit_id: id.into(),
+            kind: Kind::Mouse,
+            name: "d".into(),
+            online,
+        }
+    }
+
+    fn stale(known: &[(u8, &str)], running: Option<u8>, list: &[Paired]) -> Vec<(u8, bool)> {
+        stale_slots(known, running, list, &BTreeSet::new())
+    }
+
+    #[test]
+    fn a_device_the_list_lacks_means_the_list_is_old() {
+        let list = [listed(1, "AA", true)];
+        assert!(!unlisted(Some(&list), "AA"));
+        assert!(unlisted(Some(&list), "BB"));
+        // Never read, the id of the receiver included: nothing is known either.
+        assert!(unlisted(None, "AA"));
+    }
+
+    #[test]
+    fn a_slot_with_the_same_device_is_left_alone() {
+        let list = [listed(1, "AA", true)];
+        assert!(stale(&[(1, "AA")], None, &list).is_empty());
+    }
+
+    #[test]
+    fn another_device_in_the_slot_drops_the_old_one_and_sets_the_new_one_up() {
+        let list = [listed(1, "BB", true)];
+        assert_eq!(stale(&[(1, "AA")], None, &list), [(1, true)]);
+        // Also when the setup under way is the new device's: it is done again from nothing.
+        assert_eq!(stale(&[(1, "AA")], Some(1), &list), [(1, true)]);
+        // A new device that is away is set up when it connects.
+        let away = [listed(1, "BB", false)];
+        assert_eq!(stale(&[(1, "AA")], None, &away), [(1, false)]);
+    }
+
+    #[test]
+    fn an_empty_slot_drops_what_the_worker_has_there() {
+        assert_eq!(stale(&[(2, "AA")], None, &[]), [(2, false)]);
+        assert_eq!(stale(&[], Some(2), &[]), [(2, false)]);
+    }
+
+    #[test]
+    fn a_setup_under_way_for_a_listed_slot_stays() {
+        assert!(stale(&[], Some(1), &[listed(1, "BB", true)]).is_empty());
+    }
+
+    #[test]
+    fn a_slot_with_a_link_up_since_the_read_began_is_not_judged() {
+        let fresh = BTreeSet::from([1]);
+        assert!(stale_slots(&[(1, "AA")], Some(1), &[], &fresh).is_empty());
+        let other = [listed(1, "BB", true)];
+        assert!(stale_slots(&[(1, "AA")], None, &other, &fresh).is_empty());
+        // The other slots still are.
+        assert_eq!(stale_slots(&[(2, "CC")], None, &[], &fresh), [(2, false)]);
+    }
+
+    #[test]
+    fn slots_outside_the_receiver_are_not_dropped() {
+        assert!(stale(&[(0xFF, "AA")], Some(0), &[]).is_empty());
     }
 }

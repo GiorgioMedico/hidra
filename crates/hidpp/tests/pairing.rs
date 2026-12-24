@@ -6,6 +6,7 @@
 
 use hidpp::pairing::{self, Click, Failure, Found, Kind, Notice, Paired, Passkey};
 use hidpp::{Channel, Error, MockLink, Report};
+use std::time::{Duration, Instant};
 
 const INFO_1: &str = "> 10 FF 83 B5 51 00 00\n\
     < 11 FF 83 B5 51 02 34 B0 12 34 56 78 01 00 02 0A 01 00 00 00\n";
@@ -256,6 +257,29 @@ fn unpair_reads_again_then_writes_slot_only() {
         "{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n< 10 FF 82 C1 00 00 00\n"
     );
     pairing::unpair(&channel(&t), 1, "12345678").unwrap();
+}
+
+#[test]
+fn cancel_nowait_writes_and_waits_for_no_answer() {
+    // No answer in the script: a wait would run into the timeout.
+    let both =
+        format!("> 11 FF 82 C1 02 00 {ZERO6} 00 14 00 00 00 00 00 00\n> 10 FF 80 C0 1E 02 00\n");
+    let begin = Instant::now();
+    pairing::cancel_nowait(&channel(&both), true).unwrap();
+    pairing::cancel_nowait(&channel("> 10 FF 80 C0 1E 02 00\n"), false).unwrap();
+    assert!(begin.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn unpair_after_its_deadline_writes_nothing() {
+    // The slot is read; the script has no write step: one would panic the mock.
+    let err = pairing::unpair_before(&channel(INFO_1), 1, "12345678", Instant::now()).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err:?}");
+    let t = format!(
+        "{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n< 10 FF 82 C1 00 00 00\n"
+    );
+    let later = Instant::now() + Duration::from_secs(60);
+    pairing::unpair_before(&channel(&t), 1, "12345678", later).unwrap();
 }
 
 #[test]

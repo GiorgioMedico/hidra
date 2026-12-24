@@ -206,6 +206,8 @@ fn temp_path(test: &str) -> PathBuf {
     dir.join("config.toml")
 }
 
+const CHANNELS_SETTLE: Duration = Duration::from_millis(150);
+
 struct Harness {
     channel: Arc<Channel>,
     state: Arc<Mutex<State>>,
@@ -213,6 +215,9 @@ struct Harness {
     done: Receiver<()>,
     /// (device name, percent) of every low-battery hook call.
     lows: Arc<Mutex<Vec<(String, u8)>>>,
+    /// The script reads the Easy-Switch channels, after the device is recorded.
+    reads_channels: bool,
+    channels_told: std::cell::Cell<bool>,
 }
 
 fn start(script: &str, config: Config, path: PathBuf, read_only: bool) -> Harness {
@@ -235,6 +240,17 @@ fn start_with(
     read_only: bool,
     exec: Option<Executor>,
 ) -> Harness {
+    start_product(script, config, path, read_only, exec, BOLT_PRODUCT_ID)
+}
+
+fn start_product(
+    script: &str,
+    config: Config,
+    path: PathBuf,
+    read_only: bool,
+    exec: Option<Executor>,
+    product: u16,
+) -> Harness {
     let (r, w) = MockLink::from_trace(script);
     let channel = Arc::new(Channel::new(r, w));
     let (change_tx, changes) = mpsc::channel();
@@ -254,7 +270,7 @@ fn start_with(
     let (done_tx, done) = mpsc::channel();
     let (ch, st) = (channel.clone(), state.clone());
     thread::spawn(move || {
-        run(ch, BOLT_PRODUCT_ID, st);
+        run(ch, product, st);
         let _ = done_tx.send(());
     });
     Harness {
@@ -263,22 +279,35 @@ fn start_with(
         changes,
         done,
         lows,
+        reads_channels: script.contains(channel_reads().lines().next().unwrap()),
+        channels_told: std::cell::Cell::new(false),
     }
 }
 
 impl Harness {
     fn expect_changes(&self, n: usize) {
         for i in 0..n {
-            let id = self
-                .changes
-                .recv_timeout(WAIT)
-                .unwrap_or_else(|e| panic!("change {} of {n} not reported: {e}", i + 1));
-            assert_eq!(id, ID);
+            self.change(i, n);
+            // The first setup reads the channels after the device is recorded and tells so; a
+            // later one finds the same channels and tells nothing more.
+            if self.reads_channels && !self.channels_told.replace(true) {
+                self.change(i, n);
+            }
         }
+    }
+
+    fn change(&self, i: usize, n: usize) {
+        let id = self
+            .changes
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|e| panic!("change {} of {n} not reported: {e}", i + 1));
+        assert_eq!(id, ID);
     }
 
     /// Performs the sentinel read (ending the script) and waits for `run` to return.
     fn finish(&self) {
+        // The channel reads of the last setup come after its signal.
+        thread::sleep(CHANNELS_SETTLE);
         let req = Report::new_long(1, 0x0D, 0x2B, &[0]);
         let reply = self.channel.request(req, DEFAULT_TIMEOUT).unwrap();
         assert_eq!(&reply.params[1..3], &[0x27, 0x0F]);
@@ -536,6 +565,22 @@ fn example_divert() -> String {
         &[0x22, 0x23, 0x23, 0x33, 0x23, 0xA2],
         &echoed("11 01 10 2B 01 00"),
     )
+}
+
+/// A device that is not behind a Bolt receiver has no Easy-Switch channels read, until
+/// Bluetooth is supported: the script has none, and any read would be an unexpected write.
+#[test]
+fn a_direct_device_reads_no_channels() {
+    const OTHER_PRODUCT: u16 = 0xB034;
+    let path = temp_path("direct");
+    let setup = bring_up(&apply_1600()).replace(&channel_reads(), "");
+    let direct = |text: &str| text.replace("11 01 ", "11 FF ").replace("10 01 ", "10 FF ");
+    let script = direct(&setup) + SENTINEL;
+    let h = start_product(&script, known_config(), path, false, None, OTHER_PRODUCT);
+    h.expect_changes(1);
+    assert!(h.state().live[ID].online);
+    assert!(h.state().live[ID].channels.is_none());
+    h.finish();
 }
 
 #[test]

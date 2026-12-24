@@ -9,7 +9,7 @@ use crate::input::Bindings;
 use crate::profiles::{self, Baseline, Written};
 use crate::state::{Live, State};
 use crate::validate::Caps;
-use crate::worker::{Known, WorkerMsg, check_low_battery, lock};
+use crate::worker::{DIRECT_INDEX, Known, WorkerMsg, check_low_battery, lock};
 use hidpp::Channel;
 use hidpp::device::Device;
 use hidpp::features::battery::{self, Battery};
@@ -193,8 +193,6 @@ impl Setup {
         profiles::note_refusals(&mut baseline, (&settings, &diverted), progress.refused);
         out.baseline = Some(baseline);
         out.written = Some(Written { settings, diverted });
-        // After the settings are applied; a failure is no error of the setup and starts no retry.
-        let channels = read_channels(&dev);
         let live = Live {
             name,
             online: true,
@@ -202,15 +200,26 @@ impl Setup {
             caps: Some(caps),
             errors: progress.errors,
             handle: Some((self.tx.clone(), self.index)),
-            channels,
+            channels: None,
         };
-        let mut state = lock(&self.state);
-        state.device_up(&id, live, snapshot);
-        if let Some(b) = battery {
-            check_low_battery(&mut state, &id, &b);
+        {
+            let mut state = lock(&self.state);
+            state.device_up(&id, live, snapshot);
+            if let Some(b) = battery {
+                check_low_battery(&mut state, &id, &b);
+            }
+        }
+        // After the device is recorded: a silent answer must not delay that. A failure is no
+        // error of the setup, starts no retry and keeps the channels that were known.
+        if self.index != DIRECT_INDEX
+            && let Some(channels) = read_channels(&dev)
+        {
+            lock(&self.state).set_channels(&id, channels);
         }
         // Saved, or another application in front, while this setup ran for a device that still
-        // counted as offline: nobody else asks for it to be applied.
+        // counted as offline, or while the channels were read: nobody else asks for it to be
+        // applied, the worker having its setup under way.
+        let state = lock(&self.state);
         let now = saved(&state, &id);
         if wanted.settings.is_some() && now != (wanted.settings.clone(), wanted.threshold) {
             let _ = self

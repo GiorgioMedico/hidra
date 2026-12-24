@@ -106,14 +106,15 @@ impl Receivers {
     /// `Some(true)`: a receiver lists the device. `Some(false)`: one list was read and none
     /// has it. `None`: not known.
     pub fn paired(&self, id: &str) -> Option<bool> {
-        if self.direct.contains(id) || self.by_id.is_empty() {
-            return None;
+        let listed = self
+            .by_id
+            .values()
+            .any(|r| r.list.iter().any(|p| p.unit_id == id));
+        // A receiver that lists it wins over "came through no receiver" (it was paired since).
+        if listed {
+            return Some(true);
         }
-        Some(
-            self.by_id
-                .values()
-                .any(|r| r.list.iter().any(|p| p.unit_id == id)),
-        )
+        (!self.direct.contains(id) && !self.by_id.is_empty()).then_some(false)
     }
 
     pub fn note_direct(&mut self, id: &str) {
@@ -130,6 +131,12 @@ impl Receivers {
             .replace(view.clone())
             .unwrap_or(PairingView::Idle)
             != view
+    }
+
+    /// The view of the session as its worker shows it: only the receiver that has the session
+    /// may. Whether the view changed.
+    pub fn publish(&mut self, id: &str, view: PairingView) -> bool {
+        self.owner.as_deref() == Some(id) && self.set_pairing(view)
     }
 
     pub fn owner(&self) -> Option<(&str, &mpsc::Sender<WorkerMsg>)> {
@@ -212,6 +219,28 @@ mod tests {
         r.note_direct("B0000009");
         assert_eq!(r.paired("B0000009"), None);
         assert_eq!(Receivers::default().paired("A0000001"), None);
+    }
+
+    #[test]
+    fn a_device_one_list_has_is_paired_whatever_else_is_known() {
+        let mut r = with(2);
+        r.note_direct("A0000001");
+        assert_eq!(r.paired("A0000001"), Some(true));
+    }
+
+    #[test]
+    fn only_the_receiver_with_the_session_shows_it() {
+        let (tx, _rx) = mpsc::channel();
+        let mut r = with(2);
+        r.set_list("other", list(2), &tx);
+        r.reserve("r").unwrap();
+        let failed = PairingView::Failed {
+            reason: hidra_config::FAIL_FAILED.into(),
+        };
+        assert!(!r.publish("other", failed.clone()));
+        assert_eq!(r.pairing(), PairingView::Searching { found: vec![] });
+        assert!(r.publish("r", failed.clone()));
+        assert_eq!(r.pairing(), failed);
     }
 
     #[test]

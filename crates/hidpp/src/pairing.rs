@@ -13,6 +13,10 @@ use crate::receiver::{
 };
 use crate::{Channel, DEFAULT_TIMEOUT, Error, Report, Result};
 use std::fmt;
+use std::time::{Duration, Instant};
+
+/// A deadline that is never reached.
+const NO_DEADLINE: Duration = Duration::from_secs(24 * 3600);
 
 /// HID++ 1.0 sub ids: write and read a long register.
 const SET_LONG_REGISTER: u8 = 0x82;
@@ -144,19 +148,27 @@ fn read(ch: &Channel, register: u8, params: &[u8]) -> Result<[u8; 16]> {
     Ok(reply.params)
 }
 
-fn write_pairing(ch: &Channel, params: &[u8]) -> Result<()> {
-    let req = Report::new_long(RECEIVER_INDEX, SET_LONG_REGISTER, REG_PAIRING, params);
-    ch.request(req, DEFAULT_TIMEOUT).map(drop)
+fn pairing_report(params: &[u8]) -> Report {
+    Report::new_long(RECEIVER_INDEX, SET_LONG_REGISTER, REG_PAIRING, params)
 }
 
-fn write_discovery(ch: &Channel, seconds: u8, action: u8) -> Result<()> {
-    let req = Report::new_short(
+fn discovery_report(seconds: u8, action: u8) -> Report {
+    Report::new_short(
         RECEIVER_INDEX,
         SET_REGISTER,
         REG_DISCOVERY,
         &[seconds, action],
-    );
-    ch.request(req, DEFAULT_TIMEOUT).map(drop)
+    )
+}
+
+fn write_pairing(ch: &Channel, params: &[u8]) -> Result<()> {
+    ch.request(pairing_report(params), DEFAULT_TIMEOUT)
+        .map(drop)
+}
+
+fn write_discovery(ch: &Channel, seconds: u8, action: u8) -> Result<()> {
+    ch.request(discovery_report(seconds, action), DEFAULT_TIMEOUT)
+        .map(drop)
 }
 
 /// Identifies one receiver; shown to nobody.
@@ -262,11 +274,24 @@ pub fn pair(ch: &Channel, found: &Found) -> Result<()> {
     write_pairing(ch, &params)
 }
 
-pub fn cancel_pairing(ch: &Channel) -> Result<()> {
+fn cancel_pairing_params() -> Vec<u8> {
     let mut params = vec![PAIR_CANCEL, 0];
     params.extend_from_slice(&[0; 6]);
     params.extend_from_slice(&[0, ENTROPY_KEYBOARD]);
-    write_pairing(ch, &params)
+    params
+}
+
+pub fn cancel_pairing(ch: &Channel) -> Result<()> {
+    write_pairing(ch, &cancel_pairing_params())
+}
+
+/// Writes what `cancel_pairing` and `cancel_discovery` write, without waiting for an answer:
+/// for the stop, which cannot spare the time an answer may take.
+pub fn cancel_nowait(ch: &Channel, pairing: bool) -> Result<()> {
+    if pairing {
+        ch.send(pairing_report(&cancel_pairing_params()))?;
+    }
+    ch.send(discovery_report(DISCOVERY_CANCEL_SECONDS, DISCOVERY_CANCEL))
 }
 
 /// Unpairs `slot` only if it still holds `unit_id`: the slot is read right before the
@@ -274,8 +299,17 @@ pub fn cancel_pairing(ch: &Channel) -> Result<()> {
 /// The write is not retried; after an error, a timeout included, the caller reads the
 /// list again to see whether the slot is gone.
 pub fn unpair(ch: &Channel, slot: u8, unit_id: &str) -> Result<()> {
+    unpair_before(ch, slot, unit_id, Instant::now() + NO_DEADLINE)
+}
+
+/// Like `unpair`, but a caller that gave up at `deadline` gets `Error::Invalid` instead of
+/// the write, which comes after the read of the slot.
+pub fn unpair_before(ch: &Channel, slot: u8, unit_id: &str, deadline: Instant) -> Result<()> {
     match read_info(ch, slot)? {
         Some(info) if info.unit_id.eq_ignore_ascii_case(unit_id) => {
+            if Instant::now() >= deadline {
+                return Err(Error::Invalid("too late: nothing was written".into()));
+            }
             write_pairing(ch, &[UNPAIR, slot])
         }
         Some(_) => Err(Error::Invalid(format!("slot {slot} holds another device"))),

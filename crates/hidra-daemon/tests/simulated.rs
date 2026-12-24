@@ -538,7 +538,11 @@ fn a_switch_during_the_first_setup() {
         });
         rig.wait(&what, |r| r.hook_was_called() || r.online());
         rig.wait(&what, |r| r.online() && r.as_configured());
+        // The hook can still come, in the reads of the Easy-Switch channels after the device is
+        // recorded; the switch it asks for then is done once the focus has settled.
+        thread::sleep(Duration::from_millis(40));
         let last = !rig.hook_was_called();
+        rig.wait(&what, |r| r.as_configured());
         quiet(&rig);
         assert!(rig.as_configured(), "{what}");
         rig.unplug();

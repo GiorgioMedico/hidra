@@ -538,6 +538,8 @@ impl Session {
                 Vec::new()
             }
             Outcome::Refused => self.fail(FAIL_FAILED, true),
+            // The passkey came, so the write got through: nothing to check.
+            Outcome::Unknown if matches!(self.phase, Phase::Passkey { .. }) => Vec::new(),
             Outcome::Unknown => self.verify(found, None, FAIL_FAILED, now, Open::Maybe),
         }
     }
@@ -1104,6 +1106,15 @@ mod tests {
         let mut s = connecting(vec![]);
         assert!(s.paired(s.epoch(), Outcome::Ok, at(200)).is_empty());
         assert!(s.active());
+    }
+
+    #[test]
+    fn an_unknown_pair_write_is_ignored_once_the_passkey_came() {
+        let mut s = connecting(vec![]);
+        s.notice(Notice::Passkey("000005".into()), at(150));
+        // The write got through: the device is showing its passkey.
+        assert!(s.paired(s.epoch(), Outcome::Unknown, at(200)).is_empty());
+        assert!(matches!(s.view(), PairingView::Passkey { .. }));
     }
 
     #[test]

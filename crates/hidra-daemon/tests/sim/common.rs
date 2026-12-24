@@ -127,6 +127,12 @@ struct Mouse {
     receiver: SimReceiver,
     /// The Easy-Switch channels (0-based) the mouse was sent to.
     switched: Vec<u8>,
+    /// The unit id the mouse gives when asked who it is, instead of the recorded one.
+    unit: Option<[u8; 4]>,
+    /// The hosts info feature (what the channels are read from) gets no answer.
+    silent_hosts: bool,
+    /// How long each request to the mouse takes to be answered.
+    latency: Duration,
 }
 
 #[derive(Clone)]
@@ -218,6 +224,9 @@ impl Mouse {
             self.switched.push(request[4]);
             return Vec::new();
         }
+        if request[1] == 1 && self.silent_hosts && request[2] == 0x0B {
+            return Vec::new();
+        }
         let control = u16::from_be_bytes([request[4], request[5]]);
         let control_write = what == SET_CONTROL;
         let failing = control_write && self.fail_control == Some(control);
@@ -263,9 +272,13 @@ impl Mouse {
             request.to_vec()
         } else {
             let reply = self.known.get(request);
-            reply
+            let mut reply = reply
                 .unwrap_or_else(|| panic!("never recorded: {request:02X?}"))
-                .clone()
+                .clone();
+            if let (Some(unit), [0x02, 0x0B]) = (self.unit, what) {
+                reply[5..9].copy_from_slice(&unit);
+            }
+            reply
         }
     }
 
@@ -313,15 +326,21 @@ impl Read for ToHost {
 
 impl Write for Sim {
     fn write(&mut self, request: &[u8]) -> io::Result<usize> {
-        let hook = {
+        let (hook, latency) = {
             let mut mouse = self.mouse();
             mouse.requests += 1;
             let n = mouse.requests;
-            mouse.hook.take_if(|(at, _)| *at == n)
+            let latency = if request[1] == RECEIVER {
+                Duration::ZERO
+            } else {
+                mouse.latency
+            };
+            (mouse.hook.take_if(|(at, _)| *at == n), latency)
         };
         if let Some((_, call)) = hook {
             call();
         }
+        thread::sleep(latency);
         let mut mouse = self.mouse();
         let reply = mouse.answer(request);
         if !reply.is_empty() {
@@ -378,6 +397,7 @@ struct Rig {
     /// `DeviceChanged` signals.
     changes: Arc<AtomicUsize>,
     worker: JoinHandle<()>,
+    tmp: Option<TempDir>,
 }
 
 /// A worker that has just started on the simulated mouse, with the example config. `hook` is
@@ -387,15 +407,37 @@ fn start(
     at: usize,
     hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
 ) -> Rig {
+    start_with(test, at, hook, |_| {})
+}
+
+/// The folder of a rig, removed when the rig goes, also when its test fails.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Like `start`, with the simulated mouse changed before the worker sees it.
+fn start_with(
+    test: &str,
+    at: usize,
+    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+    tweak: impl FnOnce(&mut Mouse),
+) -> Rig {
     let dir = std::env::temp_dir().join(format!("hidra-sim-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    rig(dir.join("config.toml"), at, hook)
+    let mut rig = rig(dir.join("config.toml"), at, hook, tweak);
+    rig.tmp = Some(TempDir(dir));
+    rig
 }
 
 fn rig(
     path: PathBuf,
     at: usize,
     hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+    tweak: impl FnOnce(&mut Mouse),
 ) -> Rig {
     let text = [
         include_str!("../../../../tests/fixtures/example-config.toml"),
@@ -432,9 +474,16 @@ fn rig(
         hook: None,
         receiver: SimReceiver::default(),
         switched: Vec::new(),
+        unit: None,
+        silent_hosts: false,
+        latency: Duration::ZERO,
     })));
     let (s, st) = (sim.clone(), state.clone());
-    sim.mouse().hook = Some((at, Box::new(move || hook(&s, &st))));
+    {
+        let mut mouse = sim.mouse();
+        mouse.hook = Some((at, Box::new(move || hook(&s, &st))));
+        tweak(&mut mouse);
+    }
     let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
     let st = state.clone();
     Rig {
@@ -444,6 +493,7 @@ fn rig(
         api: Arc::new(HidraApi::new(state.clone())),
         state,
         worker: thread::spawn(move || run(channel, BOLT_PRODUCT_ID, st)),
+        tmp: None,
     }
 }
 
@@ -464,6 +514,11 @@ impl Rig {
             .and_then(|a| Some((a, &device.apps.get(a)?.settings)));
         let caps = state.live.get(ID).and_then(|l| l.caps.as_ref());
         let Some(caps) = caps else { return false };
+        // The channels are read after the device is recorded; a signal of theirs is still to
+        // come until they are there.
+        if state.live[ID].channels.is_none() {
+            return false;
+        }
         let wanted = hidra_daemon::profiles::clean(&device.default, app, caps).effective;
         let bound = wanted
             .buttons
@@ -547,6 +602,16 @@ struct SimReceiver {
     silent: bool,
     /// Registers written, as sent, other than the flags.
     writes: Vec<Vec<u8>>,
+    /// The write that starts a pairing is done but never answered.
+    mute_pair: bool,
+    /// The next this many reads of the receiver id get no answer.
+    mute_id: u32,
+    /// The next this many reads of a slot get no answer.
+    mute_info: u32,
+    /// `[seconds, action]` of every discovery write that was answered or not, in order.
+    discovery_writes: Vec<[u8; 2]>,
+    /// When each request to the receiver came.
+    req_times: Vec<Instant>,
 }
 
 fn paired(unit: [u8; 4], kind: u8, name: &str, connected: bool) -> Option<SimPaired> {
@@ -576,18 +641,27 @@ impl Default for SimReceiver {
             pairing_open: false,
             silent: false,
             writes: Vec::new(),
+            mute_pair: false,
+            mute_id: 0,
+            mute_info: 0,
+            discovery_writes: Vec::new(),
+            req_times: Vec::new(),
         }
     }
 }
 
 impl SimReceiver {
     fn answer(&mut self, request: &[u8], mouse_up: bool) -> Vec<u8> {
+        self.req_times.push(Instant::now());
         if self.silent {
             return Vec::new();
         }
         let (sub, register) = (request[2], request[3]);
         let echo = request.to_vec();
+        let mute = |count: &mut u32| std::mem::take(count).checked_sub(1).map(|n| *count = n);
         match (sub, register) {
+            (0x83, 0xFB) if mute(&mut self.mute_id).is_some() => Vec::new(),
+            (0x83, 0xB5) if mute(&mut self.mute_info).is_some() => Vec::new(),
             (0x81, 0x00) => vec![0x10, 0xFF, 0x81, 0, self.flags[0], self.flags[1], self.flags[2]],
             (0x80, 0x00) => {
                 self.flags = [request[4], request[5], request[6]];
@@ -596,6 +670,7 @@ impl SimReceiver {
             (0x83, 0xFB) => long(&[&[0x11, 0xFF, 0x83, 0xFB][..], &self.id].concat()),
             (0x83, 0xB5) => self.info(request[4], mouse_up),
             (0x80, 0xC0) => {
+                self.discovery_writes.push([request[4], request[5]]);
                 self.discovery_open = request[5] == 1;
                 self.writes.push(echo.clone());
                 echo
@@ -627,11 +702,15 @@ impl SimReceiver {
 
     fn pairing(&mut self, request: &[u8]) -> Vec<u8> {
         self.writes.push(request.to_vec());
+        let unanswered = self.mute_pair && request[4] == 1;
         match request[4] {
             1 => self.pairing_open = true,
             2 => self.pairing_open = false,
             3 => self.slots[usize::from(request[5]) - 1] = None,
             _ => {}
+        }
+        if unanswered {
+            return Vec::new();
         }
         request.to_vec()
     }

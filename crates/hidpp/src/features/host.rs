@@ -5,6 +5,7 @@
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::features::{CHANGE_HOST, HOSTS_INFO};
+use std::time::{Duration, Instant};
 
 const FN_CURRENT: u8 = 0;
 const FN_SWITCH: u8 = 1;
@@ -26,11 +27,22 @@ pub fn current(dev: &Device) -> Result<(u8, u8)> {
 /// Switch the device to `host`. The device leaves the channel and never
 /// replies, so this only writes. `host >= count` is `Err(Invalid)`.
 pub fn switch(dev: &Device, host: u8) -> Result<()> {
+    switch_before(dev, host, Instant::now() + NO_DEADLINE)
+}
+
+/// A deadline that is never reached.
+const NO_DEADLINE: Duration = Duration::from_secs(24 * 3600);
+
+/// Like `switch`, but not after `deadline`: `Err(Invalid)` and nothing is sent.
+pub fn switch_before(dev: &Device, host: u8, deadline: Instant) -> Result<()> {
     let (count, _) = current(dev)?;
     if host >= count {
         return Err(Error::Invalid(format!(
             "host {host} out of range (device has {count})"
         )));
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Invalid("too late: nothing was sent".into()));
     }
     dev.send(CHANGE_HOST, FN_SWITCH, &[host])
 }

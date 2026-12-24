@@ -384,6 +384,14 @@ fn switch_sends_without_waiting_for_a_reply() {
     host::switch(&d, 2).unwrap();
 }
 
+#[test]
+fn switch_after_its_deadline_sends_nothing() {
+    // The count is read; the script has no write: one would panic the mock.
+    let d = dev_with(&[exchange(IDX_CHANGE_HOST, 0, &[], &[3, 0])]);
+    let late = host::switch_before(&d, 2, std::time::Instant::now());
+    assert!(matches!(late, Err(Error::Invalid(_))), "{late:?}");
+}
+
 const SET_CID_REPORTING: u8 = 3;
 
 /// Table row of the real mouse by CID, from `controls.trace`.
