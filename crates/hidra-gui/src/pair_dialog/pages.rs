@@ -503,6 +503,8 @@ impl Search {
     pub fn new() -> Search {
         let root = column();
         root.set_valign(gtk::Align::Fill);
+        // The list fills the width; the texts stay centred.
+        root.set_halign(gtk::Align::Fill);
         root.set_margin_top(SEARCH_TOP);
         root.append(&badge("system-search-symbolic", Tone::Plain));
         root.append(&title_label(HOW_TO.tr()));
