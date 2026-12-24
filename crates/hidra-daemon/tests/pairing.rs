@@ -116,8 +116,13 @@ impl Rig {
     /// A second worker on a second simulated mouse, for the state of this rig: the service
     /// after a worker was lost and the node came back.
     fn second_worker(&self) -> (Sim, JoinHandle<()>) {
+        self.second_receiver(|_| {})
+    }
+
+    fn second_receiver(&self, tweak: impl FnOnce(&mut Mouse)) -> (Sim, JoinHandle<()>) {
         let (wire, to_host) = mpsc::channel();
         let sim = new_sim(wire);
+        tweak(&mut sim.mouse());
         let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
         let st = self.state.clone();
         (
@@ -571,6 +576,9 @@ fn unpairing_at_every_request_of_a_setup() {
             let state = rig.state.lock().unwrap();
             let live = state.live.get(ID).map(|l| (l.online, l.handle.is_some()));
             assert!(live.is_none_or(|l| l == (false, false)), "{what}: {live:?}");
+            // The device was removed in Hidra, whatever the setup under way did meanwhile.
+            assert_eq!(state.paired(ID), Some(false), "{what}");
+            assert!(state.config.devices[ID].removed, "{what}");
             drop(state);
         }
         rig.unplug();
@@ -1440,8 +1448,134 @@ fn a_device_unpaired_by_another_program_is_not_removed() {
     rig.sim.mouse().receiver.slots[0] = None;
     rig.raise(vec![0x10, 1, 0x40, 0x02, 0, 0, 0]);
     rig.wait("offline", |r| !r.online());
+    // The notice makes the worker read the list, once.
+    rig.wait("list read", |r| r.rows(ID).is_empty());
+    let reads = rig.sim.mouse().receiver.req_times.len();
     thread::sleep(Duration::from_millis(300));
-    assert_ne!(rig.view(ID).paired, Some(false));
+    assert_eq!(
+        rig.sim.mouse().receiver.req_times.len(),
+        reads,
+        "read again"
+    );
+    assert_eq!(rig.view(ID).paired, None);
     assert!(!rig.state.lock().unwrap().config.devices[ID].removed);
+    rig.unplug();
+}
+
+/// The id of the worker the mouse is online through.
+fn worker_of(state: &Mutex<State>) -> Option<u64> {
+    let state = state.lock().unwrap();
+    state
+        .live
+        .get(ID)
+        .filter(|l| l.online)
+        .and_then(|l| l.handle.as_ref().map(|h| h.2))
+}
+
+/// Two receivers: the mouse was on A and comes up on B, in the same slot number. Returns the rig
+/// of A, B's simulator and worker, and the id of B's worker.
+fn mouse_moved_to_another_receiver(test: &str) -> (Rig, Sim, JoinHandle<()>, u64) {
+    let rig = Rig::ready(test);
+    let on_a = worker_of(&rig.state).unwrap();
+    let (b, worker_b) = rig.second_receiver(|m| {
+        m.receiver.id = [0xCD; 16];
+        m.up = false;
+        m.receiver.slots[0].as_mut().unwrap().connected = false;
+    });
+    rig.wait("B listed", |r| r.receivers().len() == 2);
+    {
+        let mut m = b.mouse();
+        m.up = true;
+        m.receiver.slots[0].as_mut().unwrap().connected = true;
+        m.send(link_up(1));
+    }
+    rig.wait("through B", |r| {
+        worker_of(&r.state).is_some_and(|w| w != on_a)
+    });
+    rig.wait("set up through B", |_| !b.mouse().diverted.is_empty());
+    {
+        // A's mouse is gone from A.
+        let mut m = rig.sim.mouse();
+        m.up = false;
+        m.diverted.clear();
+    }
+    let on_b = worker_of(&rig.state).unwrap();
+    (rig, b, worker_b, on_b)
+}
+
+/// B's mouse works: its button gives a key, and the device is online through B.
+fn works_through(rig: &Rig, b: &Sim, on_b: u64) {
+    assert_eq!(
+        worker_of(&rig.state),
+        Some(on_b),
+        "taken offline, or through another worker"
+    );
+    b.mouse().press(0x53, true);
+    rig.wait("pressed", |r| !r.keys.down().is_empty());
+    b.mouse().press(0x53, false);
+    rig.wait("released", |r| r.keys.down().is_empty());
+}
+
+/// Stops every worker that is still there (a plugged-out one is a dead sender) and waits for
+/// each: nothing is left diverted on B.
+fn stopped_with_nothing_diverted(rig: &Rig, b: &Sim) {
+    let (done, stopped) = mpsc::channel();
+    let mut state = rig.state.lock().unwrap();
+    state.stopping = true;
+    let asked = (state.workers.iter())
+        .filter(|w| w.send(WorkerMsg::Shutdown { done: done.clone() }).is_ok())
+        .count();
+    drop(state);
+    for _ in 0..asked {
+        stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stopped");
+    }
+    let left = b.mouse().diverted.clone();
+    assert!(left.is_empty(), "left diverted: {left:?}");
+}
+
+/// The old receiver's link-down for the slot the mouse had there does not touch the mouse that
+/// works through the other receiver.
+#[test]
+fn a_late_link_down_of_the_old_receiver_leaves_the_mouse_on_the_other_one() {
+    let (rig, b, worker_b, on_b) = mouse_moved_to_another_receiver("late_down_other_receiver");
+    rig.sim.mouse().link_down_at(1);
+    thread::sleep(Duration::from_millis(400));
+    works_through(&rig, &b, on_b);
+    stopped_with_nothing_diverted(&rig, &b);
+    b.mouse().wire = None;
+    worker_b.join().unwrap();
+    rig.unplug();
+}
+
+/// Unplugging the old receiver does not take the mouse offline either.
+#[test]
+fn unplugging_the_old_receiver_leaves_the_mouse_on_the_other_one() {
+    let (rig, b, worker_b, on_b) = mouse_moved_to_another_receiver("unplug_old_receiver");
+    rig.sim.mouse().wire = None;
+    rig.wait("A's worker ended", |r| r.worker.is_finished());
+    works_through(&rig, &b, on_b);
+    stopped_with_nothing_diverted(&rig, &b);
+    b.mouse().wire = None;
+    worker_b.join().unwrap();
+    rig.unplug();
+}
+
+/// A read of the list that a link event overtakes: the row follows the event, not the read.
+#[test]
+fn a_link_down_during_a_list_read_is_not_lost() {
+    let rig = Rig::ready("link_during_read");
+    rig.seat(5, [0xC0, 0, 0, 5], 2, "Newcomer");
+    let sim = rig.sim.clone();
+    let at = rig.requests() + 3;
+    rig.sim.mouse().hook = Some((
+        at,
+        Box::new(move || sim.mouse().send(vec![0x10, 5, 0x41, 0x10, 0x40, 0, 0])),
+    ));
+    rig.raise(link_up(5));
+    rig.wait("the read was made", |r| r.rows("C0000005").len() == 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.rows("C0000005"), [(5, false)]);
     rig.unplug();
 }

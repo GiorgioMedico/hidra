@@ -68,6 +68,12 @@ impl HidraApi {
             return Err(ApiError::Invalid("nothing to undo".to_string()));
         };
         let mut config = undo.before.clone();
+        for (id, device) in &mut config.devices {
+            // Not a setting: what happened to the device since stays.
+            if let Some(now) = state.config.devices.get(id) {
+                device.removed = now.removed;
+            }
+        }
         for (id, device) in &state.config.devices {
             if config.devices.contains_key(id) {
                 continue;
@@ -249,7 +255,7 @@ mod tests {
                 battery: None,
                 caps: Some(mx3s_caps()),
                 errors: Vec::new(),
-                handle: online.then_some((sender, 2)),
+                handle: online.then_some((sender, 2, 0)),
                 channels: None,
             },
         );
@@ -623,6 +629,45 @@ mod tests {
             backups_before,
             "no backup for an undo"
         );
+    }
+
+    /// `removed` is news of this machine: an undo puts the settings back, not what happened to
+    /// the device since.
+    #[test]
+    fn undo_keeps_the_current_removed_in_both_directions() {
+        for (replace, was, now) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+            (false, false, true),
+        ] {
+            let f = fixture("undo_removed", false, false);
+            lock(&f.api.state)
+                .config
+                .devices
+                .get_mut(ID)
+                .unwrap()
+                .removed = was;
+            assert_eq!(f.api.import_settings(&new_device_file(), replace), Ok(()));
+            // Paired again, or unpaired, after the import.
+            lock(&f.api.state)
+                .config
+                .devices
+                .get_mut(ID)
+                .unwrap()
+                .removed = now;
+            assert_eq!(f.api.undo_import(), Ok(()));
+            let state = lock(&f.api.state);
+            assert_eq!(
+                state.config.devices[ID].removed, now,
+                "replace {replace}, was {was}"
+            );
+            assert_eq!(state.config.devices[ID].default, initial_settings());
+            let LoadOutcome::Loaded(on_disk) = hidra_config::load(&f.path) else {
+                panic!("not loaded")
+            };
+            assert_eq!(on_disk.devices[ID].removed, now);
+        }
     }
 
     #[test]

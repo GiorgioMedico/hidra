@@ -130,7 +130,7 @@ impl HidraApi {
             return Err(ApiError::UnknownDevice("no such device".into()));
         }
         let live = state.live.get(id).filter(|l| l.online);
-        let (worker, index) = live
+        let (worker, index, _) = live
             .and_then(|l| l.handle.clone())
             .ok_or_else(|| ApiError::Invalid("the device is offline".into()))?;
         let channels = live.and_then(|l| l.channels.as_ref());

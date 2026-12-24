@@ -21,8 +21,10 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-/// The worker that owns the device, and the device's index: send it `WorkerMsg`s.
-pub type DeviceHandle = (mpsc::Sender<WorkerMsg>, u8);
+/// The worker that owns the device, the device's index there, and the worker's id (unique in
+/// the process): send it `WorkerMsg`s. The index alone says nothing when two receivers are
+/// plugged in.
+pub type DeviceHandle = (mpsc::Sender<WorkerMsg>, u8, u64);
 
 /// Called with (device name, percent) when a device turns low.
 pub type LowBatteryHook = Box<dyn Fn(&str, u8) + Send>;
@@ -39,6 +41,15 @@ pub struct Live {
     pub handle: Option<DeviceHandle>,
     /// The Easy-Switch channels at the last full setup; `None` if it could not read them.
     pub channels: Option<ChannelsView>,
+}
+
+impl Live {
+    /// Whether the device is online through that device of that worker, or through none.
+    pub fn owned_by(&self, worker: u64, index: u8) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(|h| (h.2, h.1) == (worker, index))
+    }
 }
 
 /// What the service tells its clients besides `DeviceChanged`.
@@ -89,8 +100,9 @@ pub struct State {
     pub workers: Vec<mpsc::Sender<WorkerMsg>>,
     /// The receivers and the one pairing session.
     pub receivers: Receivers,
-    /// Devices of an unpair that may or may not have worked: removed if the next list lacks them.
-    unsure: BTreeSet<String>,
+    /// Devices of an unpair that may or may not have worked, with the receiver: removed if the
+    /// next list of that receiver lacks them.
+    unsure: BTreeMap<String, String>,
     on_change: Box<dyn Fn(&str) + Send>,
     on_signal: Box<dyn Fn(Signal) + Send>,
     on_low_battery: LowBatteryHook,
@@ -119,7 +131,7 @@ impl State {
             denied_nodes: BTreeSet::new(),
             workers: Vec::new(),
             receivers: Receivers::default(),
-            unsure: BTreeSet::new(),
+            unsure: BTreeMap::new(),
             on_change,
             on_signal: Box::new(|_| {}),
             on_low_battery: Box::new(|_, _| {}),
@@ -168,8 +180,13 @@ impl State {
     /// Runs `change` on the receivers; a device whose `paired` goes from yes to no or back gets
     /// a `DeviceChanged`, and `ReceiversChanged` goes out when `change` says the lists changed.
     /// A device that turns known or unknown (a receiver came or went) is told by that signal.
-    /// `list_read`: `change` is a new list, which settles the unpairs that were not sure.
-    fn receivers_changed(&mut self, list_read: bool, change: impl FnOnce(&mut Receivers) -> bool) {
+    /// `list_read`: `change` is a new list of that receiver, which settles the unpairs of it
+    /// that were not sure.
+    fn receivers_changed(
+        &mut self,
+        list_read: Option<&str>,
+        change: impl FnOnce(&mut Receivers) -> bool,
+    ) {
         let ids: Vec<String> = self.config.devices.keys().cloned().collect();
         let before: Vec<Option<bool>> = ids.iter().map(|id| self.paired(id)).collect();
         let changed = change(&mut self.receivers);
@@ -187,11 +204,12 @@ impl State {
 
     /// A device in a list is not removed (any more); one whose unpair was not sure is removed
     /// when the list has no longer got it.
-    fn settle_removed(&mut self, ids: &[String], list_read: bool) {
+    fn settle_removed(&mut self, ids: &[String], list_read: Option<&str>) {
         let mut dirty = false;
         for id in ids {
             let listed = self.receivers.listed(id);
-            let unsure = list_read && self.unsure.remove(id);
+            let from = list_read.is_some_and(|rx| self.unsure.get(id).is_some_and(|u| u == rx));
+            let unsure = from && self.unsure.remove(id).is_some();
             let Some(device) = self.config.devices.get_mut(id) else {
                 continue;
             };
@@ -211,9 +229,9 @@ impl State {
         }
     }
 
-    /// An unpair done through Hidra ended: the device is removed if no list has it now. `sure`:
-    /// the list was read after it; if not, the next list tells.
-    pub fn unpaired_here(&mut self, unit_id: &str, sure: bool) {
+    /// An unpair done through Hidra on `receiver` ended: the device is removed if no list has it
+    /// now. `sure`: the list was read after it; if not, the next list of that receiver tells.
+    pub fn unpaired_here(&mut self, receiver: &str, unit_id: &str, sure: bool) {
         let id = (self.config.devices.keys())
             .find(|id| id.eq_ignore_ascii_case(unit_id))
             .cloned();
@@ -222,7 +240,7 @@ impl State {
         };
         if self.receivers.listed(&id) {
             if !sure {
-                self.unsure.insert(id);
+                self.unsure.insert(id, receiver.to_string());
             }
             return;
         }
@@ -236,16 +254,16 @@ impl State {
 
     /// A read of a receiver's list; a receiver is known from its first.
     pub fn receiver_list(&mut self, id: &str, list: Vec<Paired>, worker: &mpsc::Sender<WorkerMsg>) {
-        self.receivers_changed(true, |r| r.set_list(id, list, worker));
+        self.receivers_changed(Some(id), |r| r.set_list(id, list, worker));
     }
 
     pub fn receiver_online(&mut self, id: &str, slot: u8, online: bool) {
-        self.receivers_changed(false, |r| r.set_online(id, slot, online));
+        self.receivers_changed(None, |r| r.set_online(id, slot, online));
     }
 
     /// The receiver is gone, and its session with it.
     pub fn receiver_gone(&mut self, id: &str) {
-        self.receivers_changed(false, |r| r.remove(id));
+        self.receivers_changed(None, |r| r.remove(id));
         if self.receivers.release(id) {
             self.signal(Signal::Pairing);
         }
@@ -293,7 +311,7 @@ impl State {
                 continue;
             }
             let handle = self.live.get(id).filter(|l| l.online);
-            if let Some((worker, index)) = handle.and_then(|l| l.handle.as_ref()) {
+            if let Some((worker, index, _)) = handle.and_then(|l| l.handle.as_ref()) {
                 // Fails only for a worker that already ended.
                 let _ = worker.send(WorkerMsg::Switch { index: *index });
             }
@@ -308,11 +326,11 @@ impl State {
     }
 
     /// Replaces the errors that come from an application profile; signals when they changed.
-    pub fn set_app_errors(&mut self, id: &str, index: u8, errors: Vec<String>) {
+    pub fn set_app_errors(&mut self, id: &str, owner: (u64, u8), errors: Vec<String>) {
         let Some(live) = self.live.get_mut(id) else {
             return;
         };
-        if live.handle.as_ref().is_some_and(|h| h.1 != index) {
+        if !live.owned_by(owner.0, owner.1) {
             return;
         }
         let keep = |e: &String| !e.starts_with(APP_ERROR_PREFIX);
@@ -370,12 +388,6 @@ impl State {
             );
             self.save_logged();
         }
-        // Online again: whatever it was removed for, it is there.
-        if let Some(device) = self.config.devices.get_mut(id)
-            && std::mem::take(&mut device.removed)
-        {
-            self.save_logged();
-        }
         let mut live = live;
         // What the last setup read stays until a read says otherwise.
         live.channels = live
@@ -383,6 +395,17 @@ impl State {
             .or_else(|| self.live.get(id).and_then(|l| l.channels.clone()));
         self.live.insert(id.to_string(), live);
         self.changed(id);
+    }
+
+    /// A setup of the device ended well and nothing took the device away meanwhile: it is
+    /// there, whatever it was removed for. (`device_up` cannot tell: a setup that an unpair
+    /// ended calls it too.)
+    pub fn device_is_back(&mut self, id: &str) {
+        if let Some(device) = self.config.devices.get_mut(id)
+            && std::mem::take(&mut device.removed)
+        {
+            self.save_logged();
+        }
     }
 
     /// The Easy-Switch channels as the device has them now; told to clients only if they
@@ -398,7 +421,7 @@ impl State {
 
     /// A setup was given up: `error` stays until the next one that works. The device may be
     /// in the config only, if none worked since the start.
-    pub fn setup_failed(&mut self, id: &str, index: u8, error: String) {
+    pub fn setup_failed(&mut self, id: &str, owner: (u64, u8), error: String) {
         let Some(device) = self.config.devices.get(id) else {
             return;
         };
@@ -406,7 +429,7 @@ impl State {
         if self
             .live
             .get(id)
-            .is_some_and(|l| l.handle.as_ref().is_some_and(|h| h.1 != index))
+            .is_some_and(|l| !l.owned_by(owner.0, owner.1))
         {
             return;
         }
@@ -424,19 +447,24 @@ impl State {
     }
 
     /// The device is offline for the worker that knows it at `index`. State is by unit id and a
-    /// worker's devices are by index: a device that came back through another slot is not
-    /// taken offline by the one it left.
-    pub fn set_offline(&mut self, id: &str, index: u8) {
-        let own = |live: &Live| live.handle.as_ref().is_none_or(|h| h.1 == index);
-        if self.live.get(id).is_some_and(own) {
-            self.take_offline(id);
+    /// worker's devices are by worker and index: a device that came back through another slot,
+    /// or another receiver, is not taken offline by the one it left.
+    pub fn set_offline(&mut self, id: &str, owner: (u64, u8)) {
+        if self
+            .live
+            .get(id)
+            .is_some_and(|l| l.owned_by(owner.0, owner.1))
+        {
+            self.take_offline(id, owner.0);
         }
     }
 
-    /// The device is offline whatever slot it is at: its receiver is gone.
-    pub fn take_offline(&mut self, id: &str) {
+    /// The device is offline, whatever slot of `worker` it is at: that receiver is gone. Not if
+    /// it works through another worker.
+    pub fn take_offline(&mut self, id: &str, worker: u64) {
         if let Some(live) = self.live.get_mut(id)
             && live.online
+            && live.handle.as_ref().is_none_or(|h| h.2 == worker)
         {
             live.online = false;
             live.handle = None;
@@ -559,7 +587,7 @@ mod tests {
         let mut state = crate::worker::lock(&f.api.state);
         list(&mut state, "r", &[ID]);
         list(&mut state, "r", &[]);
-        state.unpaired_here(ID, true);
+        state.unpaired_here("r", ID, true);
         assert_eq!(state.paired(ID), Some(false));
         assert!(on_disk_removed(&f.path), "not saved");
         // A restart: the config has it, no receiver is known yet.
@@ -578,14 +606,14 @@ mod tests {
         let f = fixture("removed_still", false, false);
         let mut state = crate::worker::lock(&f.api.state);
         list(&mut state, "r", &[ID]);
-        state.unpaired_here(ID, true);
+        state.unpaired_here("r", ID, true);
         assert_eq!(
             (state.paired(ID), on_disk_removed(&f.path)),
             (Some(true), false)
         );
         list(&mut state, "other", &[ID]);
         list(&mut state, "r", &[]);
-        state.unpaired_here(ID, true);
+        state.unpaired_here("r", ID, true);
         assert_eq!(
             (state.paired(ID), on_disk_removed(&f.path)),
             (Some(true), false)
@@ -597,7 +625,7 @@ mod tests {
         let f = fixture("removed_later", false, false);
         let mut state = crate::worker::lock(&f.api.state);
         list(&mut state, "r", &[ID]);
-        state.unpaired_here(ID, false);
+        state.unpaired_here("r", ID, false);
         assert_eq!(state.paired(ID), Some(true));
         list(&mut state, "r", &[]);
         assert_eq!(state.paired(ID), Some(false));
@@ -607,10 +635,33 @@ mod tests {
         let f = fixture("removed_later_still", false, false);
         let mut state = crate::worker::lock(&f.api.state);
         list(&mut state, "r", &[ID]);
-        state.unpaired_here(ID, false);
+        state.unpaired_here("r", ID, false);
         list(&mut state, "r", &[ID]);
         list(&mut state, "r", &[]);
         assert_eq!(state.paired(ID), None);
+    }
+
+    #[test]
+    fn another_receivers_list_does_not_settle_an_unsure_unpair() {
+        let f = fixture("removed_other_list", false, false);
+        let mut state = crate::worker::lock(&f.api.state);
+        list(&mut state, "r", &[ID]);
+        state.unpaired_here("r", ID, false);
+        list(&mut state, "other", &["B0000001"]);
+        list(&mut state, "r", &[]);
+        assert_eq!(state.paired(ID), Some(false), "r's list settles it");
+        let f = fixture("removed_other_list_2", false, false);
+        let mut state = crate::worker::lock(&f.api.state);
+        list(&mut state, "r", &[ID]);
+        state.unpaired_here("r", ID, false);
+        list(&mut state, "other", &[]);
+        assert_eq!(
+            state.paired(ID),
+            Some(true),
+            "not settled by another receiver"
+        );
+        list(&mut state, "r", &[]);
+        assert_eq!(state.paired(ID), Some(false));
     }
 
     #[test]
@@ -619,18 +670,10 @@ mod tests {
             let f = fixture("removed_back", false, false);
             let mut state = crate::worker::lock(&f.api.state);
             list(&mut state, "r", &[]);
-            state.unpaired_here(ID, true);
+            state.unpaired_here("r", ID, true);
             assert!(on_disk_removed(&f.path));
             if online {
-                let live = state.live.remove(ID).unwrap();
-                state.device_up(
-                    ID,
-                    Live {
-                        online: true,
-                        ..live
-                    },
-                    None,
-                );
+                state.device_is_back(ID);
             } else {
                 list(&mut state, "r", &[ID]);
             }
@@ -646,7 +689,7 @@ mod tests {
         let before = std::fs::read_to_string(&f.path).unwrap();
         let mut state = crate::worker::lock(&f.api.state);
         list(&mut state, "r", &[]);
-        state.unpaired_here(ID, true);
+        state.unpaired_here("r", ID, true);
         assert_eq!(state.paired(ID), Some(false));
         assert_eq!(std::fs::read_to_string(&f.path).unwrap(), before);
     }

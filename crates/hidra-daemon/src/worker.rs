@@ -17,6 +17,7 @@ use hidpp::receiver::{self, BOLT_PRODUCT_ID, PING_TIMEOUT, Slot};
 use hidpp::{Channel, Report};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -29,6 +30,8 @@ mod receiver_side;
 pub const REAPPLY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// A setup that failed, or left a setting unapplied, is tried again this
 /// many times, this long apart (the device is often busy with another program).
+/// The id of the next worker: `Live::handle` tells the workers of two receivers apart by it.
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// What failed, in the errors of a device whose setup was given up; the app looks for it.
@@ -161,6 +164,8 @@ struct Worker {
     exec: Option<Executor>,
     /// Handed out in `Live::handle` so D-Bus can reach this worker.
     tx: mpsc::Sender<WorkerMsg>,
+    /// Tells this worker's devices from those of another receiver's (`Live::handle`).
+    id: u64,
     known: HashMap<u8, Known>,
     retries: HashMap<u8, Retry>,
     /// Setups to do, in order: the device index, the attempts allowed after this one, and
@@ -245,6 +250,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         state,
         exec: exec.clone(),
         tx,
+        id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         known: HashMap::new(),
         retries: HashMap::new(),
         queue: VecDeque::new(),
@@ -386,6 +392,7 @@ impl Worker {
             channel: self.channel.clone(),
             state: self.state.clone(),
             tx: self.tx.clone(),
+            worker: self.id,
             index,
             open,
             has_output: self.exec.is_some(),
@@ -429,7 +436,7 @@ impl Worker {
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
         // Another device in the slot: the old one is no longer there.
         if let Some(old) = self.known.get(&index).filter(|old| old.id != known.id) {
-            lock(&self.state).set_offline(&old.id, index);
+            lock(&self.state).set_offline(&old.id, (self.id, index));
         }
         // The same device through another slot (a mouse on two channels): the old slot has
         // nothing of it any more.
@@ -477,7 +484,7 @@ impl Worker {
             // Its device is not there: nothing is recorded, retried or reported.
             self.known.remove(&index);
             if let Some(id) = &outcome.id {
-                lock(&self.state).set_offline(id, index);
+                lock(&self.state).set_offline(id, (self.id, index));
             }
             for event in &setup.waiting {
                 self.handle_event(event);
@@ -486,6 +493,7 @@ impl Worker {
             return;
         }
         if let Some(id) = outcome.id.as_deref().filter(|_| outcome.complete.is_ok()) {
+            lock(&self.state).device_is_back(id);
             self.note_device(id);
         }
         match outcome.complete {
@@ -519,7 +527,7 @@ impl Worker {
             return;
         }
         if let Some(id) = id.or_else(|| self.known.get(&index).map(|k| k.id.clone())) {
-            lock(&self.state).setup_failed(&id, index, format!("{SETUP_STEP}: {e}"));
+            lock(&self.state).setup_failed(&id, (self.id, index), format!("{SETUP_STEP}: {e}"));
         }
     }
 
@@ -632,7 +640,7 @@ impl Worker {
         // Online through this index: another slot may have the device.
         let is_online = |i: u8, k: &Known| {
             let live = state.live.get(&k.id);
-            live.is_some_and(|l| l.online && l.handle.as_ref().is_none_or(|h| h.1 == i))
+            live.is_some_and(|l| l.online && l.owned_by(self.id, i))
         };
         let known = self.known.iter();
         known
@@ -688,8 +696,10 @@ impl Worker {
         let Some(event) = events::decode(report, |i| known.get(&i).map(|k| k.features)) else {
             return;
         };
-        if let Event::Link { index, online } = event {
-            self.link_seen(index, online);
+        match event {
+            Event::Link { index, online } => self.link_seen(index, online),
+            Event::Unpaired { index } => self.link_seen(index, false),
+            _ => {}
         }
         let input = matches!(
             event,
@@ -700,7 +710,10 @@ impl Worker {
         // setup is about to record, or asks for another one.
         if let (false, Some(setup)) = (input, setup) {
             setup.waiting.push(event);
-            if let Event::Link { online: false, .. } = event {
+            if matches!(
+                event,
+                Event::Link { online: false, .. } | Event::Unpaired { .. }
+            ) {
                 self.release_held(report.device);
             }
             return;
@@ -719,6 +732,11 @@ impl Worker {
                 index,
                 online: false,
             } => self.link_down(index),
+            Event::Unpaired { index } => {
+                self.link_down(index);
+                // Its slot is empty now: the list tells, and the receiver may not say more.
+                self.list_after_unpaired();
+            }
             Event::Battery { index, battery } => {
                 if let Some(k) = self.known.get(&index) {
                     battery_observed(&mut lock(&self.state), &k.id, &battery);
@@ -805,7 +823,7 @@ impl Worker {
             k.set_up = None;
             k.written = None;
             let id = k.id.clone();
-            lock(&self.state).set_offline(&id, index);
+            lock(&self.state).set_offline(&id, (self.id, index));
             self.note_offline(&id);
         }
     }
@@ -820,7 +838,7 @@ impl Worker {
         let mut state = lock(&self.state);
         let known = self.known.values().map(|k| &k.id);
         for id in known.chain(outcome.iter().filter_map(|o| o.id.as_ref())) {
-            state.take_offline(id);
+            state.take_offline(id, self.id);
         }
     }
 }
@@ -888,6 +906,7 @@ mod tests {
             state: Arc::new(Mutex::new(state)),
             exec: Some(exec),
             tx: mpsc::channel().0,
+            id: 0,
             known: HashMap::from([(1, known)]),
             retries: HashMap::new(),
             queue: VecDeque::new(),

@@ -107,7 +107,7 @@ impl HidraApi {
         id: &str,
         handle: Option<DeviceHandle>,
     ) -> Result<(), ApiError> {
-        let sent = handle.map_or(Ok(()), |(worker, index)| {
+        let sent = handle.map_or(Ok(()), |(worker, index, _)| {
             worker
                 .send(WorkerMsg::Apply { index })
                 .map_err(|_| ApiError::Io("saved, but the device worker is gone".to_string()))

@@ -4,7 +4,7 @@ First public version of Hidra, an app to set up Logitech mice on Linux by clicki
 
 **Profiles per application are experimental:** they work on GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
 
-If you use profiles per application and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
+If you use profiles per application, or remove a device with Hidra, and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
 
 ## Which file
 

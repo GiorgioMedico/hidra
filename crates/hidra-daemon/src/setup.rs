@@ -25,6 +25,8 @@ pub(crate) struct Setup {
     pub channel: Arc<Channel>,
     pub state: Arc<Mutex<State>>,
     pub tx: mpsc::Sender<WorkerMsg>,
+    /// The id of the worker (`Live::handle`), and the device's index in it.
+    pub worker: u64,
     pub index: u8,
     /// The device, still open from the last setup: its features are not read again.
     pub open: Option<Arc<Device>>,
@@ -199,7 +201,7 @@ impl Setup {
             battery,
             caps: Some(caps),
             errors: progress.errors,
-            handle: Some((self.tx.clone(), self.index)),
+            handle: Some((self.tx.clone(), self.index, self.worker)),
             channels: None,
         };
         {
@@ -275,7 +277,7 @@ impl Setup {
         let skipped = clean.skipped.into_iter();
         let skipped = skipped.filter(|m| m.starts_with(profiles::APP_ERROR_PREFIX));
         let mut state = lock(&self.state);
-        state.set_app_errors(&id, self.index, skipped.collect());
+        state.set_app_errors(&id, (self.worker, self.index), skipped.collect());
         // Another application came in front while this switch wrote: it is asked for again.
         if saved(&state, &id) != (wanted.settings, wanted.threshold) {
             let _ = self.tx.send(WorkerMsg::Switch { index: self.index });

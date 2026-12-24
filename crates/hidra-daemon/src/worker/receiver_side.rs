@@ -40,6 +40,11 @@ pub(super) struct Side {
     /// Slots that a read told to set up again since their last link-up: `false` the setup
     /// was asked for, `true` the receiver and the device still disagree (said once).
     resetup: BTreeMap<u8, bool>,
+    /// The last link event of each slot since the last read of the list started: a read that
+    /// was under way when it came may show the slot as it was.
+    links: BTreeMap<u8, bool>,
+    /// The list is to be read once more when the read under way is over.
+    list_again: bool,
 }
 
 impl Side {
@@ -54,6 +59,8 @@ impl Side {
             refreshing: false,
             first_read: None,
             resetup: BTreeMap::new(),
+            links: BTreeMap::new(),
+            list_again: false,
         }
     }
 
@@ -160,6 +167,10 @@ impl Worker {
             return;
         };
         self.pair.first_read = None;
+        let mut list = list;
+        for p in &mut list {
+            p.online = self.pair.links.get(&p.slot).copied().unwrap_or(p.online);
+        }
         self.reconcile(&list);
         lock(&self.state).receiver_list(&id, list, &self.tx);
     }
@@ -219,7 +230,7 @@ impl Worker {
         let id = self.known.get(&index).map(|k| k.id.clone());
         self.forget_index(index);
         if let Some(id) = id {
-            lock(&self.state).set_offline(&id, index);
+            lock(&self.state).set_offline(&id, (self.id, index));
         }
     }
 
@@ -240,6 +251,9 @@ impl Worker {
                 self.pair.refreshing = false;
                 let commands = self.session_list(epoch, &list, now);
                 self.refreshed(id, list);
+                if std::mem::take(&mut self.pair.list_again) {
+                    self.ask_for_list();
+                }
                 commands
             }
             What::Started(outcome) => self.pair.session.started(epoch, outcome, now),
@@ -300,8 +314,8 @@ impl Worker {
         }
         let sure = list.is_ok();
         self.refreshed(None, list);
-        if let Some(unit_id) = removed {
-            lock(&self.state).unpaired_here(unit_id, sure);
+        if let (Some(unit_id), Some(receiver)) = (removed, &self.pair.id) {
+            lock(&self.state).unpaired_here(receiver, unit_id, sure);
         }
     }
 
@@ -314,7 +328,10 @@ impl Worker {
                     Command::StartDiscovery => Op::Discover,
                     Command::Pair(found) => Op::Pair(found),
                     Command::Cancel { pairing } => Op::Cancel { pairing },
-                    Command::ReadList => Op::Refresh { id: want_id },
+                    Command::ReadList => {
+                        self.pair.links.clear();
+                        Op::Refresh { id: want_id }
+                    }
                 };
                 ops.push(Job::new(epoch, op));
             }
@@ -357,6 +374,7 @@ impl Worker {
         if online {
             self.pair.resetup.remove(&index);
         }
+        self.pair.links.insert(index, online);
         let commands = self.pair.session.link(index, online, Instant::now());
         self.run_commands(commands);
         if let Some(id) = self.pair.id.clone() {
@@ -419,6 +437,7 @@ impl Worker {
             None => refuse(&reply, Refused::Io("no receiver".into())),
             Some(ops) => {
                 let deadline = Instant::now() + REPLY_WITHIN;
+                self.pair.links.clear();
                 let op = Op::Unpair {
                     slot,
                     unit_id,
@@ -531,8 +550,22 @@ impl Worker {
         }
     }
 
+    /// The receiver said a device was unpaired: read the list once, unless a read is under way.
+    pub(super) fn list_after_unpaired(&mut self) {
+        if !self.pair.bolt {
+            return;
+        }
+        // A read under way may be older than the notice: once more when it is over.
+        if self.pair.refreshing {
+            self.pair.list_again = true;
+        } else {
+            self.ask_for_list();
+        }
+    }
+
     fn ask_for_list(&mut self) {
         self.pair.refreshing = true;
+        self.pair.links.clear();
         let want_id = self.pair.id.is_none();
         if let Some(ops) = &self.pair.ops {
             ops.push(Job::new(0, Op::Refresh { id: want_id }));

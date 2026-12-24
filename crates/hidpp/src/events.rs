@@ -35,6 +35,11 @@ pub enum Event {
         index: u8,
         online: bool,
     },
+    /// The receiver says the device was unpaired (Solaar `notifications.py`): a link-down, and
+    /// the receiver's list is out of date.
+    Unpaired {
+        index: u8,
+    },
     /// The device lost its settings and wants them applied again.
     Reconfigure {
         index: u8,
@@ -92,10 +97,7 @@ pub fn decode(r: &Report, features_of: impl Fn(u8) -> Option<FeatureMap>) -> Opt
         });
     }
     if r.sub_id == SUB_ID_UNPAIRED && r.address == ADDRESS_UNPAIRED && index != RECEIVER_INDEX {
-        return Some(Event::Link {
-            index,
-            online: false,
-        });
+        return Some(Event::Unpaired { index });
     }
     if r.address & SW_ID_MASK != 0 {
         return None;
@@ -184,13 +186,10 @@ mod tests {
 
     /// Solaar: a 0x40 notice with address 2 says the device was unpaired.
     #[test]
-    fn a_device_unpaired_notice_is_a_link_down() {
+    fn a_device_unpaired_notice_is_its_own_event() {
         assert_eq!(
             decode(&rep("10 02 40 02 00 00 00"), map),
-            Some(Event::Link {
-                index: 2,
-                online: false
-            })
+            Some(Event::Unpaired { index: 2 })
         );
         // Other addresses of 0x40, and the receiver's own index, are no such news.
         assert_eq!(decode(&rep("10 02 40 01 00 00 00"), map), None);
