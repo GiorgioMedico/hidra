@@ -13,14 +13,14 @@ pub const MAX_SLOTS: u8 = 6;
 pub const PING_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// HID++ 1.0 error: nothing is known in this slot.
-const ERR_UNKNOWN_DEVICE: u8 = 0x08;
+pub(crate) const ERR_UNKNOWN_DEVICE: u8 = 0x08;
 /// HID++ 1.0 error the Bolt receiver gives for a slot with no pairing.
-const ERR_RESOURCE_ERROR: u8 = 0x09;
+pub(crate) const ERR_RESOURCE_ERROR: u8 = 0x09;
 
 /// Device index of the receiver itself.
-const RECEIVER_INDEX: u8 = 0xFF;
+pub(crate) const RECEIVER_INDEX: u8 = 0xFF;
 /// HID++ 1.0 sub ids: write and read a register.
-const SET_REGISTER: u8 = 0x80;
+pub(crate) const SET_REGISTER: u8 = 0x80;
 const GET_REGISTER: u8 = 0x81;
 /// Register 0x00: notification flags, 3 bytes big-endian.
 const REG_NOTIFICATIONS: u8 = 0x00;
@@ -80,13 +80,19 @@ pub fn scan(channel: &Channel, ping_timeout: Duration) -> Result<Vec<Slot>> {
 /// Returns whether a write was needed. Register access follows Solaar hidpp10.py
 /// (GPL-2.0-or-later).
 pub fn ensure_wireless_notifications(channel: &Channel) -> Result<bool> {
+    ensure_notification_flags(channel, NOTIFY_WIRELESS)
+}
+
+/// Sets `wanted` in the notification register, keeping the other flags; writes only
+/// if a bit was missing. Returns whether it wrote.
+pub(crate) fn ensure_notification_flags(channel: &Channel, wanted: u32) -> Result<bool> {
     let get = Report::new_short(RECEIVER_INDEX, GET_REGISTER, REG_NOTIFICATIONS, &[]);
     let p = channel.request(get, DEFAULT_TIMEOUT)?.params;
     let flags = u32::from_be_bytes([0, p[0], p[1], p[2]]);
-    if flags & NOTIFY_WIRELESS != 0 {
+    if flags & wanted == wanted {
         return Ok(false);
     }
-    let [_, b0, b1, b2] = (flags | NOTIFY_WIRELESS).to_be_bytes();
+    let [_, b0, b1, b2] = (flags | wanted).to_be_bytes();
     let set = Report::new_short(
         RECEIVER_INDEX,
         SET_REGISTER,

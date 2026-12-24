@@ -6,6 +6,7 @@ pub mod discover;
 mod error;
 pub mod events;
 pub mod features;
+pub mod pairing;
 pub mod receiver;
 mod report;
 pub mod trace;
