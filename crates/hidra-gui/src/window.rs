@@ -4,14 +4,17 @@
 use crate::apps_bar::AppsBar;
 use crate::battery::BatteryPage;
 use crate::buttons::{ButtonsPage, Callbacks, descriptor_for};
-use crate::client::Client;
+use crate::client::{Client, Event};
 use crate::down::{self, DownPage};
-use crate::home::HomePage;
+use crate::easy_switch::{EasySwitchPage, Moving};
+use crate::home::{self, HomePage};
 use crate::menu::MainMenu;
 use crate::nav::DevicePage;
+use crate::pair_dialog::PairDialog;
 use crate::panel::{Host, Panel};
 use crate::pointer::{self, PointerPage, Side};
 use crate::profile::{reset_fields, scoped};
+use crate::receiver_dialog::ReceiversDialog;
 use crate::rows::{Kind, build_rows, read_only};
 use crate::service::Systemd;
 use crate::shell::Switching;
@@ -38,6 +41,7 @@ const WINDOW_MIN_WIDTH: i32 = 880;
 mod edits;
 mod language;
 mod login;
+mod pairing;
 mod profiles;
 mod reads;
 mod shared;
@@ -45,6 +49,7 @@ mod start;
 mod transfer;
 
 use language::main_menu;
+use pairing::easy_callback;
 use reads::{Page, Reads, loading_page};
 use shared::Shared;
 
@@ -71,6 +76,13 @@ pub struct Ui {
     buttons: Rc<ButtonsPage>,
     pointer: Rc<PointerPage>,
     battery_page: BatteryPage,
+    easy: Rc<EasySwitchPage>,
+    /// A switch of the open device's channel that was sent, until the device shows it.
+    moving: RefCell<Option<Moving>>,
+    moving_timer: RefCell<Option<glib::SourceId>>,
+    /// The dialogs, while they are open.
+    pair_dialog: RefCell<Option<Rc<PairDialog>>>,
+    receivers_dialog: RefCell<Option<Rc<ReceiversDialog>>>,
     panel: Rc<Panel>,
     /// The toast with an undo button, so the next one replaces it.
     last_notice: RefCell<Option<adw::Toast>>,
@@ -121,6 +133,14 @@ fn open(app: &adw::Application, shared: Rc<Shared>) -> (Rc<Ui>, adw::Application
         .build();
     // The user may have closed the other program, or opened one, while away.
     let me = Rc::downgrade(&ui);
+    // The app may end before a call that is only started would go out.
+    let closing = Rc::downgrade(&ui);
+    window.connect_close_request(move |_| {
+        if let Some(ui) = closing.upgrade() {
+            ui.cancel_dialogs_now();
+        }
+        glib::Propagation::Proceed
+    });
     window.connect_is_active_notify(move |window| {
         if window.is_active()
             && let Some(ui) = me.upgrade()
@@ -187,30 +207,46 @@ async fn run(ui: Rc<Ui>, client: Client) {
     }
 }
 
-/// Lives while the service is present: (re)subscribes to `DeviceChanged`, reloads, then
-/// applies changes; if the subscription fails or ends, tells the user and tries again.
+/// Lives while the service is present: (re)subscribes to `DeviceChanged` and
+/// `ReceiversChanged`, reloads, then applies changes; if the subscription fails or ends,
+/// tells the user and tries again.
 async fn watch(ui: Rc<Ui>, client: Client) {
     loop {
-        match client.changes().await {
+        match client.events().await {
             // Subscribed first, so a change during the reload is not missed.
-            Ok(changes) => {
+            Ok(events) => {
                 ui.refresh().await;
-                let mut changes = pin!(changes);
-                while let Some(id) = changes.next().await {
-                    let current = ui.reads.borrow_mut().changed();
-                    match client.device(&id).await {
-                        Ok(device) if current => {
-                            ui.upsert(device);
-                            ui.ask_problems();
-                        }
-                        _ => ui.refresh().await, // removed, or busy: reload everything
-                    }
+                ui.read_receivers().await;
+                let mut events = pin!(events);
+                while let Some(event) = events.next().await {
+                    ui.apply(&client, event).await;
                 }
             }
-            Err(e) => eprintln!("hidra: cannot subscribe to DeviceChanged: {e}"),
+            Err(e) => eprintln!("hidra: cannot subscribe to the service's signals: {e}"),
         }
         ui.toast(UPDATES_LOST.tr());
         glib::timeout_future(RETRY_DELAY).await;
+    }
+}
+
+impl Ui {
+    /// What the service announced. A receiver's list changing can change what the devices
+    /// are (`paired` has no signal of its own), so both are read again.
+    async fn apply(self: &Rc<Self>, client: &Client, event: Event) {
+        let current = self.reads.borrow_mut().changed();
+        match event {
+            Event::Device(id) => match client.device(&id).await {
+                Ok(device) if current => {
+                    self.upsert(device);
+                    self.ask_problems();
+                }
+                _ => self.refresh().await, // removed, or busy: reload everything
+            },
+            Event::Receivers => {
+                self.read_receivers().await;
+                self.refresh().await;
+            }
+        }
     }
 }
 
@@ -219,6 +255,7 @@ impl Ui {
         let buttons = ButtonsPage::new(buttons_callbacks(me));
         let pointer = PointerPage::new(pointer_callbacks(me));
         let battery_page = BatteryPage::new();
+        let easy = EasySwitchPage::new(easy_callback(me));
         let panel = Panel::new(panel_host(me, &shared));
         buttons.set_panel(panel.widget());
         let apps_bar = AppsBar::new(profiles::apps_callbacks(me));
@@ -226,6 +263,7 @@ impl Ui {
             buttons.widget().upcast_ref(),
             pointer.widget().upcast_ref(),
             battery_page.widget().upcast_ref(),
+            easy.widget().upcast_ref(),
             apps_bar.widget().upcast_ref(),
         );
         let turn_on = me.clone();
@@ -234,12 +272,17 @@ impl Ui {
                 ui.turn_extension_on();
             }
         });
-        let open = me.clone();
+        let (open, add) = (me.clone(), me.clone());
         let menus = [main_menu(me, &shared, true), main_menu(me, &shared, false)];
         let home = HomePage::new(
             move |id| {
                 if let Some(ui) = open.upgrade() {
                     ui.open_device(&id);
+                }
+            },
+            move || {
+                if let Some(ui) = add.upgrade() {
+                    ui.add_device();
                 }
             },
             menus[0].button(),
@@ -288,6 +331,11 @@ impl Ui {
             buttons,
             pointer,
             battery_page,
+            easy,
+            moving: RefCell::new(None),
+            moving_timer: RefCell::new(None),
+            pair_dialog: RefCell::new(None),
+            receivers_dialog: RefCell::new(None),
             panel,
             last_notice: RefCell::new(None),
             reads: RefCell::default(),
@@ -329,7 +377,7 @@ impl Ui {
         let gone = {
             let mut selected = self.selected.borrow_mut();
             let open = selected.is_some();
-            selected.take_if(|id| !devices.iter().any(|d| d.id == *id));
+            selected.take_if(|id| !devices.iter().any(|d| d.id == *id && home::listed(d)));
             open && selected.is_none()
         };
         self.shared.devices.replace(devices);
@@ -340,9 +388,20 @@ impl Ui {
     }
 
     fn render(&self) {
-        self.home.set_devices(&self.shared.devices.borrow());
+        let shown: Vec<DeviceView> = self
+            .shared
+            .devices
+            .borrow()
+            .iter()
+            .filter(|d| home::listed(d))
+            .cloned()
+            .collect();
+        self.home.set_devices(&shown);
         self.render_device();
         self.panel.refresh();
+        if let Some(dialog) = &*self.pair_dialog.borrow() {
+            dialog.devices_changed();
+        }
     }
 
     fn open_view(&self) -> Option<DeviceView> {
@@ -361,12 +420,13 @@ impl Ui {
         self.buttons.set_device(Some(&d), app.as_deref());
         self.pointer.set_device(Some(&d), app.as_deref());
         self.battery_page.set_device(Some(&d));
+        self.show_channels(&d);
         self.show_switching(&d);
     }
 
     /// A card was clicked: show that device's page.
     fn open_device(&self, id: &str) {
-        if self.shared.device(id).is_none() {
+        if self.shared.device(id).is_none_or(|d| !home::listed(&d)) {
             return;
         }
         if self.selected.replace(Some(id.to_string())).as_deref() != Some(id) {

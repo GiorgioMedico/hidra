@@ -6,7 +6,7 @@ use super::edits::Job;
 use crate::client::Client;
 use crate::queue::Queue;
 use adw::glib;
-use hidra_config::DeviceView;
+use hidra_config::{DeviceView, ReceiverView};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -15,6 +15,9 @@ pub struct Shared {
     pub client: OnceCell<Client>,
     /// The devices the daemon reported.
     pub devices: RefCell<Vec<DeviceView>>,
+    /// The receivers and what they list; `None` until read, and for a service that has none
+    /// (an older one): then nothing about pairing is shown.
+    pub receivers: RefCell<Option<Vec<ReceiverView>>>,
     /// Edits on their way to the daemon, one at a time.
     pub edits: RefCell<Queue<Job>>,
     /// The start the user asked for on the "down" page, until the daemon appears or it fails.

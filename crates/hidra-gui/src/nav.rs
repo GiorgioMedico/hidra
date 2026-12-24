@@ -1,5 +1,6 @@
 //! A device's page: header, the left menu and the pages it switches between.
 
+use crate::easy_switch;
 use crate::home::{battery_text, dot, set_dot};
 use crate::messages::plain;
 use adw::glib;
@@ -14,7 +15,10 @@ const ROW_SPACING: i32 = 12;
 const STATUS_SPACING: i32 = 8;
 /// Page name in the `ViewStack`, menu label, symbolic icon.
 const BATTERY_PAGE: &str = "battery";
-const MENU: [(&str, Text, &str); 3] = [
+pub const EASY_PAGE: &str = "easy-switch";
+/// The pages that are the device's, not a profile's: the bar of applications is not for them.
+const NO_APPS_BAR: [&str; 2] = [BATTERY_PAGE, EASY_PAGE];
+const MENU: [(&str, Text, &str); 4] = [
     ("keys", txt("Buttons"), "input-mouse-symbolic"),
     (
         "pointer",
@@ -22,12 +26,16 @@ const MENU: [(&str, Text, &str); 3] = [
         "input-touchpad-symbolic",
     ),
     (BATTERY_PAGE, txt("Battery"), "battery-symbolic"),
+    (EASY_PAGE, txt("Easy-Switch"), "computer-symbolic"),
 ];
 
 pub struct DevicePage {
     pub page: adw::NavigationPage,
-    /// The Buttons / Pointer / Battery pages; the menu drives it.
+    /// The Buttons / Pointer / Battery / Easy-Switch pages; the menu drives it.
     pub pages: adw::ViewStack,
+    /// The menu's row for Easy-Switch: only for a device that has channels.
+    easy_row: gtk::ListBoxRow,
+    easy_page: adw::ViewStackPage,
     title: adw::WindowTitle,
     battery: gtk::Label,
     dot: gtk::Label,
@@ -46,12 +54,15 @@ impl DevicePage {
         keys: &gtk::Widget,
         pointer: &gtk::Widget,
         battery: &gtk::Widget,
+        easy: &gtk::Widget,
         apps: &gtk::Widget,
     ) -> DevicePage {
         let pages = adw::ViewStack::new();
-        for (widget, (name, title, _)) in [keys, pointer, battery].into_iter().zip(MENU) {
+        for (widget, (name, title, _)) in [keys, pointer, battery, easy].into_iter().zip(MENU) {
             pages.add_titled(widget, Some(name), title.tr());
         }
+        let easy_page = pages.page(easy);
+        easy_page.set_visible(false);
         let title = adw::WindowTitle::new("", "");
         let battery_label = gtk::Label::builder().css_classes(["dim-label"]).build();
         let dot = dot(true);
@@ -63,7 +74,8 @@ impl DevicePage {
         let errors = adw::Banner::builder().use_markup(false).build();
 
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        body.append(&menu(&pages));
+        let (side, easy_row) = menu(&pages);
+        body.append(&side);
         body.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         let switching = adw::Banner::builder().use_markup(false).build();
         // The profiles are for the buttons and the pointer; the battery is the mouse's.
@@ -78,7 +90,8 @@ impl DevicePage {
         let show_top = {
             let top = top.clone();
             move |pages: &adw::ViewStack| {
-                top.set_visible(pages.visible_child_name().as_deref() != Some(BATTERY_PAGE));
+                let name = pages.visible_child_name();
+                top.set_visible(!NO_APPS_BAR.contains(&name.as_deref().unwrap_or_default()));
             }
         };
         show_top(&pages);
@@ -93,6 +106,8 @@ impl DevicePage {
         DevicePage {
             page: adw::NavigationPage::new(&view, tr("Device")),
             pages,
+            easy_row,
+            easy_page,
             title,
             battery: battery_label,
             dot,
@@ -115,11 +130,16 @@ impl DevicePage {
         }
         self.errors.set_title(&text);
         self.errors.set_revealed(!d.errors.is_empty());
+        let channels = easy_switch::available(d);
+        self.easy_row.set_visible(channels);
+        // Hiding the current page makes the stack show another one, and the menu follows.
+        self.easy_page.set_visible(channels);
     }
 }
 
-/// The menu on the left; it and `pages` always show the same page.
-fn menu(pages: &adw::ViewStack) -> gtk::Box {
+/// The menu on the left, and the row of the page that is not always there; it and `pages`
+/// always show the same page.
+fn menu(pages: &adw::ViewStack) -> (gtk::Box, gtk::ListBoxRow) {
     let list = gtk::ListBox::builder()
         .css_classes(["navigation-sidebar", "device-menu"])
         .selection_mode(gtk::SelectionMode::Browse)
@@ -165,7 +185,9 @@ fn menu(pages: &adw::ViewStack) -> gtk::Box {
         .hexpand(false)
         .build();
     side.append(&list);
-    side
+    let easy = MENU.iter().position(|(n, ..)| *n == EASY_PAGE);
+    let row = easy.and_then(|i| list.row_at_index(i as i32));
+    (side, row.expect("the menu has the Easy-Switch row"))
 }
 
 /// The errors of the device shown that are already in the log.

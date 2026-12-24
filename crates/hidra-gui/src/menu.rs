@@ -16,6 +16,7 @@ const POPOVER_WIDTH: i32 = 340;
 const MARGIN: i32 = 6;
 const ROW_SPACING: i32 = 12;
 const SWITCH_TITLE: Text = txt("Start Hidra at login");
+const RECEIVERS: Text = txt("Devices on the receiver");
 /// The keys that activate a button.
 const TOGGLE_KEYS: [gtk::gdk::Key; 5] = [
     gtk::gdk::Key::space,
@@ -93,6 +94,8 @@ pub struct MainMenu {
     switch: gtk::Switch,
     /// Why the switch cannot be used.
     note: gtk::Label,
+    /// "Devices on the receiver": shown for a service that can pair.
+    receivers: gtk::Button,
     systemd: OnceCell<Systemd>,
     ops: Ops,
     toast: Box<dyn Fn(&str)>,
@@ -101,11 +104,12 @@ pub struct MainMenu {
 impl MainMenu {
     /// `on_language` gets the language chosen, if it is another one. `on_file` gets the settings
     /// file row clicked, after the menu closed; the rows are insensitive if `has_service` is
-    /// false.
+    /// false. `on_receivers` is the row of the devices on the receiver, after the menu closed.
     pub fn new(
         toast: impl Fn(&str) + 'static,
         on_language: impl Fn(Choice) + Clone + 'static,
         on_file: impl Fn(Pick) + Clone + 'static,
+        on_receivers: impl Fn() + 'static,
         has_service: bool,
     ) -> Rc<MainMenu> {
         let switch = gtk::Switch::builder()
@@ -146,11 +150,29 @@ impl MainMenu {
             .build();
         body.append(&row);
         body.append(&note);
+        let receivers = gtk::Button::builder()
+            .child(
+                &gtk::Label::builder()
+                    .label(RECEIVERS.tr())
+                    .xalign(0.0)
+                    .build(),
+            )
+            .css_classes(["card", "menu-row"])
+            .visible(false)
+            .build();
+        body.append(&receivers);
         body.append(&language::section(on_language));
         let popover = gtk::Popover::builder()
             .child(&body)
             .width_request(POPOVER_WIDTH)
             .build();
+        let leaving = popover.downgrade();
+        receivers.connect_clicked(move |_| {
+            if let Some(popover) = leaving.upgrade() {
+                popover.popdown();
+            }
+            on_receivers();
+        });
         let closing = popover.downgrade();
         let picked = move |pick| {
             if let Some(popover) = closing.upgrade() {
@@ -182,6 +204,7 @@ impl MainMenu {
             row,
             switch,
             note,
+            receivers,
             systemd: OnceCell::new(),
             ops: Ops::default(),
             toast: Box::new(toast),
@@ -212,6 +235,11 @@ impl MainMenu {
 
     pub fn button(&self) -> &gtk::MenuButton {
         &self.button
+    }
+
+    /// The row of the devices on the receiver is for a service that can pair.
+    pub fn set_receivers_shown(&self, shown: bool) {
+        self.receivers.set_visible(shown);
     }
 
     /// Without it the switch stays off, with a note.

@@ -13,7 +13,7 @@ const NOT_SAVED: Text = txt("The language could not be saved.");
 
 /// The main menu of one page; `has_service` is false on the page that says there is none.
 pub(super) fn main_menu(me: &Weak<Ui>, shared: &Rc<Shared>, has_service: bool) -> Rc<MainMenu> {
-    let (shared, language, file) = (shared.clone(), me.clone(), me.clone());
+    let (shared, language, file, receivers) = (shared.clone(), me.clone(), me.clone(), me.clone());
     MainMenu::new(
         move |text| shared.toast(text),
         move |choice| {
@@ -24,6 +24,11 @@ pub(super) fn main_menu(me: &Weak<Ui>, shared: &Rc<Shared>, has_service: bool) -
         move |pick| {
             if let Some(ui) = file.upgrade() {
                 ui.settings_file(pick);
+            }
+        },
+        move || {
+            if let Some(ui) = receivers.upgrade() {
+                ui.show_receivers();
             }
         },
         has_service,

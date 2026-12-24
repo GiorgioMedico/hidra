@@ -23,6 +23,7 @@ const CARD_MARGIN_TOP: i32 = 14;
 const CARD_MARGIN_BOTTOM: i32 = 18;
 const CARD_MARGIN_SIDE: i32 = 14;
 const ICON_SIZE: i32 = 96;
+const ADD_DEVICE: Text = txt("Add device");
 const NOTHING_NOTE: Text = txt(
     "Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet.",
 );
@@ -30,19 +31,32 @@ const NOTHING_NOTE: Text = txt(
 /// What a card shows; the cards are rebuilt only when one of these changes.
 type CardKey = (String, String, bool, String);
 
+/// Whether the home page shows the device: one that is offline and that no receiver lists any
+/// more was removed from its receiver, and only its saved settings are left.
+pub fn listed(d: &DeviceView) -> bool {
+    d.online || d.paired != Some(false)
+}
+
 pub struct HomePage {
     page: adw::NavigationPage,
     stack: gtk::Stack,
     cards: gtk::FlowBox,
     empty: adw::StatusPage,
+    /// "Add device", in the header and on the empty page: shown for a service that can pair.
+    add: [gtk::Button; 2],
     pub problems: adw::Banner,
     shown: RefCell<Vec<CardKey>>,
     on_open: Box<dyn Fn(String)>,
 }
 
 impl HomePage {
-    /// `on_open` gets the id of the device whose card was clicked.
-    pub fn new(on_open: impl Fn(String) + 'static, menu: &gtk::MenuButton) -> Rc<HomePage> {
+    /// `on_open` gets the id of the device whose card was clicked, `on_add` is called by
+    /// "Add device".
+    pub fn new(
+        on_open: impl Fn(String) + 'static,
+        on_add: impl Fn() + Clone + 'static,
+        menu: &gtk::MenuButton,
+    ) -> Rc<HomePage> {
         let cards = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .homogeneous(true)
@@ -71,7 +85,30 @@ impl HomePage {
             .build();
         stack.add_named(&empty, Some("empty"));
         stack.set_visible_child_name("empty");
+        let header_add = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("list-add-symbolic")
+                    .label(ADD_DEVICE.tr())
+                    .build(),
+            )
+            .tooltip_text(ADD_DEVICE.tr())
+            .visible(false)
+            .build();
+        let empty_add = gtk::Button::builder()
+            .label(ADD_DEVICE.tr())
+            .css_classes(["pill", "suggested-action"])
+            .halign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        empty.set_child(Some(&empty_add));
+        let add = [header_add, empty_add];
+        for button in &add {
+            let on_add = on_add.clone();
+            button.connect_clicked(move |_| on_add());
+        }
         let header = adw::HeaderBar::new();
+        header.pack_start(&add[0]);
         header.pack_end(menu);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
@@ -83,6 +120,7 @@ impl HomePage {
             stack,
             cards,
             empty,
+            add,
             problems,
             shown: RefCell::default(),
             on_open: Box::new(on_open),
@@ -96,6 +134,13 @@ impl HomePage {
     /// "Connect a mouse" is wrong advice when the receiver cannot be read.
     pub fn set_connect_note(&self, on: bool) {
         self.empty.set_description(on.then_some(NOTHING_NOTE.tr()));
+    }
+
+    /// `can_add`: the service can pair, so "Add device" is shown. `present`: a receiver is
+    /// plugged in, so it is offered on the empty page too.
+    pub fn set_pairing(&self, can_add: bool, present: bool) {
+        self.add[0].set_visible(can_add);
+        self.add[1].set_visible(can_add && present);
     }
 
     pub fn set_devices(self: &Rc<Self>, devices: &[DeviceView]) {
@@ -251,4 +296,29 @@ pub fn set_dot(l: &gtk::Label, online: bool) {
     l.set_tooltip_text(Some(text));
     // The "●" glyph alone would be read out as a symbol.
     l.update_property(&[gtk::accessible::Property::Label(text)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(online: bool, paired: Option<bool>) -> DeviceView {
+        let mut d: DeviceView =
+            serde_json::from_str(include_str!("../tests/fixtures/device.json")).unwrap();
+        d.online = online;
+        d.paired = paired;
+        d
+    }
+
+    #[test]
+    fn only_an_offline_device_that_no_receiver_lists_is_hidden() {
+        assert!(listed(&device(true, Some(true))));
+        assert!(
+            listed(&device(false, Some(true))),
+            "paired but off: dimmed card"
+        );
+        assert!(listed(&device(false, None)), "not known: shown as before");
+        assert!(listed(&device(true, Some(false))), "online wins");
+        assert!(!listed(&device(false, Some(false))));
+    }
 }

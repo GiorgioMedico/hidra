@@ -4,7 +4,10 @@ use crate::messages::{BUS_GENERIC, REFUSED, plain};
 use adw::glib;
 use futures_util::{Stream, StreamExt, stream};
 use hidra_config::lang::{Text, txt};
-use hidra_config::{BUS_NAME, DeviceView, INTERFACE, LANGUAGE_CHANGED, OBJECT_PATH};
+use hidra_config::{
+    BUS_NAME, DeviceView, ERR_BUSY, ERR_FULL, INTERFACE, LANGUAGE_CHANGED, OBJECT_PATH,
+    PairingView, ReceiverView,
+};
 use std::future::Future;
 use std::time::Duration;
 use zbus::{Connection, Proxy, fdo};
@@ -12,9 +15,20 @@ use zbus::{Connection, Proxy, fdo};
 /// The daemon answers after a file write; a call that takes longer is a hung daemon, and
 /// zbus waits for ever.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// `Unpair` and `SwitchChannel` wait up to 5 s for the receiver in the service: the app must
+/// not give up before it does.
+pub const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(8);
 pub const NO_ANSWER: Text = txt("The service does not answer");
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const BAD_REPLY: Text = txt("The service sent an invalid answer.");
+
+/// What the service announces about devices and receivers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// `DeviceChanged`, with the device's id.
+    Device(String),
+    Receivers,
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -128,18 +142,65 @@ impl Client {
             .await
     }
 
-    /// Subscribes to `DeviceChanged` and yields its ids. The stream ends if the bus
+    /// Subscribes to `DeviceChanged` and `ReceiversChanged`. The stream ends if the bus
     /// connection is lost.
-    pub async fn changes(&self) -> Result<impl Stream<Item = String> + use<>, String> {
-        let signals = self
-            .proxy
-            .receive_signal("DeviceChanged")
-            .await
-            .map_err(describe)?;
-        Ok(signals.filter_map(|msg| {
+    pub async fn events(&self) -> Result<impl Stream<Item = Event> + use<>, String> {
+        let devices = self.proxy.receive_signal("DeviceChanged").await;
+        let devices = devices.map_err(describe)?;
+        let receivers = self.proxy.receive_signal("ReceiversChanged").await;
+        let receivers = receivers.map_err(describe)?;
+        let devices = devices.filter_map(|msg| {
             let id = msg.body().deserialize::<String>();
-            std::future::ready(log_err(id, "DeviceChanged body"))
-        }))
+            std::future::ready(log_err(id, "DeviceChanged body").map(Event::Device))
+        });
+        Ok(stream::select(devices, receivers.map(|_| Event::Receivers)))
+    }
+
+    /// Subscribes to `PairingChanged`; the answer is then in `pairing`.
+    pub async fn pairing_changes(&self) -> Result<impl Stream<Item = ()> + use<>, String> {
+        let signals = self.proxy.receive_signal("PairingChanged").await;
+        Ok(signals.map_err(describe)?.map(|_| ()))
+    }
+
+    /// The Logi Bolt receivers and what they list; `None` for a service without receivers
+    /// (an older one), which also has no pairing and no channels.
+    pub async fn receivers(&self) -> Result<Option<Vec<ReceiverView>>, String> {
+        let call = async {
+            match self.proxy.call::<_, _, String>("ListReceivers", &()).await {
+                Err(zbus::Error::MethodError(name, ..)) if name == UNKNOWN_METHOD => Ok(None),
+                Err(e) => Err(describe(e)),
+                Ok(json) => serde_json::from_str(&json).map(Some).map_err(bad_reply),
+            }
+        };
+        answered_within(CALL_TIMEOUT, call).await
+    }
+
+    pub async fn pairing(&self) -> Result<PairingView, String> {
+        let json: String = answered(self.proxy.call("GetPairing", &())).await?;
+        serde_json::from_str(&json).map_err(bad_reply)
+    }
+
+    pub async fn start_pairing(&self, receiver: &str) -> Result<(), Refusal> {
+        refusable(CALL_TIMEOUT, self.proxy.call("StartPairing", &(receiver,))).await
+    }
+
+    pub async fn choose_device(&self, key: u16) -> Result<(), Refusal> {
+        refusable(CALL_TIMEOUT, self.proxy.call("ChooseDevice", &(key,))).await
+    }
+
+    /// Ends the session, or clears its result. Never fails in the service.
+    pub async fn cancel_pairing(&self) -> Result<(), String> {
+        answered(self.proxy.call("CancelPairing", &())).await
+    }
+
+    pub async fn unpair(&self, receiver: &str, slot: u8, id: &str) -> Result<(), Refusal> {
+        let body = (receiver, slot, id);
+        refusable(SLOW_CALL_TIMEOUT, self.proxy.call("Unpair", &body)).await
+    }
+
+    pub async fn switch_channel(&self, id: &str, channel: u8) -> Result<(), Refusal> {
+        let body = (id, channel);
+        refusable(SLOW_CALL_TIMEOUT, self.proxy.call("SwitchChannel", &body)).await
     }
 
     /// Whether `hidrad` owns its bus name: the current state first, then every change.
@@ -160,6 +221,78 @@ async fn presence(conn: Connection) -> zbus::Result<impl Stream<Item = bool>> {
         std::future::ready(log_err(up, "NameOwnerChanged"))
     });
     Ok(stream::iter([now]).chain(changes))
+}
+
+/// What the service or the bus said to a call that changes something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A pairing session is under way.
+    Busy,
+    /// The receiver has no free place.
+    Full,
+    /// The service refused: the slot holds another device, the channel is empty, ...
+    Invalid,
+    /// No such receiver or device.
+    Unknown,
+    /// The receiver or the device did not answer in time, or neither did the service: what
+    /// was asked may or may not have been done.
+    Io,
+    /// The service is not there.
+    Gone,
+    Other,
+}
+
+/// A refused call: why, what the service said (for matching, never shown) and plain words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub why: Why,
+    pub said: String,
+    pub text: String,
+}
+
+/// `why` for a D-Bus error by its name and message.
+pub fn classify(name: &str, message: &str) -> Why {
+    match name.rsplit('.').next().unwrap_or("") {
+        "Invalid" if message == ERR_BUSY => Why::Busy,
+        "Invalid" if message == ERR_FULL => Why::Full,
+        "Invalid" => Why::Invalid,
+        "UnknownDevice" => Why::Unknown,
+        "Io" | "NoReply" => Why::Io,
+        "ServiceUnknown" | "NameHasNoOwner" => Why::Gone,
+        _ => Why::Other,
+    }
+}
+
+fn refusal(e: zbus::Error) -> Refusal {
+    let (why, said) = match &e {
+        zbus::Error::MethodError(name, msg, _) => {
+            let said = msg.as_deref().unwrap_or_default();
+            (classify(name.as_str(), said), said.to_string())
+        }
+        _ => (Why::Other, String::new()),
+    };
+    Refusal {
+        why,
+        said,
+        text: describe(e),
+    }
+}
+
+/// `call`'s result, or an `Io` refusal (`NO_ANSWER`) if it is not there after `limit`.
+async fn refusable<T>(
+    limit: Duration,
+    call: impl Future<Output = zbus::Result<T>>,
+) -> Result<T, Refusal> {
+    let call = async { call.await.map_err(refusal) };
+    glib::future_with_timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Refusal {
+                why: Why::Io,
+                said: String::new(),
+                text: NO_ANSWER.tr().to_string(),
+            })
+        })
 }
 
 /// A method call's result: a line for the user on failure, `NO_ANSWER` if it hangs.
@@ -259,6 +392,38 @@ mod tests {
                 let ctx = glib::MainContext::ref_thread_default();
                 assert_eq!(ctx.block_on(hang), Err(NO_ANSWER.tr().to_string()));
                 assert_eq!(ctx.block_on(ok), Ok(7));
+            })
+            .expect("context is free");
+    }
+
+    #[test]
+    fn refusals_are_told_apart() {
+        let bus = "io.github.giorgiomedico.Hidra1.Error.";
+        let named = |n: &str, m: &str| classify(&format!("{bus}{n}"), m);
+        assert_eq!(named("Invalid", ERR_BUSY), Why::Busy);
+        assert_eq!(named("Invalid", ERR_FULL), Why::Full);
+        assert_eq!(named("Invalid", "the channel is empty"), Why::Invalid);
+        assert_eq!(named("UnknownDevice", "no such receiver"), Why::Unknown);
+        assert_eq!(named("Io", "no answer in time"), Why::Io);
+        assert_eq!(named("BadJson", ""), Why::Other);
+        let fdo = |n: &str| classify(&format!("org.freedesktop.DBus.Error.{n}"), "");
+        assert_eq!(fdo("NoReply"), Why::Io, "the service did not answer");
+        assert_eq!(fdo("ServiceUnknown"), Why::Gone);
+        assert_eq!(fdo("NameHasNoOwner"), Why::Gone);
+        assert_eq!(classify("", ""), Why::Other);
+    }
+
+    #[test]
+    fn a_hung_call_is_an_io_refusal() {
+        glib::MainContext::new()
+            .with_thread_default(|| {
+                let hang = refusable(
+                    Duration::from_millis(30),
+                    std::future::pending::<zbus::Result<()>>(),
+                );
+                let ctx = glib::MainContext::ref_thread_default();
+                let r = ctx.block_on(hang).unwrap_err();
+                assert_eq!((r.why, r.text), (Why::Io, NO_ANSWER.tr().to_string()));
             })
             .expect("context is free");
     }

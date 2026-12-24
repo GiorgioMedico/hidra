@@ -299,7 +299,6 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - A profile switch waits for every button of the mouse to be up, however long that takes, and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
-- The app cannot remove a device from its list.
 - Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers and has not been tried against a real receiver.
 - A receiver that does not answer holds up the requests that wait behind it: a DPI, SmartShift or host action, and a device's setup, for 2 s each. Key and scroll actions do not wait.
 - Stopping the service in the middle of a pairing, or right after a cancel, closes it on the receiver first, within the 3 s a stop has: a request under way can take 2 s to give up, and the stop waits 2.3 s for it before the cancel is written. When the receiver does not answer, the stop goes on without it.

@@ -93,6 +93,9 @@ impl Ui {
     pub(super) fn service_changed(&self, up: bool) {
         self.stop_retry();
         self.reads.borrow_mut().service(up);
+        if !up {
+            self.service_gone();
+        }
         if up {
             self.service_appeared();
         } else {
