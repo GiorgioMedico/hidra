@@ -385,7 +385,7 @@ mod tests {
             );
             assert_eq!(
                 say(&["input-no-access"]),
-                "Hidra non può inviare tasti e scorrimento, quindi le azioni dei pulsanti non \
+                "Hidra non può inviare tasti e scorrimento, quindi le azioni dei tasti non \
                  funzionano. Reinstalla Hidra e riavvia il computer."
             );
             assert_eq!(
