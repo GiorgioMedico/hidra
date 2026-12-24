@@ -133,6 +133,10 @@ struct Mouse {
     silent_hosts: bool,
     /// How long each request to the mouse takes to be answered.
     latency: Duration,
+    /// The mouse answers while its slot is empty in the receiver's list: the list is late.
+    answers_unlisted: bool,
+    /// Requests to the device in slot 2, which is always away.
+    away_asked: usize,
 }
 
 #[derive(Clone)]
@@ -207,11 +211,12 @@ impl Mouse {
         if request[1] == RECEIVER {
             return self.receiver.answer(request, self.up);
         }
+        self.away_asked += usize::from(request[1] == 2);
         if (2..=6).contains(&request[1]) && !self.known.contains_key(request) {
             // Another device of the receiver: away.
             return vec![0x10, request[1], 0x8F, what[0], what[1], 0x04, 0];
         }
-        if request[1] == 1 && self.receiver.slots[0].is_none() {
+        if request[1] == 1 && self.receiver.slots[0].is_none() && !self.answers_unlisted {
             // HID++ 1.0 error: resource error, as for an empty slot.
             return vec![0x10, 1, 0x8F, what[0], what[1], 0x09, 0];
         }
@@ -456,6 +461,8 @@ fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
         unit: None,
         silent_hosts: false,
         latency: Duration::ZERO,
+        answers_unlisted: false,
+        away_asked: 0,
     })))
 }
 

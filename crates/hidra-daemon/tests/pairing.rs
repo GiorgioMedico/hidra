@@ -1106,3 +1106,111 @@ fn a_cancel_during_an_unpairs_cooldown_still_reads_the_list() {
     }
     rig.unplug();
 }
+
+/// The receiver lists a new device a moment after its link-up: from `rig.seat` after `after`.
+fn seat_later(rig: &Rig, after: Duration) -> JoinHandle<()> {
+    let sim = rig.sim.clone();
+    thread::spawn(move || {
+        thread::sleep(after);
+        sim.mouse().receiver.slots[0] = paired(NEW_UNIT, 2, "Pebble", true);
+    })
+}
+
+/// A mouse pairs in a slot that was freed, and its link-up comes 100 ms before the list has it.
+fn free_slot_one(rig: &Rig) {
+    assert_eq!(unpair(rig, 1, ID), Ok(()));
+    rig.wait("gone", |r| !r.online());
+    let mut mouse = rig.sim.mouse();
+    mouse.unit = Some(NEW_UNIT);
+    mouse.answers_unlisted = true;
+}
+
+#[test]
+fn a_device_listed_after_its_link_up_is_set_up() {
+    let rig = Rig::ready("late_list");
+    free_slot_one(&rig);
+    // A setup that lasts past the 100 ms.
+    rig.sim.mouse().latency = Duration::from_millis(3);
+    let seated = seat_later(&rig, Duration::from_millis(100));
+    rig.raise(link_up(1));
+    rig.wait("the device is up", |r| r.up(NEW_ID));
+    seated.join().unwrap();
+    rig.wait("and listed", |r| {
+        r.state.lock().unwrap().view(NEW_ID).unwrap().paired == Some(true)
+    });
+    rig.unplug();
+}
+
+#[test]
+fn a_device_paired_in_a_session_is_set_up_when_its_list_comes_late() {
+    let rig = Rig::ready("late_list_session");
+    free_slot_one(&rig);
+    let keys = searching(&rig);
+    rig.api.choose_device(keys[0]).unwrap();
+    rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
+    rig.raise(passkey_notice("000005"));
+    rig.wait_pairing("passkey", |v| matches!(v, PairingView::Passkey { .. }));
+    let seated = seat_later(&rig, Duration::from_millis(100));
+    rig.raise(link_up(1));
+    seated.join().unwrap();
+    rig.raise(pairing_closed(Some(1), 0));
+    rig.wait_pairing(
+        "done",
+        |v| matches!(v, PairingView::Done { id, .. } if id == NEW_ID),
+    );
+    rig.wait("the device is up", |r| r.up(NEW_ID));
+    rig.unplug();
+}
+
+/// The unpair is what lets the device go, even when its link-up comes while the list is read
+/// and when that read gets no answer.
+fn unpair_with_a_link_up_at_the_first_list_read(test: &str, silent_read: bool) {
+    let rig = Rig::ready(test);
+    let sim = rig.sim.clone();
+    let at = rig.requests() + 3; // 1 the slot, 2 the write, 3 the first read of the list
+    rig.sim.mouse().hook = Some((
+        at,
+        Box::new(move || {
+            let mut mouse = sim.mouse();
+            mouse.receiver.mute_info = u32::from(silent_read);
+            mouse.send(link_up(1));
+        }),
+    ));
+    assert_eq!(unpair(&rig, 1, ID), Ok(()));
+    rig.wait("the device is gone", |r| !r.online());
+    thread::sleep(Duration::from_millis(300));
+    assert!(!rig.online(), "it came back");
+    assert!(rig.keys.down().is_empty());
+    rig.unplug();
+}
+
+#[test]
+fn a_link_up_during_the_unpairs_list_read_does_not_keep_the_device() {
+    unpair_with_a_link_up_at_the_first_list_read("unpair_link_up", false);
+}
+
+#[test]
+fn a_link_up_and_a_silent_list_read_do_not_keep_an_unpaired_device() {
+    unpair_with_a_link_up_at_the_first_list_read("unpair_link_up_silent", true);
+}
+
+/// A device the list has as connected and the worker knows nothing of is set up, once for each
+/// list; one that never answers is tried a few times and then left alone.
+#[test]
+fn a_connected_device_nobody_set_up_is_tried_and_then_left_alone() {
+    let rig = Rig::ready("unclaimed");
+    rig.seat(2, [0xA0, 0, 0, 2], 1, "Keys"); // connected, and never answers
+    let asked_before = rig.sim.mouse().away_asked;
+    rig.raise(link_up(5)); // an unlisted slot: the list is read
+    rig.wait_up_to(WAIT, "its setup was tried", |r| {
+        r.sim.mouse().away_asked > asked_before
+    });
+    thread::sleep(Duration::from_millis(4500)); // the retries
+    let made = rig.requests();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(rig.requests(), made, "still busy after {made} requests");
+    let asked = rig.sim.mouse().away_asked - asked_before;
+    assert!((1..40).contains(&asked), "{asked} requests to the device");
+    assert!(rig.online(), "the mouse was left alone");
+    rig.unplug();
+}

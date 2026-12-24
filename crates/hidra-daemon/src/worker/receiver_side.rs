@@ -9,7 +9,7 @@ use hidpp::Report;
 use hidpp::pairing::{self as proto, Paired};
 use hidpp::receiver::{BOLT_PRODUCT_ID, MAX_SLOTS};
 use hidra_config::{ERR_BUSY, PairingView};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,6 @@ pub(super) struct Side {
     shown: PairingView,
     /// A read of the list that a link-up asked for is under way.
     refreshing: bool,
-    /// Slots that had a link-up since the list read now under way began.
-    fresh: BTreeSet<u8>,
     /// The first read of the receiver failed: tries left and when the next one is due.
     first_read: Option<(u32, Instant)>,
     /// Slots that a read told to set up again since their last link-up: `false` the setup
@@ -54,7 +52,6 @@ impl Side {
             id: None,
             shown: PairingView::Idle,
             refreshing: false,
-            fresh: BTreeSet::new(),
             first_read: None,
             resetup: BTreeMap::new(),
         }
@@ -94,26 +91,31 @@ fn unlisted(list: Option<&[Paired]>, unit_id: &str) -> bool {
 }
 
 /// The slots that the list contradicts, each with whether the list has a device online there.
-/// `known` is what the worker has set up, `running` the slot of the setup under way (whose
-/// device is not known yet). A slot in `fresh` had a link-up since the read began: the list may
-/// be older than the device, so it says nothing of it.
-fn stale_slots(
-    known: &[(u8, &str)],
-    running: Option<u8>,
-    list: &[Paired],
-    fresh: &BTreeSet<u8>,
-) -> Vec<(u8, bool)> {
-    let slots = known.iter().map(|(i, id)| (*i, Some(*id)));
-    let slots = slots.chain(running.map(|i| (i, None)));
-    let mut stale: Vec<(u8, bool)> = Vec::new();
-    for (index, id) in slots.filter(|(i, _)| valid_slot(*i) && !fresh.contains(i)) {
-        let there = list.iter().find(|p| p.slot == index);
-        let differs = there.is_none_or(|p| id.is_some_and(|id| id != p.unit_id));
-        if differs && !stale.iter().any(|(i, _)| *i == index) {
-            stale.push((index, there.is_some_and(|p| p.online)));
+/// `known` is what the worker has set up, with whether it holds the slot: the device is online
+/// or a setup is under way, queued or waiting for a retry. A list is no older than its read,
+/// but a device can be older than the list (its link-up came first), so a list that has the
+/// slot empty only lets go of a device that is offline and waits for nothing: an online one is
+/// let go by an unpair, a link-down or another unit id in the slot.
+fn stale_slots(known: &[(u8, &str, bool)], list: &[Paired]) -> Vec<(u8, bool)> {
+    let mut stale = Vec::new();
+    for (index, id, held) in known.iter().filter(|(i, ..)| valid_slot(*i)) {
+        match list.iter().find(|p| p.slot == *index) {
+            Some(p) if p.unit_id != *id => stale.push((*index, p.online)),
+            None if !held => stale.push((*index, false)),
+            _ => {}
         }
     }
     stale
+}
+
+/// The slots the list has as connected for which the worker has nothing: no device, no setup
+/// under way, queued or waiting. A link-up it missed or a setup it gave up.
+fn unclaimed(list: &[Paired], taken: impl Fn(u8) -> bool) -> Vec<u8> {
+    let online = list.iter().filter(|p| p.online && valid_slot(p.slot));
+    online
+        .map(|p| p.slot)
+        .filter(|slot| !taken(*slot))
+        .collect()
 }
 
 impl Worker {
@@ -162,18 +164,26 @@ impl Worker {
         lock(&self.state).receiver_list(&id, list, &self.tx);
     }
 
-    /// What the worker knows of a slot that the list no longer has, or has another device in,
-    /// is dropped; a device the list has online there is then set up from nothing.
+    /// What the worker knows of a slot that has another device in the list, or none for a
+    /// device that is offline, is dropped; a device the list has online there is then set up
+    /// from nothing, once per link-up. A device the list has online and the worker knows
+    /// nothing of is set up as well, once per list.
     fn reconcile(&mut self, list: &[Paired]) {
-        let running = self.running.as_ref().map(|r| r.index);
-        let known: Vec<(u8, &str)> = self
-            .known
-            .iter()
-            .map(|(i, k)| (*i, k.id.as_str()))
-            .collect();
-        let stale = stale_slots(&known, running, list, &self.pair.fresh);
-        self.pair.fresh.clear();
-        for (index, set_up) in stale {
+        let held = |this: &Worker, i: u8| {
+            this.is_running(i)
+                || this.retries.contains_key(&i)
+                || this.queue.iter().any(|(q, ..)| *q == i)
+        };
+        let known: Vec<(u8, &str, bool)> = {
+            let state = lock(&self.state);
+            let online = |id: &str| state.live.get(id).is_some_and(|l| l.online);
+            let slots = self.known.iter();
+            let held = |i, id| online(id) || held(self, i);
+            slots
+                .map(|(i, k)| (*i, k.id.as_str(), held(*i, &k.id)))
+                .collect()
+        };
+        for (index, set_up) in stale_slots(&known, list) {
             if set_up && self.pair.resetup.contains_key(&index) {
                 self.keep_clashing(index);
                 continue;
@@ -183,6 +193,10 @@ impl Worker {
                 self.pair.resetup.insert(index, false);
                 self.set_up(index, MAX_RETRIES);
             }
+        }
+        let taken = |this: &Worker, i: u8| this.known.contains_key(&i) || held(this, i);
+        for index in unclaimed(list, |i| taken(self, i)) {
+            self.set_up(index, MAX_RETRIES);
         }
     }
 
@@ -283,10 +297,7 @@ impl Worker {
                     Command::StartDiscovery => Op::Discover,
                     Command::Pair(found) => Op::Pair(found),
                     Command::Cancel { pairing } => Op::Cancel { pairing },
-                    Command::ReadList => {
-                        self.pair.fresh.clear();
-                        Op::Refresh { id: want_id }
-                    }
+                    Command::ReadList => Op::Refresh { id: want_id },
                 };
                 ops.push(Job::new(epoch, op));
             }
@@ -327,7 +338,6 @@ impl Worker {
             return;
         }
         if online {
-            self.pair.fresh.insert(index);
             self.pair.resetup.remove(&index);
         }
         let commands = self.pair.session.link(index, online, Instant::now());
@@ -391,7 +401,6 @@ impl Worker {
             _ if self.pair.session.active() => refuse(&reply, Refused::Invalid(ERR_BUSY.into())),
             None => refuse(&reply, Refused::Io("no receiver".into())),
             Some(ops) => {
-                self.pair.fresh.clear();
                 let deadline = Instant::now() + REPLY_WITHIN;
                 let op = Op::Unpair {
                     slot,
@@ -502,7 +511,6 @@ impl Worker {
 
     fn ask_for_list(&mut self) {
         self.pair.refreshing = true;
-        self.pair.fresh.clear();
         let want_id = self.pair.id.is_none();
         if let Some(ops) = &self.pair.ops {
             ops.push(Job::new(0, Op::Refresh { id: want_id }));
@@ -523,10 +531,6 @@ mod tests {
             name: "d".into(),
             online,
         }
-    }
-
-    fn stale(known: &[(u8, &str)], running: Option<u8>, list: &[Paired]) -> Vec<(u8, bool)> {
-        stale_slots(known, running, list, &BTreeSet::new())
     }
 
     #[test]
@@ -558,43 +562,39 @@ mod tests {
     #[test]
     fn a_slot_with_the_same_device_is_left_alone() {
         let list = [listed(1, "AA", true)];
-        assert!(stale(&[(1, "AA")], None, &list).is_empty());
+        assert!(stale_slots(&[(1, "AA", false)], &list).is_empty());
     }
 
     #[test]
     fn another_device_in_the_slot_drops_the_old_one_and_sets_the_new_one_up() {
         let list = [listed(1, "BB", true)];
-        assert_eq!(stale(&[(1, "AA")], None, &list), [(1, true)]);
-        // Also when the setup under way is the new device's: it is done again from nothing.
-        assert_eq!(stale(&[(1, "AA")], Some(1), &list), [(1, true)]);
+        assert_eq!(stale_slots(&[(1, "AA", true)], &list), [(1, true)]);
         // A new device that is away is set up when it connects.
         let away = [listed(1, "BB", false)];
-        assert_eq!(stale(&[(1, "AA")], None, &away), [(1, false)]);
+        assert_eq!(stale_slots(&[(1, "AA", true)], &away), [(1, false)]);
     }
 
     #[test]
-    fn an_empty_slot_drops_what_the_worker_has_there() {
-        assert_eq!(stale(&[(2, "AA")], None, &[]), [(2, false)]);
-        assert_eq!(stale(&[], Some(2), &[]), [(2, false)]);
-    }
-
-    #[test]
-    fn a_setup_under_way_for_a_listed_slot_stays() {
-        assert!(stale(&[], Some(1), &[listed(1, "BB", true)]).is_empty());
-    }
-
-    #[test]
-    fn a_slot_with_a_link_up_since_the_read_began_is_not_judged() {
-        let fresh = BTreeSet::from([1]);
-        assert!(stale_slots(&[(1, "AA")], Some(1), &[], &fresh).is_empty());
-        let other = [listed(1, "BB", true)];
-        assert!(stale_slots(&[(1, "AA")], None, &other, &fresh).is_empty());
-        // The other slots still are.
-        assert_eq!(stale_slots(&[(2, "CC")], None, &[], &fresh), [(2, false)]);
+    fn an_empty_slot_drops_only_a_device_that_holds_nothing() {
+        assert_eq!(stale_slots(&[(2, "AA", false)], &[]), [(2, false)]);
+        // Online, or a setup under way, queued or waiting for a retry: a list older than the
+        // link-up must not take it.
+        assert!(stale_slots(&[(2, "AA", true)], &[]).is_empty());
     }
 
     #[test]
     fn slots_outside_the_receiver_are_not_dropped() {
-        assert!(stale(&[(0xFF, "AA")], Some(0), &[]).is_empty());
+        assert!(stale_slots(&[(0xFF, "AA", false)], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_connected_device_nobody_has_is_asked_for_once() {
+        let list = [
+            listed(1, "AA", true),
+            listed(2, "BB", true),
+            listed(3, "CC", false),
+        ];
+        assert_eq!(unclaimed(&list, |i| i == 1), [2]);
+        assert!(unclaimed(&list, |_| true).is_empty());
     }
 }
