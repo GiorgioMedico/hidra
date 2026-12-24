@@ -14,7 +14,7 @@ use crate::pair_dialog::PairDialog;
 use crate::panel::{Host, Panel};
 use crate::pointer::{self, PointerPage, Side};
 use crate::profile::{reset_fields, scoped};
-use crate::receiver_dialog::ReceiversDialog;
+use crate::receiver_dialog::{ReceiversDialog, device_title};
 use crate::rows::{Kind, build_rows, read_only};
 use crate::service::Systemd;
 use crate::shell::Switching;
@@ -23,7 +23,7 @@ use adw::glib;
 use adw::prelude::*;
 use futures_util::StreamExt;
 use gtk::gdk;
-use hidra_config::lang::{Text, load_choice, set_current, tr, txt};
+use hidra_config::lang::{Text, load_choice, set_current, tr, trf, txt};
 use hidra_config::{ControlRef, DeviceView};
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
@@ -133,14 +133,6 @@ fn open(app: &adw::Application, shared: Rc<Shared>) -> (Rc<Ui>, adw::Application
         .build();
     // The user may have closed the other program, or opened one, while away.
     let me = Rc::downgrade(&ui);
-    // The app may end before a call that is only started would go out.
-    let closing = Rc::downgrade(&ui);
-    window.connect_close_request(move |_| {
-        if let Some(ui) = closing.upgrade() {
-            ui.cancel_dialogs_now();
-        }
-        glib::Propagation::Proceed
-    });
     window.connect_is_active_notify(move |window| {
         if window.is_active()
             && let Some(ui) = me.upgrade()
@@ -374,15 +366,24 @@ impl Ui {
 
     /// A device that is gone while its page is open takes the user back to the home page.
     fn set_devices(&self, devices: Vec<DeviceView>) {
-        let gone = {
+        let left = {
             let mut selected = self.selected.borrow_mut();
-            let open = selected.is_some();
-            selected.take_if(|id| !devices.iter().any(|d| d.id == *id && home::listed(d)));
-            open && selected.is_none()
+            selected.take_if(|id| !devices.iter().any(|d| d.id == *id && home::listed(d)))
         };
+        // A page that closes because the receiver no longer lists its device says why.
+        let removed = left
+            .as_ref()
+            .and_then(|id| devices.iter().find(|d| d.id == *id))
+            .map(|d| device_title(&d.name, ""));
         self.shared.devices.replace(devices);
-        if gone {
+        if left.is_some() {
             self.nav.pop_to_page(self.home.page());
+        }
+        if let Some(name) = removed {
+            self.toast(&trf(
+                "{name} is no longer on the receiver. Its settings are kept.",
+                &[("name", &name)],
+            ));
         }
         self.render();
     }
@@ -425,9 +426,9 @@ impl Ui {
     }
 
     /// A card was clicked: show that device's page.
-    fn open_device(&self, id: &str) {
+    fn open_device(&self, id: &str) -> bool {
         if self.shared.device(id).is_none_or(|d| !home::listed(&d)) {
-            return;
+            return false;
         }
         if self.selected.replace(Some(id.to_string())).as_deref() != Some(id) {
             self.settle_pending();
@@ -437,6 +438,7 @@ impl Ui {
         if self.nav.visible_page().as_ref() != Some(&self.device.page) {
             self.nav.push(&self.device.page);
         }
+        true
     }
 
     /// A control was selected on the Buttons page: opens its panel. False when it has none, or

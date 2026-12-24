@@ -43,28 +43,48 @@ pub struct Row {
     pub state: State,
 }
 
-/// The name of channel `number` (from 1): what the device stored, else "This computer" for the
-/// one in use and "Computer {n}" for another.
-pub fn computer_name(c: &ChannelsView, number: u8) -> String {
-    let stored = usize::from(number)
+/// What the device stored for channel `number` (from 1), if it stored a name.
+fn stored_name(c: &ChannelsView, number: u8) -> Option<&str> {
+    usize::from(number)
         .checked_sub(1)
         .and_then(|i| c.channels.get(i))
         .and_then(|ch| ch.name.as_deref())
         .map(str::trim)
-        .filter(|n| !n.is_empty());
-    match stored {
+        .filter(|n| !n.is_empty())
+}
+
+/// The name of channel `number` (from 1): what the device stored, else "This computer" for the
+/// one in use and "Computer {n}" for another. A device that is not connected is in use on no
+/// channel as far as this computer knows.
+pub fn computer_name(c: &ChannelsView, number: u8, online: bool) -> String {
+    match stored_name(c, number) {
         Some(name) => name.to_string(),
-        None if number == c.current => tr("This computer").to_string(),
+        None if number == c.current && online => tr("This computer").to_string(),
         None => trf("Computer {n}", &[("n", &number)]),
     }
 }
 
-pub fn rows(c: &ChannelsView) -> Vec<Row> {
+/// Whether `target` has the name of the channel in use: it may be this computer too.
+pub fn seems_here(c: &ChannelsView, target: u8) -> bool {
+    target != c.current
+        && stored_name(c, target).is_some()
+        && stored_name(c, target) == stored_name(c, c.current)
+}
+
+/// What the page says when the device is not connected to this computer.
+pub fn offline_note(c: &ChannelsView) -> String {
+    trf(
+        "The mouse is not connected to this computer now. Press its Easy-Switch button until light {n} is on.",
+        &[("n", &c.current)],
+    )
+}
+
+pub fn rows(c: &ChannelsView, online: bool) -> Vec<Row> {
     c.channels
         .iter()
         .zip(1u8..)
         .map(|(ch, number)| {
-            let state = match (number == c.current, ch.paired) {
+            let state = match (number == c.current && online, ch.paired) {
                 (true, _) => State::Current,
                 (false, true) => State::Switchable,
                 (false, false) => State::Empty,
@@ -72,7 +92,7 @@ pub fn rows(c: &ChannelsView) -> Vec<Row> {
             let name = if state == State::Empty {
                 EMPTY.tr().to_string()
             } else {
-                computer_name(c, number)
+                computer_name(c, number, online)
             };
             Row {
                 number,
@@ -91,16 +111,26 @@ pub fn how_to_fill(number: u8) -> String {
     )
 }
 
-/// The question before a switch, with how to come back.
-pub fn question(device: &str, target: &str, from: u8) -> (String, String) {
+/// The question before a switch, with how to come back. `seems_here`: the channel has the
+/// name of the one in use, so it may be this computer.
+pub fn question(device: &str, target: &str, from: u8, seems_here: bool) -> (String, String) {
     let heading = trf(
         "Switch {device} to {computer}?",
         &[("device", &device), ("computer", &target)],
     );
-    let body = trf(
-        "{device} will leave this computer and connect to {computer}. To bring it back, press the Easy-Switch button under the mouse until light {n} is on.",
-        &[("device", &device), ("computer", &target), ("n", &from)],
-    );
+    let values: &[(&str, &dyn std::fmt::Display)] =
+        &[("device", &device), ("computer", &target), ("n", &from)];
+    let body = if seems_here {
+        trf(
+            "This channel seems to be this computer too. If {device} leaves, press the Easy-Switch button under the mouse until light {n} is on to bring it back.",
+            values,
+        )
+    } else {
+        trf(
+            "{device} will leave this computer and connect to {computer}. To bring it back, press the Easy-Switch button under the mouse until light {n} is on.",
+            values,
+        )
+    };
     (heading, body)
 }
 
@@ -215,10 +245,17 @@ impl EasySwitchPage {
         let (Some(d), Some(channels)) = (d, channels) else {
             return;
         };
-        let banner = moving.map(|m| moving_text(&d.name, &computer_name(channels, m.to)));
+        let banner = match moving {
+            Some(m) => Some(moving_text(
+                &d.name,
+                &computer_name(channels, m.to, d.online),
+            )),
+            None if !d.online => Some(offline_note(channels)),
+            None => None,
+        };
         self.banner.set_title(banner.as_deref().unwrap_or(""));
         self.banner.set_revealed(banner.is_some());
-        let key = (rows(channels), d.online, moving.map(|m| m.to));
+        let key = (rows(channels, d.online), d.online, moving.map(|m| m.to));
         if self.shown.borrow().as_ref() == Some(&key) {
             return;
         }
@@ -262,6 +299,7 @@ impl EasySwitchPage {
                     .build(),
             ),
             State::Empty => {
+                widget.add_css_class("empty-channel");
                 widget.set_subtitle(&how_to_fill(row.number));
                 widget.set_subtitle_lines(0);
             }
@@ -330,22 +368,29 @@ mod tests {
             2,
             &[(Some("Laptop"), true), (None, true), (Some("  "), true)],
         );
-        assert_eq!(computer_name(&c, 1), "Laptop");
-        assert_eq!(computer_name(&c, 2), "This computer");
-        assert_eq!(computer_name(&c, 3), "Computer 3");
+        assert_eq!(computer_name(&c, 1, true), "Laptop");
+        assert_eq!(computer_name(&c, 2, true), "This computer");
         assert_eq!(
-            computer_name(&c, 0),
+            computer_name(&c, 2, false),
+            "Computer 2",
+            "a device that left is not on this computer"
+        );
+        assert_eq!(computer_name(&c, 3, true), "Computer 3");
+        assert_eq!(
+            computer_name(&c, 0, true),
             "Computer 0",
             "out of range does not panic"
         );
-        assert_eq!(computer_name(&c, 9), "Computer 9");
-        with_language("it", || assert_eq!(computer_name(&c, 3), "Computer 3"));
+        assert_eq!(computer_name(&c, 9, true), "Computer 9");
+        with_language("it", || {
+            assert_eq!(computer_name(&c, 3, true), "Computer 3")
+        });
     }
 
     #[test]
     fn rows_say_which_is_in_use_which_can_be_switched_to_and_which_is_empty() {
         let c = view(1, &[(Some("Desk"), true), (None, true), (None, false)]);
-        let r = rows(&c);
+        let r = rows(&c, true);
         assert_eq!(r.len(), 3);
         assert_eq!(
             (r[0].number, r[0].state, r[0].name.as_str()),
@@ -358,9 +403,16 @@ mod tests {
         assert_eq!((r[2].state, r[2].name.as_str()), (State::Empty, "Empty"));
         // What is in use is never "empty", whatever the flag.
         assert_eq!(
-            rows(&view(3, &[(None, true), (None, true), (None, false)]))[2].state,
+            rows(&view(3, &[(None, true), (None, true), (None, false)]), true)[2].state,
             State::Current
         );
+        // Not connected: nothing is "in use now", and a channel is not "this computer".
+        let off = rows(&c, false);
+        assert_eq!(off[0].state, State::Switchable);
+        assert_eq!(off[0].name, "Desk");
+        assert_eq!(off[2].state, State::Empty);
+        let unnamed = view(2, &[(None, true), (None, true)]);
+        assert_eq!(rows(&unnamed, false)[1].name, "Computer 2");
     }
 
     #[test]
@@ -373,10 +425,40 @@ mod tests {
 
     #[test]
     fn the_question_says_how_to_come_back() {
-        let (heading, body) = question("MX Master 3S", "Laptop", 1);
+        let (heading, body) = question("MX Master 3S", "Laptop", 1, false);
         assert_eq!(heading, "Switch MX Master 3S to Laptop?");
         assert!(body.contains("leave this computer"));
         assert!(body.contains("button under the mouse until light 1 is on"));
+    }
+
+    #[test]
+    fn a_channel_with_the_name_of_the_one_in_use_may_be_this_computer() {
+        let c = view(
+            1,
+            &[
+                (Some("Desk"), true),
+                (Some("Desk"), true),
+                (Some("Laptop"), true),
+            ],
+        );
+        assert!(seems_here(&c, 2));
+        assert!(!seems_here(&c, 3));
+        assert!(!seems_here(&c, 1), "the channel in use is not another one");
+        let unnamed = view(1, &[(None, true), (None, true)]);
+        assert!(!seems_here(&unnamed, 2), "no name says nothing");
+        let (_, body) = question("M", "Desk", 1, true);
+        assert!(body.starts_with("This channel seems to be this computer too."));
+        assert!(!body.contains("will leave this computer"));
+        assert!(body.contains("until light 1 is on"));
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_says_how_to_bring_it_here() {
+        let c = view(2, &[(None, true), (None, true)]);
+        assert_eq!(
+            offline_note(&c),
+            "The mouse is not connected to this computer now. Press its Easy-Switch button until light 2 is on."
+        );
     }
 
     #[test]

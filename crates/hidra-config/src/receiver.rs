@@ -75,6 +75,10 @@ pub enum PairingView {
     Failed {
         reason: String,
     },
+    /// A state of a newer service. A reader cannot tell what it is, so it counts as a session
+    /// under way: the safe thing to do with it is to cancel it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl PairingView {
@@ -151,6 +155,13 @@ mod tests {
         assert!(!PairingView::Failed { reason: "x".into() }.active());
         assert!(PairingView::Searching { found: vec![] }.active());
         assert!(PairingView::Connecting { name: "n".into() }.active());
+        assert!(PairingView::Unknown.active());
+    }
+
+    #[test]
+    fn a_state_of_a_newer_service_is_read_as_unknown() {
+        let view: PairingView = serde_json::from_str(r#"{"state":"rebooting","eta":3}"#).unwrap();
+        assert_eq!(view, PairingView::Unknown);
     }
 
     /// A view from before these fields: both are absent and read as unknown.

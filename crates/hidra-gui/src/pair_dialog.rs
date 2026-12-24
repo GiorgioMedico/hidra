@@ -3,8 +3,7 @@
 //! being added cannot click here, and nothing on the screen times out: the service ends the
 //! session, and the dialog shows how.
 
-use crate::buttons::descriptor_for;
-use crate::client::{CALL_TIMEOUT, Client, Refusal, Why, answered_within};
+use crate::client::{Client, Refusal, Why};
 use crate::receiver_dialog::{device_title, free_places, kind_icon, kind_label};
 use adw::glib;
 use adw::prelude::*;
@@ -30,8 +29,8 @@ pub const BUSY_WAIT: Duration = Duration::from_millis(400);
 /// More digits than a passkey has are not drawn.
 const DIGITS_MAX: usize = 12;
 
-const LEFT: Text = txt("Left");
-const RIGHT: Text = txt("Right");
+const LEFT: Text = txt("Left click");
+const RIGHT: Text = txt("Right click");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Click {
@@ -113,9 +112,7 @@ impl Reason {
                 tr("The receiver was unplugged or Hidra stopped before the device was added.")
             }
             Reason::Ended => tr("Adding the device was stopped."),
-            Reason::Busy => {
-                tr("Another device is being added. Wait until that is over, then try again.")
-            }
+            Reason::Busy => tr("A search for devices is still open. Try again in a moment."),
             Reason::Other => tr("The device could not be added."),
         }
     }
@@ -149,6 +146,19 @@ pub struct FoundRow {
     pub title: String,
     pub subtitle: String,
     pub icon: &'static str,
+    pub kind: String,
+}
+
+/// What to tell the user when `ChooseDevice` was refused. The session shows the rest.
+pub fn refused_connect(r: &Refusal) -> String {
+    match r.why {
+        Why::Unknown => tr("That device is no longer in the list.").to_string(),
+        Why::Io => tr("The receiver did not answer. Try again.").to_string(),
+        Why::Gone => r.text.clone(),
+        Why::Busy | Why::Full | Why::Invalid | Why::Other => {
+            tr("It could not be connected now. Try again.").to_string()
+        }
+    }
 }
 
 /// What the dialog shows.
@@ -178,6 +188,8 @@ pub enum Page {
     Failed(Reason),
     /// The service went away.
     Lost,
+    /// A session of a newer service than this app knows.
+    Outdated,
     /// A call failed: the words for it.
     Problem(String),
 }
@@ -199,6 +211,7 @@ impl Page {
             Page::Done { .. } => "done",
             Page::Failed(_) => "failed",
             Page::Lost => "lost",
+            Page::Outdated => "outdated",
             Page::Problem(_) => "problem",
         }
     }
@@ -235,6 +248,7 @@ pub fn page_for(view: &PairingView) -> Page {
             name: name.clone(),
         },
         PairingView::Failed { reason: code } => reason(code),
+        PairingView::Unknown => Page::Outdated,
     }
 }
 
@@ -249,6 +263,7 @@ fn found_row(f: &FoundView) -> FoundRow {
             String::new()
         },
         icon: kind_icon(&f.kind),
+        kind: f.kind.clone(),
     }
 }
 
@@ -274,21 +289,22 @@ pub fn digits_words(digits: &str) -> String {
     each.join(", ")
 }
 
-/// What the "done" page says, by whether Hidra can set the device up and whether the service
-/// lists it yet.
+/// What the "done" page says: whether the service lists the device online with what it could
+/// read from it, and whether the wait for that is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ready,
     GettingReady,
+    /// The device did not become ready: it works, but there is nothing to set up for it.
     Unsupported,
 }
 
 impl Outcome {
-    pub fn of(supported: bool, listed: bool) -> Outcome {
-        match (supported, listed) {
-            (false, _) => Outcome::Unsupported,
-            (true, false) => Outcome::GettingReady,
-            (true, true) => Outcome::Ready,
+    pub fn of(ready: bool, waited: bool) -> Outcome {
+        match (ready, waited) {
+            (true, _) => Outcome::Ready,
+            (false, false) => Outcome::GettingReady,
+            (false, true) => Outcome::Unsupported,
         }
     }
 
@@ -321,22 +337,32 @@ const TITLE: Text = txt("Add a device");
 const OLD_SERVICE: Text =
     txt("This version of the Hidra service cannot add devices. Update Hidra.");
 const DIALOG_WIDTH: i32 = 480;
-const DIALOG_HEIGHT: i32 = 560;
+const DIALOG_HEIGHT: i32 = 600;
+/// How long the last page waits for the device list to show the new device ready.
+const READY_WAIT: Duration = Duration::from_secs(15);
 const FADE_MS: u32 = 150;
-/// A cancel on the way out of the app waits this long for the service.
-const QUIT_WAIT: Duration = Duration::from_secs(1);
 
-/// Asks the device list for the name of a unit id.
-type NameOf = Box<dyn Fn(&str) -> Option<String>>;
+/// What the device list has for a unit id.
+pub struct Listed {
+    pub name: String,
+    /// Online, and the service has read what it can do.
+    pub ready: bool,
+    /// The receiver's word for its kind; empty when it has none.
+    pub kind: String,
+}
+
+/// Asks the device list about a unit id.
+type ListedOf = Box<dyn Fn(&str) -> Option<Listed>>;
 
 /// What the dialog needs from the window.
 pub struct Host {
     pub client: Client,
     /// Whether the service is on the bus: calling one that left would start it again.
     pub service_present: Box<dyn Fn() -> bool>,
-    /// The name the device list has for a unit id, when it lists the device.
-    pub listed: NameOf,
-    pub open_device: Box<dyn Fn(&str)>,
+    /// What the device list has for a unit id, when it lists the device.
+    pub listed: ListedOf,
+    /// Opens the device's page; false when there is none to open.
+    pub open_device: Box<dyn Fn(&str) -> bool>,
     pub show_receivers: Box<dyn Fn()>,
     /// The dialog went away.
     pub on_closed: Box<dyn Fn()>,
@@ -351,6 +377,13 @@ pub struct PairDialog {
     /// A session may be open: closing the dialog ends it.
     session: Cell<bool>,
     task: RefCell<Option<glib::JoinHandle<()>>>,
+    /// The kind of the device that was chosen, for the last page.
+    kind: RefCell<String>,
+    /// The last page has waited for the device to become ready, to no avail.
+    waited: Cell<bool>,
+    wait_timer: RefCell<Option<glib::SourceId>>,
+    /// What the last page was drawn from.
+    done: RefCell<Option<DoneInfo>>,
     me: Weak<PairDialog>,
 }
 
@@ -378,6 +411,10 @@ impl PairDialog {
             shown: RefCell::new(None),
             session: Cell::new(false),
             task: RefCell::new(None),
+            kind: RefCell::default(),
+            waited: Cell::new(false),
+            wait_timer: RefCell::new(None),
+            done: RefCell::new(None),
             me: me.clone(),
         });
         let closed = Rc::downgrade(&me);
@@ -424,19 +461,13 @@ impl PairDialog {
                 let me = self.clone();
                 self.spawn(async move { me.begin(&receiver).await });
             }
-            Action::Connect(key) => {
-                let client = self.host.client.clone();
-                glib::spawn_future_local(async move {
-                    // The session shows what came of it; a refusal is only for the log.
-                    if let Err(r) = client.choose_device(key).await {
-                        eprintln!("hidra: ChooseDevice: {}", r.text);
-                    }
-                });
-            }
+            Action::Connect(key) => self.connect(key),
             Action::Finish { id, open } => {
-                self.dialog.force_close();
-                if open {
-                    (self.host.open_device)(&id);
+                // Open never does nothing: with no page to open, the dialog stays and says so.
+                if !open || (self.host.open_device)(&id) {
+                    self.dialog.force_close();
+                } else {
+                    self.redraw_done();
                 }
             }
             Action::ShowReceivers => {
@@ -444,6 +475,24 @@ impl PairDialog {
                 (self.host.show_receivers)();
             }
         }
+    }
+
+    /// `Connect` on a found device. The session shows what came of it; a refusal is a line.
+    fn connect(self: &Rc<Self>, key: u16) {
+        if let Some(Page::Searching(rows)) = &*self.shown.borrow() {
+            let kind = rows.iter().find(|r| r.key == key).map(|r| r.kind.clone());
+            self.kind.replace(kind.unwrap_or_default());
+        }
+        self.search.set_note(None);
+        let (client, me) = (self.host.client.clone(), Rc::downgrade(self));
+        glib::spawn_future_local(async move {
+            if let Err(r) = client.choose_device(key).await {
+                eprintln!("hidra: ChooseDevice: {}", r.text);
+                if let Some(me) = me.upgrade() {
+                    me.search.set_note(Some(&refused_connect(&r)));
+                }
+            }
+        });
     }
 
     /// Which receiver, then the session.
@@ -491,6 +540,14 @@ impl PairDialog {
         }
         loop {
             match client.pairing().await {
+                Ok(PairingView::Unknown) => {
+                    // A session this app cannot follow is not left open on the receiver.
+                    self.session.set(false);
+                    if let Err(e) = client.cancel_pairing().await {
+                        eprintln!("hidra: CancelPairing: {e}");
+                    }
+                    return self.show(Page::Outdated);
+                }
                 Ok(view) => self.show(page_for(&view)),
                 Err(e) => return self.show(Page::Problem(e)),
             }
@@ -524,6 +581,10 @@ impl PairDialog {
         }
         let before = self.shown.replace(Some(page.clone()));
         let same_kind = before.as_ref().map(Page::kind) == Some(page.kind());
+        if self.only_marks_changed(before.as_ref(), &page) {
+            return;
+        }
+        self.watch_ready(&page);
         let act = self.act();
         let focus = if let Page::Searching(rows) = &page {
             if !same_kind {
@@ -532,7 +593,9 @@ impl PairDialog {
             }
             self.search.update(rows, &act)
         } else {
-            let built = pages::build(&page, &act, self.done_info(&page).as_ref());
+            let done = self.done_info(&page);
+            let built = pages::build(&page, &act, done.as_ref());
+            self.done.replace(done);
             self.swap(page.kind(), built.widget, same_kind);
             built.focus
         };
@@ -543,7 +606,36 @@ impl PairDialog {
         }
     }
 
-    /// Puts `widget` in the place of the page of the same kind and shows it.
+    /// The keys of a passkey page that is shown: only which are pressed changed. The page
+    /// stays as it is, with its focus, so a screen reader does not start over at each key.
+    fn only_marks_changed(&self, before: Option<&Page>, page: &Page) -> bool {
+        let (
+            Some(Page::Clicks {
+                name: n0,
+                clicks: c0,
+                ..
+            }),
+            Page::Clicks {
+                name,
+                clicks,
+                marked,
+            },
+        ) = (before, page)
+        else {
+            return false;
+        };
+        let shown = self.stack.child_by_name(page.kind());
+        match shown.filter(|_| n0 == name && c0 == clicks) {
+            Some(shown) => {
+                pages::set_marks(&shown, *marked);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Puts `widget` in the place of the page of the same kind and shows it. Every page is the
+    /// same width at most.
     fn swap(&self, kind: &str, widget: gtk::Widget, at_once: bool) {
         let fade = self.stack.transition_duration();
         if at_once {
@@ -552,28 +644,73 @@ impl PairDialog {
         if let Some(old) = self.stack.child_by_name(kind) {
             self.stack.remove(&old);
         }
-        self.stack.add_named(&widget, Some(kind));
+        let clamp = adw::Clamp::builder()
+            .maximum_size(pages::CONTENT_WIDTH)
+            .tightening_threshold(pages::CONTENT_WIDTH)
+            .child(&widget)
+            .build();
+        self.stack.add_named(&clamp, Some(kind));
         self.stack.set_visible_child_name(kind);
         self.stack.set_transition_duration(fade);
     }
 
-    /// What the last page says: by the device list, which may not have the device yet.
+    /// What the last page says: by the device list, which may not have the device ready yet.
     fn done_info(&self, page: &Page) -> Option<DoneInfo> {
         let Page::Done { id, name } = page else {
             return None;
         };
         let listed = (self.host.listed)(id);
-        let name = listed.clone().unwrap_or_else(|| name.clone());
-        let supported = descriptor_for(&name).is_some();
+        let ready = listed.as_ref().is_some_and(|l| l.ready);
+        let name = listed.as_ref().map_or(name.as_str(), |l| l.name.as_str());
+        let kind = listed
+            .as_ref()
+            .map(|l| l.kind.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| self.kind.borrow().clone());
         Some(DoneInfo {
             id: id.clone(),
-            title: device_title(&name, ""),
-            outcome: Outcome::of(supported, listed.is_some()),
+            title: device_title(name, &kind),
+            icon: kind_icon(&kind),
+            outcome: Outcome::of(ready, self.waited.get()),
         })
+    }
+
+    /// Starts the wait for a new device to become ready when the last page appears, and ends
+    /// it when another page takes its place.
+    fn watch_ready(self: &Rc<Self>, page: &Page) {
+        let done = matches!(page, Page::Done { .. });
+        // Drawn again while waiting, or after: the wait goes on, or is over.
+        if done && (self.wait_timer.borrow().is_some() || self.waited.get()) {
+            return;
+        }
+        if let Some(timer) = self.wait_timer.take() {
+            timer.remove();
+        }
+        self.waited.set(false);
+        if done {
+            let me = Rc::downgrade(self);
+            let timer = glib::timeout_add_local_once(READY_WAIT, move || {
+                if let Some(me) = me.upgrade() {
+                    me.wait_timer.take();
+                    me.waited.set(true);
+                    me.redraw_done();
+                }
+            });
+            self.wait_timer.replace(Some(timer));
+        }
     }
 
     /// The device list changed: the last page may now say "Open".
     pub fn devices_changed(self: &Rc<Self>) {
+        let page = self.shown.borrow().clone();
+        if let Some(page @ Page::Done { .. }) = &page
+            && self.done_info(page) != *self.done.borrow()
+        {
+            self.redraw_done();
+        }
+    }
+
+    fn redraw_done(self: &Rc<Self>) {
         let page = self.shown.borrow().clone();
         if let Some(page @ Page::Done { .. }) = page {
             self.shown.replace(None);
@@ -591,6 +728,7 @@ impl PairDialog {
                     | Page::NoReceiver
                     | Page::Full
                     | Page::Problem(_)
+                    | Page::Outdated
             )
         );
         if under_way {
@@ -602,9 +740,14 @@ impl PairDialog {
         }
     }
 
+    /// The dialog went away. A session that may be open is cancelled; if the app ends before
+    /// that goes out, the service's own deadlines close it.
     fn closed(&self) {
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        if let Some(timer) = self.wait_timer.take() {
+            timer.remove();
         }
         if self.session.replace(false) && (self.host.service_present)() {
             let client = self.host.client.clone();
@@ -615,19 +758,6 @@ impl PairDialog {
             });
         }
         (self.host.on_closed)();
-    }
-
-    /// The window is closing with the dialog open: the cancel goes out before the app ends.
-    pub fn cancel_now(&self) {
-        if self.session.replace(false) && (self.host.service_present)() {
-            let cancel = answered_within(
-                QUIT_WAIT.min(CALL_TIMEOUT),
-                self.host.client.cancel_pairing(),
-            );
-            if let Err(e) = glib::MainContext::default().block_on(cancel) {
-                eprintln!("hidra: CancelPairing: {e}");
-            }
-        }
     }
 }
 
@@ -778,11 +908,17 @@ mod tests {
     #[test]
     fn the_sequence_and_the_digits_are_read_one_by_one() {
         let clicks = [Click::Left, Click::Right, Click::Right];
-        assert_eq!(sequence_words(&clicks), "Left, Right, Right");
+        assert_eq!(
+            sequence_words(&clicks),
+            "Left click, Right click, Right click"
+        );
         assert_eq!(sequence_words(&[]), "");
         assert_eq!(digits_words("481"), "4, 8, 1");
         hidra_config::lang::with_language("it", || {
-            assert_eq!(sequence_words(&clicks), "Sinistra, Destra, Destra");
+            assert_eq!(
+                sequence_words(&clicks),
+                "Clic sinistro, Clic destro, Clic destro"
+            );
         });
     }
 
@@ -801,15 +937,42 @@ mod tests {
     }
 
     #[test]
-    fn done_opens_a_page_only_when_there_is_one() {
+    fn done_opens_a_page_only_when_the_device_is_ready() {
+        assert_eq!(Outcome::of(true, false), Outcome::Ready);
         assert_eq!(Outcome::of(true, true), Outcome::Ready);
-        assert_eq!(Outcome::of(true, false), Outcome::GettingReady);
+        assert_eq!(Outcome::of(false, false), Outcome::GettingReady);
         assert_eq!(Outcome::of(false, true), Outcome::Unsupported);
-        assert_eq!(Outcome::of(false, false), Outcome::Unsupported);
         assert_eq!(Outcome::Ready.button(), "Open");
         assert_eq!(Outcome::GettingReady.button(), "Done");
         assert_eq!(Outcome::Unsupported.button(), "Done");
+        assert_eq!(Outcome::Ready.text(), "It is ready to use.");
+        assert_eq!(Outcome::GettingReady.text(), "Hidra is getting it ready…");
         assert!(Outcome::Unsupported.text().contains("cannot set it up yet"));
+    }
+
+    #[test]
+    fn a_state_of_a_newer_service_has_a_page_of_its_own() {
+        assert_eq!(page_for(&PairingView::Unknown), Page::Outdated);
+        assert_eq!(Page::Outdated.kind(), "outdated");
+    }
+
+    #[test]
+    fn a_refused_connect_says_something_a_user_can_use() {
+        let refused = |why| Refusal {
+            why,
+            said: String::new(),
+            text: "plain".into(),
+        };
+        assert!(refused_connect(&refused(Why::Unknown)).contains("no longer in the list"));
+        assert!(refused_connect(&refused(Why::Io)).contains("did not answer"));
+        assert!(refused_connect(&refused(Why::Invalid)).contains("could not be connected"));
+        assert_eq!(refused_connect(&refused(Why::Gone)), "plain");
+    }
+
+    #[test]
+    fn a_session_that_is_still_closing_is_not_called_another_device() {
+        assert!(!Reason::Busy.text().contains("Another device"));
+        assert!(Reason::Busy.text().contains("still open"));
     }
 
     #[test]

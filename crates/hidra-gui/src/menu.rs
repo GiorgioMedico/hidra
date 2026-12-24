@@ -95,7 +95,7 @@ pub struct MainMenu {
     /// Why the switch cannot be used.
     note: gtk::Label,
     /// "Devices on the receiver": shown for a service that can pair.
-    receivers: gtk::Button,
+    receivers: gtk::Box,
     systemd: OnceCell<Systemd>,
     ops: Ops,
     toast: Box<dyn Fn(&str)>,
@@ -150,16 +150,21 @@ impl MainMenu {
             .build();
         body.append(&row);
         body.append(&note);
-        let receivers = gtk::Button::builder()
+        // As the rows of the settings file: a card with a flat row.
+        let receivers_row = gtk::Button::builder()
             .child(
                 &gtk::Label::builder()
                     .label(RECEIVERS.tr())
                     .xalign(0.0)
                     .build(),
             )
-            .css_classes(["card", "menu-row"])
+            .css_classes(["flat"])
+            .build();
+        let receivers = gtk::Box::builder()
+            .css_classes(["card", "menu-choices"])
             .visible(false)
             .build();
+        receivers.append(&receivers_row);
         body.append(&receivers);
         body.append(&language::section(on_language));
         let popover = gtk::Popover::builder()
@@ -167,7 +172,7 @@ impl MainMenu {
             .width_request(POPOVER_WIDTH)
             .build();
         let leaving = popover.downgrade();
-        receivers.connect_clicked(move |_| {
+        receivers_row.connect_clicked(move |_| {
             if let Some(popover) = leaving.upgrade() {
                 popover.popdown();
             }

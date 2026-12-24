@@ -12,7 +12,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const SEARCHING: Text = txt("Searching for devices…");
-const HOW_TO: Text = txt("Hold the Easy-Switch button for 3 seconds, until its light blinks fast.");
+const PAIRING_MODE: Text = txt("Put the device in pairing mode");
+const HOW_TO: Text = txt(
+    "Press the Easy-Switch button until the light of a free channel is on. Then hold it for 3 seconds, until the light blinks fast.",
+);
+const REPLACES: Text = txt("A channel already in use is replaced: that computer loses the device.");
+const CONNECT_BUTTON: Text = txt("Some devices have a Connect button instead: hold that one.");
 const FOUND: Text = txt("Devices found");
 const CONNECT: Text = txt("Connect");
 const TRY_AGAIN: Text = txt("Try again");
@@ -21,22 +26,25 @@ const BOTH_BUTTONS: Text = txt("Then press both buttons together.");
 const THEN_ENTER: Text = txt("Then press Enter.");
 const PAGE_MARGIN: i32 = 28;
 const PAGE_SPACING: i32 = 14;
-const TEXT_CHARS: i32 = 40;
-/// Titles are bigger type: fewer characters keep the dialog at its width.
-const TITLE_CHARS: i32 = 30;
+/// Every page is this wide at most, so titles and texts wrap at the same place on all.
+pub const CONTENT_WIDTH: i32 = 420;
 const BADGE_ICON: i32 = 40;
 const SMALL_BADGE_ICON: i32 = 24;
 const SPINNER_SIZE: i32 = 40;
 const LINE_SPINNER: i32 = 20;
 const ICON_SIZE: i32 = 24;
 const ART_SIZE: i32 = 150;
-const KEY_ICON: i32 = 28;
+/// The mouse drawn on a key of the passkey.
+const GLYPH_WIDTH: i32 = 26;
+const GLYPH_HEIGHT: i32 = 36;
+/// How far down the buttons of the drawn mouse end, as a part of its height.
+const GLYPH_SPLIT: f64 = 0.45;
 /// Arrows per row: ten make two rows of five.
 const KEYS_PER_ROW: u32 = 5;
 const GRID_GAP: i32 = 6;
-const LIST_HEIGHT: i32 = 200;
-/// More room above the first page: it has the most empty space.
-const SEARCH_TOP: i32 = 12;
+const LIST_HEIGHT: i32 = 150;
+/// The widget name of the grid of keys, to find it again.
+const KEYS_NAME: &str = "passkey-keys";
 
 /// What a button on a page asks of the dialog.
 #[derive(Clone)]
@@ -61,9 +69,12 @@ pub struct Built {
 }
 
 /// What the last page needs from the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoneInfo {
     pub id: String,
     pub title: String,
+    /// The icon of the device's kind, for a device with no picture.
+    pub icon: &'static str,
     pub outcome: Outcome,
 }
 
@@ -114,6 +125,14 @@ pub fn build(page: &Page, act: &Act, done: Option<&DoneInfo>) -> Built {
             Some((TRY_AGAIN.tr(), Action::TryAgain)),
             act,
         ),
+        Page::Outdated => message(
+            "dialog-warning-symbolic",
+            Tone::Warning,
+            tr("Update Hidra to add devices."),
+            tr("The Hidra service is newer than this window."),
+            None,
+            act,
+        ),
         Page::Problem(text) => message(
             "dialog-warning-symbolic",
             Tone::Warning,
@@ -144,11 +163,12 @@ impl Tone {
 
 /// A round badge with an icon.
 fn badge(icon: &str, tone: Tone) -> gtk::Widget {
+    // Expanding: the icon is centred in the round box, not at its start.
     let image = gtk::Image::builder()
         .icon_name(icon)
         .pixel_size(BADGE_ICON)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .vexpand(true)
         .build();
     let ring = gtk::Box::builder()
         .css_classes(["pair-badge", tone.css()])
@@ -158,23 +178,29 @@ fn badge(icon: &str, tone: Tone) -> gtk::Widget {
     ring.upcast()
 }
 
+/// `text` with its last two words held together, so no line ends on one word alone.
+pub fn no_orphan(text: &str) -> String {
+    match text.trim_end().rsplit_once(' ') {
+        Some((head, last)) if head.contains(' ') => format!("{head}\u{a0}{last}"),
+        _ => text.to_string(),
+    }
+}
+
 fn title_label(text: &str) -> gtk::Label {
     gtk::Label::builder()
-        .label(text)
+        .label(no_orphan(text))
         .css_classes(["title-2"])
         .wrap(true)
         .justify(gtk::Justification::Center)
-        .max_width_chars(TITLE_CHARS)
         .build()
 }
 
 fn text_label(text: &str) -> gtk::Label {
     gtk::Label::builder()
-        .label(text)
+        .label(no_orphan(text))
         .css_classes(["dim-label"])
         .wrap(true)
         .justify(gtk::Justification::Center)
-        .max_width_chars(TEXT_CHARS)
         .build()
 }
 
@@ -214,12 +240,18 @@ fn message(
 ) -> Built {
     let body = column();
     body.append(&badge(icon, tone));
-    body.append(&title_label(title));
-    body.append(&text_label(text));
+    let (title, text) = (title_label(title), text_label(text));
+    body.append(&title);
+    body.append(&text);
     let mut focus = None;
     if let Some((label, action)) = button {
         let act = act.clone();
         let button = pill(label, move || act(action.clone()));
+        // A screen reader that lands on the button says what the page says.
+        button.update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+            title.upcast_ref(),
+            text.upcast_ref(),
+        ])]);
         body.append(&button);
         focus = Some(button.upcast());
     }
@@ -243,13 +275,16 @@ fn spinner(label: &str, size: i32) -> gtk::Spinner {
 fn spinner_page(title: &str, text: Option<&str>) -> Built {
     let body = column();
     body.append(&spinner(title, SPINNER_SIZE));
-    body.append(&title_label(title));
+    let heading = title_label(title);
+    // Focusable, so a screen reader reads the page when it appears.
+    heading.set_focusable(true);
+    body.append(&heading);
     if let Some(text) = text {
         body.append(&text_label(text));
     }
     Built {
         widget: body.upcast(),
-        focus: None,
+        focus: Some(heading.upcast()),
     }
 }
 
@@ -296,14 +331,72 @@ fn failed(reason: Reason, act: &Act) -> Built {
     )
 }
 
-/// One arrow: its place in the sequence, the arrow and the word.
+/// A small mouse with the left or the right button filled. Drawn here: no picture of a
+/// product.
+fn mouse_glyph(side: Click) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(GLYPH_WIDTH)
+        .content_height(GLYPH_HEIGHT)
+        .halign(gtk::Align::Center)
+        .build();
+    area.set_draw_func(move |area, cr, width, height| {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let line = 1.8;
+        let (x0, y0, x1, y1) = (line / 2.0, line / 2.0, w - line / 2.0, h - line / 2.0);
+        let r = (x1 - x0) / 2.0;
+        let c = area.color();
+        let rgba = |a: f64| {
+            (
+                f64::from(c.red()),
+                f64::from(c.green()),
+                f64::from(c.blue()),
+                a,
+            )
+        };
+        let pi = std::f64::consts::PI;
+        cr.new_path();
+        cr.arc(x0 + r, y0 + r, r, pi, 1.5 * pi);
+        cr.arc(x1 - r, y0 + r, r, 1.5 * pi, 2.0 * pi);
+        cr.arc(x1 - r, y1 - r, r, 0.0, 0.5 * pi);
+        cr.arc(x0 + r, y1 - r, r, 0.5 * pi, pi);
+        cr.close_path();
+        let split = y0 + (y1 - y0) * GLYPH_SPLIT;
+        let (left, right) = match side {
+            Click::Left => (x0, w / 2.0),
+            Click::Right => (w / 2.0, x1),
+        };
+        let _ = cr.save();
+        cr.clip_preserve();
+        let (r_, g_, b_, a_) = rgba(0.85);
+        cr.set_source_rgba(r_, g_, b_, a_);
+        // The button only: a new path, or the whole outline would be filled with it.
+        let outline = cr.copy_path();
+        cr.new_path();
+        cr.rectangle(left, y0, right - left, split - y0);
+        let _ = cr.fill();
+        let _ = cr.restore();
+        if let Ok(path) = outline {
+            cr.new_path();
+            cr.append_path(&path);
+        }
+        let (r_, g_, b_, a_) = rgba(1.0);
+        cr.set_source_rgba(r_, g_, b_, a_);
+        cr.set_line_width(line);
+        let _ = cr.stroke();
+        cr.move_to(x0, split);
+        cr.line_to(x1, split);
+        cr.move_to(w / 2.0, y0);
+        cr.line_to(w / 2.0, split);
+        let _ = cr.stroke();
+    });
+    area
+}
+
+/// One key: its place in the sequence, the mouse with the button to click, and the word.
 fn key(n: usize, click: Click, pressed: bool) -> gtk::Box {
-    let icon = match click {
-        Click::Left => "go-previous-symbolic",
-        Click::Right => "go-next-symbolic",
-    };
     let cell = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
         .css_classes(["passkey-key"])
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
@@ -313,20 +406,16 @@ fn key(n: usize, click: Click, pressed: bool) -> gtk::Box {
     cell.append(
         &gtk::Label::builder()
             .label(n.to_string())
-            .css_classes(["caption", "dim-label"])
+            .css_classes(["passkey-number"])
             .build(),
     );
-    cell.append(
-        &gtk::Image::builder()
-            .icon_name(icon)
-            .pixel_size(KEY_ICON)
-            .build(),
-    );
-    // Caption size: "Nach rechts" must not push the dialog wider than its width.
+    cell.append(&mouse_glyph(click));
     cell.append(
         &gtk::Label::builder()
             .label(click.word())
             .css_classes(["caption"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
             .build(),
     );
     cell
@@ -347,6 +436,7 @@ fn clicks_page(name: &str, clicks: &[Click], marked: usize) -> Built {
         .accessible_role(gtk::AccessibleRole::Group)
         .margin_top(PAGE_SPACING)
         .build();
+    grid.set_widget_name(KEYS_NAME);
     for (i, click) in clicks.iter().enumerate() {
         let (row, col) = (i as u32 / KEYS_PER_ROW, i as u32 % KEYS_PER_ROW);
         grid.attach(
@@ -369,6 +459,39 @@ fn clicks_page(name: &str, clicks: &[Click], marked: usize) -> Built {
         focus: Some(grid.clone().upcast()),
         widget: body.upcast(),
     }
+}
+
+/// Marks the first `marked` keys of a shown passkey page as pressed, and nothing else changes:
+/// the page and its focus stay, so a screen reader does not start over at each key.
+pub fn set_marks(page: &gtk::Widget, marked: usize) {
+    let Some(grid) = find_named(page, KEYS_NAME) else {
+        return;
+    };
+    let mut cell = grid.first_child();
+    let mut i = 0;
+    while let Some(w) = cell {
+        if i < marked {
+            w.add_css_class("pressed");
+        } else {
+            w.remove_css_class("pressed");
+        }
+        i += 1;
+        cell = w.next_sibling();
+    }
+}
+
+fn find_named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    if root.widget_name() == name {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_named(&c, name) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 fn both_buttons() -> gtk::Box {
@@ -420,27 +543,30 @@ fn digits_page(name: &str, digits: &str) -> Built {
     );
     row.update_property(&[gtk::accessible::Property::Label(&said)]);
     body.append(&row);
-    body.append(&text_label(THEN_ENTER.tr()));
+    body.append(
+        &gtk::Label::builder()
+            .label(THEN_ENTER.tr())
+            .css_classes(["heading"])
+            .margin_top(PAGE_SPACING)
+            .build(),
+    );
     Built {
         focus: Some(row.clone().upcast()),
         widget: body.upcast(),
     }
 }
 
-/// The picture of the device Hidra knows, else the icon of its kind.
-fn art(title: &str) -> gtk::Image {
+/// The picture of the device, when Hidra has one.
+fn art(title: &str) -> Option<gtk::Image> {
+    let path = descriptor_for(title).and_then(|d| d.picture.clone())?;
     let art = gtk::Image::builder()
         .pixel_size(ART_SIZE)
-        .icon_name("input-mouse-symbolic")
         .halign(gtk::Align::Center)
         .build();
-    let Some(path) = descriptor_for(title).and_then(|d| d.picture.clone()) else {
-        return art;
-    };
     let fg = art.color();
     if let Some(Ok(texture)) = cached(&path, &fg) {
         art.set_paintable(Some(&texture));
-        return art;
+        return Some(art);
     }
     let later = art.clone();
     glib::spawn_future_local(async move {
@@ -448,7 +574,7 @@ fn art(title: &str) -> gtk::Image {
             later.set_paintable(Some(&texture));
         }
     });
-    art
+    Some(art)
 }
 
 fn finished(done: Option<&DoneInfo>, act: &Act) -> Built {
@@ -456,7 +582,7 @@ fn finished(done: Option<&DoneInfo>, act: &Act) -> Built {
         return spinner_page(tr("Getting ready…"), None);
     };
     let body = column();
-    // The picture of the device with a check on it.
+    // The picture of the device, or a badge with the icon of its kind, with a check on it.
     let check = badge("object-select-symbolic", Tone::Success);
     check.add_css_class("small");
     if let Some(image) = check.first_child().and_downcast::<gtk::Image>() {
@@ -464,9 +590,13 @@ fn finished(done: Option<&DoneInfo>, act: &Act) -> Built {
     }
     check.set_halign(gtk::Align::End);
     check.set_valign(gtk::Align::End);
+    let shown: gtk::Widget = match art(&done.title) {
+        Some(art) => art.upcast(),
+        None => badge(done.icon, Tone::Plain),
+    };
     let picture = gtk::Overlay::builder()
         .halign(gtk::Align::Center)
-        .child(&art(&done.title))
+        .child(&shown)
         .build();
     picture.add_overlay(&check);
     body.append(&picture);
@@ -496,18 +626,31 @@ pub struct Search {
     list: gtk::ListBox,
     /// The heading and the list: only once something is found.
     found: gtk::Box,
+    /// Why the last `Connect` did nothing.
+    note: gtk::Label,
+    /// Taken away once devices are listed: the list needs the room.
+    badge: gtk::Widget,
     rows: RefCell<Vec<(u16, adw::ActionRow)>>,
 }
 
 impl Search {
     pub fn new() -> Search {
         let root = column();
-        root.set_valign(gtk::Align::Fill);
         // The list fills the width; the texts stay centred.
         root.set_halign(gtk::Align::Fill);
-        root.set_margin_top(SEARCH_TOP);
-        root.append(&badge("system-search-symbolic", Tone::Plain));
-        root.append(&title_label(HOW_TO.tr()));
+        let badge = badge("system-search-symbolic", Tone::Plain);
+        root.append(&badge);
+        root.append(&title_label(PAIRING_MODE.tr()));
+        root.append(&text_label(HOW_TO.tr()));
+        for text in [REPLACES, CONNECT_BUTTON] {
+            let small = gtk::Label::builder()
+                .label(no_orphan(text.tr()))
+                .css_classes(["caption", "dim-label"])
+                .wrap(true)
+                .justify(gtk::Justification::Center)
+                .build();
+            root.append(&small);
+        }
         let status = gtk::Box::builder()
             .spacing(10)
             .halign(gtk::Align::Center)
@@ -521,6 +664,13 @@ impl Search {
                 .build(),
         );
         root.append(&status);
+        let note = gtk::Label::builder()
+            .css_classes(["error"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .visible(false)
+            .build();
+        root.append(&note);
         let heading = gtk::Label::builder()
             .label(FOUND.tr())
             .css_classes(["heading"])
@@ -530,6 +680,10 @@ impl Search {
             .selection_mode(gtk::SelectionMode::None)
             .css_classes(["boxed-list"])
             .valign(gtk::Align::Start)
+            .margin_start(2)
+            .margin_end(2)
+            .margin_top(2)
+            .margin_bottom(2)
             .build();
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -551,19 +705,30 @@ impl Search {
             root,
             list,
             found,
+            note,
+            badge,
             rows: RefCell::default(),
         }
     }
 
-    /// Rows come and go in place. The first device that shows up gets the focus: the user may
-    /// be on a keyboard, and the mouse being added cannot click.
     /// A search that starts shows no device of an earlier one.
     pub fn reset(&self) {
         self.rows.take();
         self.list.remove_all();
         self.found.set_visible(false);
+        self.badge.set_visible(true);
+        self.root.set_valign(gtk::Align::Center);
+        self.set_note(None);
     }
 
+    /// A line under the instructions; `None` takes it away.
+    pub fn set_note(&self, text: Option<&str>) {
+        self.note.set_label(text.unwrap_or(""));
+        self.note.set_visible(text.is_some());
+    }
+
+    /// Rows come and go in place. The first device that shows up gets the focus: the user may
+    /// be on a keyboard, and the mouse being added cannot click.
     pub fn update(&self, found: &[FoundRow], act: &Act) -> Option<gtk::Widget> {
         let was_empty = self.rows.borrow().is_empty();
         self.rows.borrow_mut().retain(|(key, row)| {
@@ -597,6 +762,14 @@ impl Search {
             }
         }
         self.found.set_visible(!found.is_empty());
+        self.badge.set_visible(found.is_empty());
+        // Centred while there is nothing to list, so the page has no empty half.
+        let valign = if found.is_empty() {
+            gtk::Align::Center
+        } else {
+            gtk::Align::Fill
+        };
+        self.root.set_valign(valign);
         first.filter(|_| was_empty).map(Cast::upcast)
     }
 }
@@ -618,7 +791,6 @@ fn found_row(f: &FoundRow, act: &Act) -> (adw::ActionRow, gtk::Button) {
     let button = gtk::Button::builder()
         .label(CONNECT.tr())
         .valign(gtk::Align::Center)
-        .css_classes(["suggested-action"])
         .build();
     let label = trf("Connect {name}", &[("name", &f.title)]);
     button.update_property(&[gtk::accessible::Property::Label(&label)]);
@@ -627,4 +799,24 @@ fn found_row(f: &FoundRow, act: &Act) -> (adw::ActionRow, gtk::Button) {
     row.add_suffix(&button);
     row.set_activatable_widget(Some(&button));
     (row, button)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_orphan;
+
+    #[test]
+    fn the_last_two_words_are_kept_together() {
+        assert_eq!(
+            no_orphan("Keep it close to the receiver."),
+            "Keep it close to the\u{a0}receiver."
+        );
+        assert_eq!(
+            no_orphan("Try again"),
+            "Try again",
+            "two words are two words"
+        );
+        assert_eq!(no_orphan("Done"), "Done");
+        assert_eq!(no_orphan(""), "");
+    }
 }

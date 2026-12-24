@@ -4,9 +4,9 @@
 
 use super::Ui;
 use crate::easy_switch::{self, Moving, computer_name};
-use crate::pair_dialog::{Host, PairDialog};
+use crate::pair_dialog::{Host, Listed, PairDialog};
 use crate::receiver_dialog::{
-    Callbacks, ReceiversDialog, device_title, only_connected_mouse, remove_question, unpair_outcome,
+    Callbacks, ReceiversDialog, Removal, device_title, removal_of, remove_question, unpair_outcome,
 };
 use adw::glib;
 use adw::prelude::*;
@@ -101,13 +101,6 @@ impl Ui {
         self.moving.take();
     }
 
-    /// The window is closing: an open session ends on the receiver first.
-    pub(super) fn cancel_dialogs_now(&self) {
-        if let Some(dialog) = &*self.pair_dialog.borrow() {
-            dialog.cancel_now();
-        }
-    }
-
     /// "Add device": the dialog that finds a device and connects it.
     pub(super) fn add_device(self: &Rc<Self>) {
         let Some(client) = self.shared.client.get().cloned() else {
@@ -126,12 +119,22 @@ impl Ui {
                     .upgrade()
                     .is_some_and(|ui| ui.reads.borrow().present())
             }),
-            listed: Box::new(move |id| shared.device(id).map(|d| d.name)),
-            open_device: Box::new(move |id| {
-                if let Some(ui) = open.upgrade() {
-                    ui.open_device(id);
-                }
+            listed: Box::new(move |id| {
+                let d = shared.device(id)?;
+                let receivers = shared.receivers.borrow();
+                let kind = receivers
+                    .iter()
+                    .flatten()
+                    .flat_map(|r| &r.devices)
+                    .find(|p| p.id == id)
+                    .map(|p| p.kind.clone());
+                Some(Listed {
+                    ready: d.online && d.caps.is_some(),
+                    name: d.name,
+                    kind: kind.unwrap_or_default(),
+                })
             }),
+            open_device: Box::new(move |id| open.upgrade().is_some_and(|ui| ui.open_device(id))),
             show_receivers: Box::new(move || {
                 if let Some(ui) = receivers.upgrade() {
                     glib::idle_add_local_once(move || ui.show_receivers());
@@ -197,15 +200,16 @@ impl Ui {
         };
         let title = device_title(&device.name, &device.kind);
         let receivers = self.shared.receivers.borrow().clone().unwrap_or_default();
-        let only = only_connected_mouse(&receivers, &receiver, device.slot);
-        let (heading, body) = remove_question(&title, only);
+        let removal = removal_of(&receivers, &receiver, &device);
+        let (heading, body) = remove_question(&title, removal);
         let ask = confirm(&heading, &body, (REMOVE, tr("Remove")), true);
         let ui = self.clone();
         glib::spawn_future_local(async move {
             if ask.choose_future(Some(dialog.widget())).await != REMOVE {
                 return;
             }
-            ui.unpair(&dialog, &receiver, &device, &title).await;
+            ui.unpair(&dialog, &receiver, &device, &title, removal)
+                .await;
         });
     }
 
@@ -215,6 +219,7 @@ impl Ui {
         receiver: &str,
         d: &PairedView,
         title: &str,
+        removal: Removal,
     ) {
         let Some(client) = self.shared.client.get().cloned() else {
             return;
@@ -232,7 +237,13 @@ impl Ui {
         self.read_receivers().await;
         self.refresh().await;
         dialog.set_busy(false);
-        dialog.toast(&unpair_outcome(&result, title));
+        let text = unpair_outcome(&result, title, removal);
+        // The dialog may have been closed meanwhile: the window says it then.
+        if self.receivers_dialog.borrow().is_some() {
+            dialog.toast(&text);
+        } else {
+            self.toast(&text);
+        }
     }
 
     /// Shows the open device's Easy-Switch page, and ends a switch that the device shows.
@@ -261,8 +272,9 @@ impl Ui {
         let Some(channels) = d.caps.as_ref().and_then(|c| c.channels.as_ref()) else {
             return;
         };
-        let (from, target) = (channels.current, computer_name(channels, channel));
-        let (heading, body) = easy_switch::question(&d.name, &target, from);
+        let (from, target) = (channels.current, computer_name(channels, channel, d.online));
+        let here = easy_switch::seems_here(channels, channel);
+        let (heading, body) = easy_switch::question(&d.name, &target, from, here);
         let ask = confirm(&heading, &body, (SWITCH, tr("Switch")), false);
         let (ui, id) = (self.clone(), d.id);
         glib::spawn_future_local(async move {
