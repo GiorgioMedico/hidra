@@ -64,6 +64,15 @@ impl Side {
         }
     }
 
+    /// Whether to read the list now; a read under way may be older than the news that asks, so
+    /// it is read once more when that one is over.
+    fn list_soon(&mut self) -> bool {
+        if self.refreshing {
+            self.list_again = true;
+        }
+        !self.refreshing
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let retry = self.first_read.map(|(_, due)| due);
         [self.session.deadline(), retry].into_iter().flatten().min()
@@ -549,7 +558,8 @@ impl Worker {
         let list = (self.pair.id.as_ref()).and_then(|rid| state.receivers.list(rid));
         let unlisted = unlisted(list, id);
         drop(state);
-        if unlisted && !self.pair.refreshing {
+        // A read under way may be older than what made this one wanted.
+        if unlisted && self.pair.list_soon() {
             self.ask_for_list();
         }
     }
@@ -559,10 +569,7 @@ impl Worker {
         if !self.pair.bolt {
             return;
         }
-        // A read under way may be older than the notice: once more when it is over.
-        if self.pair.refreshing {
-            self.pair.list_again = true;
-        } else {
+        if self.pair.list_soon() {
             self.ask_for_list();
         }
     }
@@ -607,6 +614,16 @@ mod tests {
         assert_eq!((next.map(|n| n.0), ask), (Some(1), true));
         let (next, ask) = first_read_step((1, now), now, false);
         assert_eq!((next, ask), (None, true));
+    }
+
+    #[test]
+    fn a_read_wanted_while_one_is_under_way_is_made_once_more_after_it() {
+        let mut side = Side::none();
+        assert!(side.list_soon(), "nothing under way: read now");
+        assert!(!side.list_again);
+        side.refreshing = true;
+        assert!(!side.list_soon(), "under way: not now");
+        assert!(side.list_again, "but once more when it is over");
     }
 
     #[test]

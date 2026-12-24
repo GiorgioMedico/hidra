@@ -77,6 +77,9 @@ struct Verify {
     open: Open,
     attempts: u8,
     give_up: Instant,
+    /// The receiver closed with no slot and no error: only then a known slot that linked up
+    /// can be the device.
+    clean: bool,
 }
 
 /// Whether the receiver still has a pairing open.
@@ -285,6 +288,7 @@ impl Session {
             open,
             attempts: 0,
             give_up: now + READ_GIVE_UP,
+            clean: false,
         });
         vec![Command::ReadList]
     }
@@ -294,6 +298,7 @@ impl Session {
         self.verify(found, None, FAIL_FAILED, now, Open::Closed);
         if let Phase::Verifying(v) = &mut self.phase {
             v.wait_until = Some(now + SETTLE);
+            v.clean = true;
         }
     }
 
@@ -594,10 +599,11 @@ impl Session {
             return Vec::new();
         };
         let (slot, reason, cancel) = (v.slot, v.reason, v.open == Open::Maybe);
-        let found_name = v.found.name.clone();
+        let (chosen, clean) = (v.found.clone(), v.clean);
+        let found_name = chosen.name.clone();
         let device = match slot {
             Some(slot) => list.iter().find(|p| p.slot == slot),
-            None => self.new_device(list),
+            None => self.new_device(list, &chosen, clean),
         };
         let Some(device) = device else {
             return self.fail_with_list(reason, cancel, list.len());
@@ -615,17 +621,33 @@ impl Session {
             .collect()
     }
 
-    /// The first device of `list` that the list at the start did not have, or that linked up
-    /// in its slot since the pair was sent (the same one, paired again where it was).
-    fn new_device<'a>(&self, list: &'a [Paired]) -> Option<&'a Paired> {
+    /// The first device of `list` in a slot the list at the start did not have, or had with
+    /// another unit. Failing that, after a clean close, the chosen device paired again where
+    /// it was: its slot linked up since the pair was sent, and kind and name are the chosen's.
+    fn new_device<'a>(
+        &self,
+        list: &'a [Paired],
+        chosen: &Found,
+        clean: bool,
+    ) -> Option<&'a Paired> {
         let before = self.before.as_ref()?;
-        let known = |p: &Paired| {
-            !self.linked.contains(&p.slot)
-                && before
-                    .iter()
-                    .any(|b| b.slot == p.slot && b.unit_id == p.unit_id)
+        let same_slot = |p: &Paired| {
+            before
+                .iter()
+                .any(|b| b.slot == p.slot && b.unit_id == p.unit_id)
         };
-        list.iter().find(|p| !known(p))
+        let changed = list.iter().find(|p| !same_slot(p));
+        changed.or_else(|| {
+            clean
+                .then(|| {
+                    list.iter().find(|p| {
+                        self.linked.contains(&p.slot)
+                            && p.kind == chosen.kind
+                            && p.name == chosen.name
+                    })
+                })
+                .flatten()
+        })
     }
 
     fn fail_with_list(
@@ -1206,6 +1228,52 @@ mod tests {
             s.list(s.epoch(), Ok(&old), at(1_500));
             assert_eq!(s.view(), failed(FAIL_FAILED), "{slot} {online}");
         }
+    }
+
+    /// An old device that wakes up while another is being paired is not the new one: its
+    /// link-up counts only after a clean close, and only for the device that was chosen.
+    #[test]
+    fn an_old_device_that_wakes_up_is_no_success_unless_the_close_was_clean() {
+        let old = [device(1, "AAAA", "Mouse")];
+        let list_of = |s: &mut Session, list: &[Paired], ms| s.list(s.epoch(), Ok(list), at(ms));
+        // (a) the receiver reports a timeout
+        let mut s = connecting(old.to_vec());
+        s.link(1, true);
+        s.notice(closed(None, Some(Failure::Timeout)), at(200));
+        list_of(&mut s, &old, 300);
+        assert_eq!(s.view(), failed(FAIL_TIMEOUT));
+        // (b) our own silence deadline passes
+        let mut s = connecting(old.to_vec());
+        s.link(1, true);
+        assert_eq!(
+            s.tick(at(60_100)),
+            [Command::Cancel { pairing: true }, Command::ReadList]
+        );
+        list_of(&mut s, &old, 60_200);
+        assert_eq!(s.view(), failed(FAIL_TIMEOUT));
+        // (d) the pair write has an unknown outcome: failed, and the pairing is cancelled
+        let mut s = connecting(old.to_vec());
+        s.link(1, true);
+        s.paired(s.epoch(), Outcome::Unknown, at(200));
+        assert_eq!(
+            list_of(&mut s, &old, 300),
+            [Command::Cancel { pairing: true }]
+        );
+        assert_eq!(s.view(), failed(FAIL_FAILED));
+        // (c) a clean close, and the new mouse in slot 2: that one is the device
+        let mut s = connecting(old.to_vec());
+        s.link(1, true);
+        s.notice(closed(None, None), at(200));
+        s.link(2, true);
+        list_of(&mut s, &[old[0].clone(), device(2, "BBBB", "Mouse")], 300);
+        assert!(matches!(s.view(), PairingView::Done { id, .. } if id == "BBBB"));
+        // a clean close, but the old device is another one than the chosen
+        let mut s = connecting(vec![device(1, "AAAA", "Pebble")]);
+        s.link(1, true);
+        s.notice(closed(None, None), at(200));
+        s.tick(at(1_400));
+        list_of(&mut s, &[device(1, "AAAA", "Pebble")], 1_500);
+        assert_eq!(s.view(), failed(FAIL_FAILED));
     }
 
     /// Solaar closes what is still open when the pairing is over (`pair_window._finish`).

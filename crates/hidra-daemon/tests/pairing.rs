@@ -1465,11 +1465,12 @@ fn a_device_the_list_lacks_that_goes_offline_makes_the_list_be_read() {
     rig.wait("receiver listed", |r| !r.receivers().is_empty());
     assert_eq!(rig.rows(ID), []);
     rig.seat(1, MOUSE_UNIT, 2, "MX Master 3S"); // paired meanwhile, nobody told
-    rig.sim.mouse().set_link(false);
-    rig.sim.mouse().receiver.slots[0]
-        .as_mut()
-        .unwrap()
-        .connected = false;
+    {
+        // One lock: a read between the two steps would see the device still connected.
+        let mut mouse = rig.sim.mouse();
+        mouse.receiver.slots[0].as_mut().unwrap().connected = false;
+        mouse.set_link(false);
+    }
     rig.wait("the list was read", |r| r.rows(ID) == [(1, false)]);
     rig.unplug();
 }

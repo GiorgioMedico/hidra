@@ -222,11 +222,16 @@ impl Page {
     }
 }
 
-/// A failure before any device was chosen is the search's, not a device's.
+/// A failure of a search that never got going (nothing started or listed yet) is the search's;
+/// once a device was listed, or the failure was already shown as the search's, it stays so.
 pub fn refine(before: Option<&Page>, page: Page) -> Page {
-    let searching = matches!(before, None | Some(Page::Starting | Page::Searching(_)));
+    let never_started = match before {
+        None | Some(Page::Starting | Page::Failed(Reason::NoSearch)) => true,
+        Some(Page::Searching(rows)) => rows.is_empty(),
+        Some(_) => false,
+    };
     match page {
-        Page::Failed(Reason::Failed) if searching => Page::Failed(Reason::NoSearch),
+        Page::Failed(Reason::Failed) if never_started => Page::Failed(Reason::NoSearch),
         other => other,
     }
 }
@@ -1007,6 +1012,18 @@ mod tests {
         ] {
             assert_eq!(refine(Some(before), failed.clone()), failed);
         }
+        // Read again, it is the same failure; a search that got going, or a pair that was
+        // refused after a device was listed, is a device's failure.
+        let no_search = Page::Failed(Reason::NoSearch);
+        assert_eq!(refine(Some(&no_search), failed.clone()), no_search);
+        let listed = Page::Searching(vec![FoundRow {
+            key: 1,
+            title: "M".into(),
+            subtitle: String::new(),
+            icon: "",
+            kind: "mouse".into(),
+        }]);
+        assert_eq!(refine(Some(&listed), failed.clone()), failed);
         // Other reasons and other pages are as they were.
         let timeout = Page::Failed(Reason::Timeout);
         assert_eq!(refine(Some(&searching), timeout.clone()), timeout);
