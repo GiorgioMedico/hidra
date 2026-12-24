@@ -137,6 +137,11 @@ struct Mouse {
     answers_unlisted: bool,
     /// Requests to the device in slot 2, which is always away.
     away_asked: usize,
+    /// The slot of the receiver the mouse is connected through now.
+    slot: u8,
+    /// When the mouse is sent away by a channel switch, it comes back through this slot of the
+    /// same receiver.
+    returns_at: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -205,18 +210,75 @@ impl Mouse {
         }
     }
 
-    /// What the simulated mouse (or receiver) says to `request`; empty for no answer.
+    /// What the simulated mouse (or receiver) says to `request`; empty for no answer. The mouse
+    /// answers at the slot it is connected through, as it would at slot 1.
     fn answer(&mut self, request: &[u8]) -> Vec<u8> {
+        let at = request[1];
+        if at == RECEIVER || self.slot == 1 {
+            return self.answer_at_one(request);
+        }
+        if at == self.slot {
+            let mut moved = request.to_vec();
+            moved[1] = 1;
+            let mut reply = self.answer_at_one(&moved);
+            if let Some(index) = reply.get_mut(1) {
+                *index = self.slot;
+            }
+            return reply;
+        }
+        if at == 1 {
+            // The mouse is not here now: away.
+            return vec![0x10, 1, 0x8F, request[2], request[3], 0x04, 0];
+        }
+        self.answer_at_one(request)
+    }
+
+    /// The mouse changes channel to `slot` of the same receiver: its link goes down where it was
+    /// and comes up where it is now, in the order asked.
+    fn move_to(&mut self, slot: u8, down_first: bool) {
+        let old = self.slot;
+        if down_first {
+            self.link_down_at(old);
+            self.arrive_at(slot);
+        } else {
+            self.arrive_at(slot);
+            self.link_down_at(old);
+        }
+    }
+
+    fn link_down_at(&self, slot: u8) {
+        self.send(vec![0x10, slot, 0x41, 0x10, 0x40, 0, 0]);
+    }
+
+    /// The mouse is connected through `slot` now, and says so.
+    fn arrive_at(&mut self, slot: u8) {
+        let old = usize::from(self.slot) - 1;
+        let unit = self.receiver.slots[old].clone();
+        self.diverted.clear();
+        self.thumb = false;
+        let mark = |connected| {
+            move |p: SimPaired| SimPaired { connected, ..p }
+        };
+        self.receiver.slots[old] = unit.clone().map(mark(false));
+        self.receiver.slots[usize::from(slot) - 1] = unit.map(mark(true));
+        self.slot = slot;
+        self.send(vec![0x10, slot, 0x41, 0x10, 0, 0, 0]);
+    }
+
+    fn answer_at_one(&mut self, request: &[u8]) -> Vec<u8> {
         let what = [request[2], request[3]];
         if request[1] == RECEIVER {
-            return self.receiver.answer(request, self.up);
+            return self.receiver.answer(request, self.up, self.slot);
         }
         self.away_asked += usize::from(request[1] == 2);
         if (2..=6).contains(&request[1]) && !self.known.contains_key(request) {
             // Another device of the receiver: away.
             return vec![0x10, request[1], 0x8F, what[0], what[1], 0x04, 0];
         }
-        if request[1] == 1 && self.receiver.slots[0].is_none() && !self.answers_unlisted {
+        if request[1] == 1
+            && self.receiver.slots[usize::from(self.slot) - 1].is_none()
+            && !self.answers_unlisted
+        {
             // HID++ 1.0 error: resource error, as for an empty slot.
             return vec![0x10, 1, 0x8F, what[0], what[1], 0x09, 0];
         }
@@ -227,6 +289,9 @@ impl Mouse {
         if request[1] == 1 && what == SWITCH_HOST {
             // The mouse leaves for another computer and never answers.
             self.switched.push(request[4]);
+            if let Some(slot) = self.returns_at.take() {
+                self.move_to(slot, true);
+            }
             return Vec::new();
         }
         if request[1] == 1 && self.silent_hosts && request[2] == 0x0B {
@@ -289,7 +354,7 @@ impl Mouse {
 
     /// The diverted controls that are down: what the mouse reports.
     fn report_buttons(&self) {
-        let mut frame = vec![0x11, 1, 0x09, 0];
+        let mut frame = vec![0x11, self.slot, 0x09, 0];
         let held = self.pressed.intersection(&self.diverted).take(4);
         frame.extend(held.flat_map(|cid| cid.to_be_bytes()));
         self.send(long(&frame));
@@ -302,7 +367,7 @@ impl Mouse {
             self.diverted.clear();
             self.thumb = false;
         }
-        self.send(vec![0x10, 1, 0x41, 0x10, if up { 0 } else { 0x40 }, 0, 0]);
+        self.send(vec![0x10, self.slot, 0x41, 0x10, if up { 0 } else { 0x40 }, 0, 0]);
     }
 
     fn press(&mut self, cid: u16, down: bool) {
@@ -463,6 +528,8 @@ fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
         latency: Duration::ZERO,
         answers_unlisted: false,
         away_asked: 0,
+        slot: 1,
+        returns_at: None,
     })))
 }
 
@@ -662,7 +729,7 @@ impl Default for SimReceiver {
 }
 
 impl SimReceiver {
-    fn answer(&mut self, request: &[u8], mouse_up: bool) -> Vec<u8> {
+    fn answer(&mut self, request: &[u8], mouse_up: bool, mouse_slot: u8) -> Vec<u8> {
         self.req_times.push(Instant::now());
         if self.silent {
             return Vec::new();
@@ -679,7 +746,7 @@ impl SimReceiver {
                 echo
             }
             (0x83, 0xFB) => long(&[&[0x11, 0xFF, 0x83, 0xFB][..], &self.id].concat()),
-            (0x83, 0xB5) => self.info(request[4], mouse_up),
+            (0x83, 0xB5) => self.info(request[4], mouse_up, mouse_slot),
             (0x80, 0xC0) => {
                 self.discovery_writes.push([request[4], request[5]]);
                 self.discovery_open = request[5] == 1;
@@ -691,13 +758,13 @@ impl SimReceiver {
         }
     }
 
-    fn info(&self, selector: u8, mouse_up: bool) -> Vec<u8> {
+    fn info(&self, selector: u8, mouse_up: bool, mouse_slot: u8) -> Vec<u8> {
         let empty = vec![0x10, 0xFF, 0x8F, 0x83, 0xB5, 0x08, 0];
         let slot = usize::from(selector & 0x0F);
         let Some(Some(p)) = slot.checked_sub(1).and_then(|i| self.slots.get(i)) else {
             return empty;
         };
-        let connected = p.connected || (slot == 1 && mouse_up);
+        let connected = p.connected || (slot == usize::from(mouse_slot) && mouse_up);
         let mut frame = vec![0x11, 0xFF, 0x83, 0xB5, selector];
         if selector & 0xF0 == 0x50 {
             let flags = p.kind | if connected { 0 } else { 0x40 };

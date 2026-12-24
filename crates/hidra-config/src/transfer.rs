@@ -45,6 +45,8 @@ pub fn parse_import(text: &str) -> Result<Config, ImportError> {
         device.gesture_threshold = device
             .gesture_threshold
             .filter(|t| GESTURE_THRESHOLD_RANGE.contains(t));
+        // Local news, never the file's.
+        device.removed = false;
         // Left out, not refused, like the distance: `load` takes them, an export must import.
         device
             .apps
@@ -59,7 +61,11 @@ pub fn parse_import(text: &str) -> Result<Config, ImportError> {
 
 /// The config as the text of a settings file.
 pub fn export_text(cfg: &Config) -> Result<String, toml::ser::Error> {
-    toml::to_string(cfg)
+    let mut cfg = cfg.clone();
+    for device in cfg.devices.values_mut() {
+        device.removed = false;
+    }
+    toml::to_string(&cfg)
 }
 
 impl Config {
@@ -76,12 +82,16 @@ impl Config {
         for (file_id, theirs) in &file.devices {
             let id = self.local_id(file, file_id, theirs);
             let mut device = match self.devices.get(&id) {
-                None => theirs.clone(),
+                None => DeviceConfig {
+                    removed: false,
+                    ..theirs.clone()
+                },
                 Some(mine) if replace => DeviceConfig {
                     name: mine.name.clone(),
                     default: theirs.default.clone(),
                     gesture_threshold: theirs.gesture_threshold,
                     apps: theirs.apps.clone(),
+                    removed: mine.removed,
                 },
                 Some(mine) => DeviceConfig {
                     name: mine.name.clone(),
@@ -94,6 +104,7 @@ impl Config {
                         .chain(&theirs.apps)
                         .map(|(id, app)| (id.clone(), app.clone()))
                         .collect(),
+                    removed: mine.removed,
                 },
             };
             device.default.buttons.retain(|key, _| {
@@ -231,6 +242,7 @@ mod tests {
             default: settings,
             gesture_threshold: None,
             apps: Default::default(),
+            removed: false,
         }
     }
 
@@ -727,5 +739,35 @@ not toml ["
         let file = parse_import(&text).unwrap();
         let (out, _) = Config::default().imported(&file, true);
         assert_eq!(out, local);
+    }
+
+    /// `removed` is this machine's news: not written when false (a config without it is
+    /// written as it was), never exported, never imported, and an import keeps a device's own.
+    #[test]
+    fn removed_is_written_only_when_set_and_is_not_transferred() {
+        let mut gone = device("MX", dpi(800));
+        let plain = toml::to_string(&config(&[("A", gone.clone())])).unwrap();
+        assert!(!plain.contains("removed"), "{plain}");
+        gone.removed = true;
+        let local = config(&[("A", gone.clone())]);
+        assert!(toml::to_string(&local).unwrap().contains("removed = true"));
+        assert_eq!(
+            toml::from_str::<Config>(&toml::to_string(&local).unwrap()).unwrap(),
+            local
+        );
+        // Not exported.
+        let text = export_text(&local).unwrap();
+        assert!(!text.contains("removed"), "{text}");
+        // A file that has it does not set it, for a new device or one that is kept.
+        let file = toml::to_string(&local).unwrap();
+        let parsed = parse_import(&file).unwrap();
+        assert!(!parsed.devices["A"].removed);
+        let (out, _) = Config::default().imported(&parsed, true);
+        assert!(!out.devices["A"].removed);
+        // Nor does it clear it.
+        for replace in [true, false] {
+            let (out, _) = local.imported(&config(&[("A", device("MX", dpi(1600)))]), replace);
+            assert!(out.devices["A"].removed, "replace {replace}");
+        }
     }
 }

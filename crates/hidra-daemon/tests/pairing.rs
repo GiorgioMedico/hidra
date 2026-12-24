@@ -163,7 +163,11 @@ impl Rig {
 
     /// A rig whose mouse is set up and whose receiver is listed.
     fn ready(test: &str) -> Rig {
-        let rig = start(test, usize::MAX, |_, _| {});
+        Rig::ready_with(test, |_| {})
+    }
+
+    fn ready_with(test: &str, tweak: impl FnOnce(&mut Mouse)) -> Rig {
+        let rig = start_with(test, usize::MAX, |_, _| {}, tweak);
         rig.wait("first setup", |r| r.online() && r.as_configured());
         rig.wait("receiver listed", |r| !r.receivers().is_empty());
         rig.wait("channels read", |r| {
@@ -509,6 +513,9 @@ fn unpairing_the_mouse_in_use() {
     assert!(rig.keys.down().is_empty(), "keys left down");
     let view = rig.view(ID);
     assert_eq!((view.online, view.paired), (false, Some(false)));
+    // Removed in Hidra: that is what the config keeps, for after a restart.
+    let saved = std::fs::read_to_string(&rig.state.lock().unwrap().config_path).unwrap();
+    assert!(saved.contains("removed = true"), "{saved}");
     let made = rig.requests();
     thread::sleep(PAST_RETRIES);
     assert_eq!(rig.requests(), made, "something was tried again");
@@ -1212,5 +1219,229 @@ fn a_connected_device_nobody_set_up_is_tried_and_then_left_alone() {
     let asked = rig.sim.mouse().away_asked - asked_before;
     assert!((1..40).contains(&asked), "{asked} requests to the device");
     assert!(rig.online(), "the mouse was left alone");
+    rig.unplug();
+}
+
+const MOUSE_UNIT: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+
+/// The mouse is paired on two of its channels: slots 1 (connected) and 2 hold the same unit id.
+fn two_slots(m: &mut Mouse) {
+    m.receiver.slots[1] = paired(MOUSE_UNIT, 2, "MX Master 3S", false);
+}
+
+impl Rig {
+    /// The rows of `ListReceivers` that hold `id`: (slot, online).
+    fn rows(&self, id: &str) -> Vec<(u8, bool)> {
+        let devices = self.receivers().remove(0).devices;
+        devices
+            .iter()
+            .filter(|d| d.id == id)
+            .map(|d| (d.slot, d.online))
+            .collect()
+    }
+
+    /// The mouse, set up and configured through its current slot.
+    fn settled_through(&self, slot: u8) {
+        self.wait("set up", |r| r.online() && r.as_configured());
+        assert_eq!(self.sim.mouse().slot, slot);
+    }
+}
+
+/// The mouse changes channel to slot 2 of the same receiver: it ends online, configured, with
+/// its buttons working from slot 2. `late` is how long the link-down notice of slot 1 comes
+/// after the link-up of slot 2, if after.
+fn changes_channel(test: &str, down_first: bool, late: Option<Duration>) {
+    let rig = Rig::ready_with(test, two_slots);
+    assert_eq!(rig.rows(ID), [(1, true), (2, false)]);
+    match late {
+        None => rig.sim.mouse().move_to(2, down_first),
+        Some(after) => {
+            rig.sim.mouse().arrive_at(2);
+            rig.settled_through(2);
+            thread::sleep(after);
+            rig.sim.mouse().link_down_at(1);
+        }
+    }
+    rig.settled_through(2);
+    thread::sleep(Duration::from_millis(400)); // a late link-down of slot 1 comes in this time
+    assert!(rig.online(), "taken offline by the slot it left");
+    assert!(rig.as_configured());
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("pressed", |r| !r.keys.down().is_empty());
+    rig.sim.mouse().press(0x53, false);
+    rig.wait("released", |r| r.keys.down().is_empty());
+    assert_eq!(rig.rows(ID), [(1, false), (2, true)]);
+    rig.unplug();
+}
+
+#[test]
+fn a_mouse_that_changes_channel_is_online_when_its_old_link_goes_down_first() {
+    changes_channel("channel_down_first", true, None);
+}
+
+#[test]
+fn a_mouse_that_changes_channel_is_online_when_its_new_link_comes_up_first() {
+    changes_channel("channel_up_first", false, None);
+}
+
+/// The notice of the old slot comes when the setup through the new one is over.
+#[test]
+fn the_link_down_of_the_old_slot_after_the_new_one_is_set_up_changes_nothing() {
+    changes_channel("channel_late_down", false, Some(Duration::from_millis(300)));
+}
+
+/// The slot the mouse is not in can be unpaired: the mouse stays online, its keys as they are.
+#[test]
+fn unpairing_the_slot_not_in_use_leaves_the_device_alone() {
+    let rig = Rig::ready_with("unpair_unused", two_slots);
+    // It was through slot 2 once: its worker knows that slot.
+    rig.sim.mouse().move_to(2, true);
+    rig.settled_through(2);
+    rig.sim.mouse().move_to(1, true);
+    rig.settled_through(1);
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("held", |r| !r.keys.down().is_empty());
+    assert_eq!(unpair(&rig, 2, ID), Ok(()));
+    rig.wait("list read", |r| r.rows(ID) == [(1, true)]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(rig.online(), "taken offline by the slot that was removed");
+    assert_eq!(rig.view(ID).paired, Some(true));
+    assert!(!rig.keys.down().is_empty(), "its keys were released");
+    rig.unplug();
+}
+
+/// The slot in use can be unpaired too: the mouse goes offline, and is still paired by the
+/// other slot.
+#[test]
+fn unpairing_the_slot_in_use_takes_the_device_offline() {
+    let rig = Rig::ready_with("unpair_used", two_slots);
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("held", |r| !r.keys.down().is_empty());
+    assert_eq!(unpair(&rig, 1, ID), Ok(()));
+    rig.wait("offline", |r| !r.online());
+    assert!(rig.keys.down().is_empty(), "keys left down");
+    assert_eq!(rig.view(ID).paired, Some(true));
+    assert!(!rig.state.lock().unwrap().config.devices[ID].removed);
+    assert_eq!(rig.rows(ID), [(2, false)]);
+    rig.unplug();
+}
+
+/// `Unpair(receiver, slot, id)` removes that slot and no other.
+#[test]
+fn unpairing_one_of_two_slots_with_the_same_id_removes_only_that_one() {
+    let rig = Rig::ready_with("unpair_one_of_two", two_slots);
+    let before = rig.sim.mouse().receiver.writes.len();
+    assert_eq!(unpair(&rig, 2, ID), Ok(()));
+    let writes = rig.sim.mouse().receiver.writes.clone();
+    assert_eq!(writes.len(), before + 1, "one write");
+    assert_eq!(&writes[before][2..7], &[0x82, 0xC1, 3, 2, 0]);
+    {
+        let rx = &rig.sim.mouse().receiver;
+        assert!(rx.slots[0].is_some() && rx.slots[1].is_none());
+    }
+    rig.wait("list read", |r| r.rows(ID) == [(1, true)]);
+    rig.unplug();
+}
+
+/// A device paired again in another slot: done on that slot, with its unit id.
+#[test]
+fn pairing_a_device_that_is_already_in_a_slot_is_done_on_the_new_slot() {
+    let rig = Rig::ready("pair_again");
+    let keys = searching(&rig);
+    rig.api.choose_device(keys[0]).unwrap();
+    rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
+    rig.seat(2, MOUSE_UNIT, 2, "MX Master 3S");
+    rig.sim.mouse().receiver.slots[1]
+        .as_mut()
+        .unwrap()
+        .connected = false;
+    rig.raise(pairing_closed(Some(2), 0));
+    rig.wait_pairing(
+        "done",
+        |v| matches!(v, PairingView::Done { id, .. } if id == ID),
+    );
+    assert_eq!(rig.rows(ID), [(1, true), (2, false)]);
+    rig.unplug();
+}
+
+/// A mouse on two channels, and nothing happening: no setup beyond the one, nothing repeated.
+#[test]
+fn an_id_in_two_slots_causes_no_extra_setup_and_no_loop() {
+    let rig = Rig::ready_with("two_slots_quiet", two_slots);
+    let pings = rig.sim.mouse().pings;
+    rig.sim.mouse().move_to(2, true);
+    rig.settled_through(2);
+    thread::sleep(Duration::from_millis(1500));
+    let made = rig.requests();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(rig.requests(), made, "still busy");
+    let setups = rig.sim.mouse().pings - pings;
+    assert!(setups <= 2, "{setups} pings: more than one setup");
+    assert_eq!(rig.view(ID).paired, Some(true));
+    rig.unplug();
+}
+
+/// `SwitchChannel` to a channel on this same receiver: the mouse comes back through the other
+/// slot and is set up.
+#[test]
+fn a_switch_to_a_channel_on_the_same_receiver_brings_the_mouse_back_on_the_other_slot() {
+    let rig = Rig::ready_with("switch_same_receiver", two_slots);
+    rig.sim.mouse().returns_at = Some(2);
+    assert_eq!(rig.api.switch_channel(ID, 2), Ok(()));
+    rig.settled_through(2);
+    thread::sleep(Duration::from_millis(300));
+    assert!(rig.online());
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("pressed", |r| !r.keys.down().is_empty());
+    rig.sim.mouse().press(0x53, false);
+    rig.wait("released", |r| r.keys.down().is_empty());
+    assert_eq!(rig.rows(ID), [(1, false), (2, true)]);
+    rig.unplug();
+}
+
+/// A device the list does not have that goes offline is a reason to read the list, once.
+#[test]
+fn a_device_the_list_lacks_that_goes_offline_makes_the_list_be_read() {
+    let rig = Rig::ready_with("offline_unlisted", |m| {
+        m.receiver.slots[0] = None;
+        m.answers_unlisted = true;
+    });
+    rig.wait("set up", |r| r.online() && r.as_configured());
+    rig.wait("receiver listed", |r| !r.receivers().is_empty());
+    assert_eq!(rig.rows(ID), []);
+    rig.seat(1, MOUSE_UNIT, 2, "MX Master 3S"); // paired meanwhile, nobody told
+    rig.sim.mouse().set_link(false);
+    rig.sim.mouse().receiver.slots[0]
+        .as_mut()
+        .unwrap()
+        .connected = false;
+    rig.wait("the list was read", |r| r.rows(ID) == [(1, false)]);
+    rig.unplug();
+}
+
+/// The receiver's news that a device was unpaired (by another program) lets it go like a
+/// link-down does.
+#[test]
+fn the_news_that_a_device_was_unpaired_takes_it_offline() {
+    let rig = Rig::ready("unpaired_notice");
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("held", |r| !r.keys.down().is_empty());
+    rig.raise(vec![0x10, 1, 0x40, 0x02, 0, 0, 0]);
+    rig.wait("offline", |r| !r.online());
+    assert!(rig.keys.down().is_empty(), "keys left down");
+    rig.unplug();
+}
+
+/// A device that leaves the list without Hidra (another program unpaired it) is not said to
+/// be removed: the home page keeps it.
+#[test]
+fn a_device_unpaired_by_another_program_is_not_removed() {
+    let rig = Rig::ready("unpaired_elsewhere");
+    rig.sim.mouse().receiver.slots[0] = None;
+    rig.raise(vec![0x10, 1, 0x40, 0x02, 0, 0, 0]);
+    rig.wait("offline", |r| !r.online());
+    thread::sleep(Duration::from_millis(300));
+    assert_ne!(rig.view(ID).paired, Some(false));
+    assert!(!rig.state.lock().unwrap().config.devices[ID].removed);
     rig.unplug();
 }

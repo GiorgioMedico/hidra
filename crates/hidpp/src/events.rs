@@ -11,6 +11,11 @@ use crate::features::{REPROG_CONTROLS_V4, THUMB_WHEEL, UNIFIED_BATTERY, WIRELESS
 
 /// HID++ 1.0 sub id of a device connection notification.
 const SUB_ID_CONNECTION: u8 = 0x41;
+/// HID++ 1.0 sub id of the news that a device was unpaired, with this address.
+const SUB_ID_UNPAIRED: u8 = 0x40;
+const ADDRESS_UNPAIRED: u8 = 0x02;
+/// Device index of the receiver itself.
+const RECEIVER_INDEX: u8 = 0xFF;
 /// Connection flags bit 6: the link is down.
 const LINK_DOWN: u8 = 0x40;
 /// Low nibble of the address: a non-zero sw_id means the report answers another program.
@@ -84,6 +89,12 @@ pub fn decode(r: &Report, features_of: impl Fn(u8) -> Option<FeatureMap>) -> Opt
         return Some(Event::Link {
             index,
             online: r.params[0] & LINK_DOWN == 0,
+        });
+    }
+    if r.sub_id == SUB_ID_UNPAIRED && r.address == ADDRESS_UNPAIRED && index != RECEIVER_INDEX {
+        return Some(Event::Link {
+            index,
+            online: false,
         });
     }
     if r.address & SW_ID_MASK != 0 {
@@ -169,6 +180,21 @@ mod tests {
                 online: false
             })
         );
+    }
+
+    /// Solaar: a 0x40 notice with address 2 says the device was unpaired.
+    #[test]
+    fn a_device_unpaired_notice_is_a_link_down() {
+        assert_eq!(
+            decode(&rep("10 02 40 02 00 00 00"), map),
+            Some(Event::Link {
+                index: 2,
+                online: false
+            })
+        );
+        // Other addresses of 0x40, and the receiver's own index, are no such news.
+        assert_eq!(decode(&rep("10 02 40 01 00 00 00"), map), None);
+        assert_eq!(decode(&rep("10 FF 40 02 00 00 00"), map), None);
     }
 
     #[test]

@@ -275,7 +275,7 @@ impl Setup {
         let skipped = clean.skipped.into_iter();
         let skipped = skipped.filter(|m| m.starts_with(profiles::APP_ERROR_PREFIX));
         let mut state = lock(&self.state);
-        state.set_app_errors(&id, skipped.collect());
+        state.set_app_errors(&id, self.index, skipped.collect());
         // Another application came in front while this switch wrote: it is asked for again.
         if saved(&state, &id) != (wanted.settings, wanted.threshold) {
             let _ = self.tx.send(WorkerMsg::Switch { index: self.index });

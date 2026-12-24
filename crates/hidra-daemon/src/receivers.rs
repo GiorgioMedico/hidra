@@ -6,7 +6,7 @@ use crate::worker::WorkerMsg;
 use hidpp::pairing::Paired;
 use hidpp::receiver::MAX_SLOTS;
 use hidra_config::{ERR_BUSY, ERR_FULL, PairedView, PairingView, ReceiverView};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 
 struct Receiver {
@@ -36,8 +36,6 @@ impl Reserve {
 #[derive(Default)]
 pub struct Receivers {
     by_id: BTreeMap<String, Receiver>,
-    /// Ids of devices that were set up through a worker that is not a Bolt receiver's.
-    direct: BTreeSet<String>,
     pairing: Option<PairingView>,
     /// The receiver that has the session.
     owner: Option<String>,
@@ -103,22 +101,9 @@ impl Receivers {
         self.by_id.iter().map(view).collect()
     }
 
-    /// `Some(true)`: a receiver lists the device. `Some(false)`: one list was read and none
-    /// has it. `None`: not known.
-    pub fn paired(&self, id: &str) -> Option<bool> {
-        let listed = self
-            .by_id
-            .values()
-            .any(|r| r.list.iter().any(|p| p.unit_id == id));
-        // A receiver that lists it wins over "came through no receiver" (it was paired since).
-        if listed {
-            return Some(true);
-        }
-        (!self.direct.contains(id) && !self.by_id.is_empty()).then_some(false)
-    }
-
-    pub fn note_direct(&mut self, id: &str) {
-        self.direct.insert(id.to_string());
+    /// Whether a list has the device: it can fill several slots, and one is enough.
+    pub fn listed(&self, id: &str) -> bool {
+        (self.by_id.values()).any(|r| r.list.iter().any(|p| p.unit_id == id))
     }
 
     pub fn pairing(&self) -> PairingView {
@@ -212,20 +197,41 @@ mod tests {
     }
 
     #[test]
-    fn a_device_is_paired_when_some_list_has_it() {
+    fn a_device_is_listed_when_some_list_has_it_in_any_slot() {
         let mut r = with(2);
-        assert_eq!(r.paired("A0000001"), Some(true));
-        assert_eq!(r.paired("B0000009"), Some(false));
-        r.note_direct("B0000009");
-        assert_eq!(r.paired("B0000009"), None);
-        assert_eq!(Receivers::default().paired("A0000001"), None);
+        assert!(r.listed("A0000001") && !r.listed("B0000009"));
+        let (tx, _rx) = mpsc::channel();
+        let mut twice = list(1);
+        twice.push(Paired {
+            slot: 2,
+            ..twice[0].clone()
+        });
+        r.set_list("other", twice, &tx);
+        assert!(r.listed("A0000001"));
+        r.remove("r");
+        assert!(r.listed("A0000001"));
+        r.remove("other");
+        assert!(!r.listed("A0000001"));
     }
 
+    /// One unit id can fill several slots (a device on two channels): a row for each.
     #[test]
-    fn a_device_one_list_has_is_paired_whatever_else_is_known() {
-        let mut r = with(2);
-        r.note_direct("A0000001");
-        assert_eq!(r.paired("A0000001"), Some(true));
+    fn a_device_in_two_slots_has_two_rows() {
+        let mut r = Receivers::default();
+        let (tx, _rx) = mpsc::channel();
+        let mut slots = list(2);
+        slots[1].unit_id = slots[0].unit_id.clone();
+        slots[0].online = true;
+        r.set_list("r", slots, &tx);
+        let rows: Vec<_> = r.views()[0]
+            .devices
+            .iter()
+            .map(|d| (d.slot, d.id.clone(), d.online))
+            .collect();
+        assert_eq!(
+            rows,
+            [(1, "A0000001".into(), true), (2, "A0000001".into(), false)]
+        );
     }
 
     #[test]

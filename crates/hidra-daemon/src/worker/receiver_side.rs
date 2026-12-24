@@ -206,26 +206,30 @@ impl Worker {
         if self.pair.resetup.insert(index, true) != Some(true) {
             eprintln!("hidrad: the receiver and the device in slot {index} disagree on its id");
         }
-        let id = self.known.get(&index).map(|k| k.id.clone());
-        if let Some(id) = id {
-            lock(&self.state).note_direct(&id);
-        }
     }
 
     /// A device left this slot: its keys go up, nothing is retried or queued for it, it is
-    /// offline, and a setup under way ends without recording it.
+    /// offline (if this slot is how it was online), and a setup under way ends without
+    /// recording it.
     pub(super) fn drop_slot(&mut self, index: u8) {
-        self.release_held(index);
-        self.retries.remove(&index);
-        self.switches.forget(index);
-        self.queue.retain(|(i, ..)| *i != index);
         if let Some(r) = self.running.as_mut().filter(|r| r.index == index) {
             r.gone = true;
             r.waiting.clear();
         }
-        if let Some(k) = self.known.remove(&index) {
-            lock(&self.state).set_offline(&k.id);
+        let id = self.known.get(&index).map(|k| k.id.clone());
+        self.forget_index(index);
+        if let Some(id) = id {
+            lock(&self.state).set_offline(&id, index);
         }
+    }
+
+    /// Everything the worker holds for a slot, except what a setup under way owns.
+    pub(super) fn forget_index(&mut self, index: u8) {
+        self.release_held(index);
+        self.retries.remove(&index);
+        self.switches.forget(index);
+        self.queue.retain(|(i, ..)| *i != index);
+        self.known.remove(&index);
     }
 
     pub(super) fn receiver_done(&mut self, done: Done) {
@@ -242,12 +246,15 @@ impl Worker {
             What::Paired(outcome) => self.pair.session.paired(epoch, outcome, now),
             What::Unpaired {
                 slot,
+                unit_id,
                 written,
                 list,
                 reply,
                 answer,
             } => {
-                self.unpaired(slot, written, list);
+                // A refusal says the caller's list was old: nothing of ours was removed.
+                let ours = !matches!(answer, Err(Refused::Invalid(_)));
+                self.unpaired(slot, written, list, ours.then_some(unit_id.as_str()));
                 // After the state has it: the caller may ask for the list at once.
                 // Fails only for a caller that gave up.
                 let _ = reply.send(answer);
@@ -269,7 +276,13 @@ impl Worker {
 
     /// After an unpair. A list that could not be read leaves the old one, except that a write
     /// the receiver answered took the device out of its slot.
-    fn unpaired(&mut self, slot: u8, written: bool, list: Result<Vec<Paired>, ()>) {
+    fn unpaired(
+        &mut self,
+        slot: u8,
+        written: bool,
+        list: Result<Vec<Paired>, ()>,
+        removed: Option<&str>,
+    ) {
         let list = match (list, &self.pair.id) {
             (Err(()), Some(id)) if written => {
                 let old = lock(&self.state).receivers.list(id).map(<[Paired]>::to_vec);
@@ -285,7 +298,11 @@ impl Worker {
         {
             self.drop_slot(slot);
         }
+        let sure = list.is_ok();
         self.refreshed(None, list);
+        if let Some(unit_id) = removed {
+            lock(&self.state).unpaired_here(unit_id, sure);
+        }
     }
 
     fn run_commands(&mut self, commands: Vec<Command>) {
@@ -492,16 +509,21 @@ impl Worker {
     /// After a setup that ended well: a device that came through no receiver is no receiver's,
     /// and one the list does not have means the list is out of date.
     pub(super) fn note_device(&mut self, id: &str) {
-        if !self.pair.bolt {
-            lock(&self.state).note_direct(id);
-            return;
+        if self.pair.bolt {
+            self.read_if_unlisted(id);
         }
+    }
+
+    /// A device went offline: if the list does not have it, it may be out of date.
+    pub(super) fn note_offline(&mut self, id: &str) {
+        if self.pair.bolt {
+            self.read_if_unlisted(id);
+        }
+    }
+
+    fn read_if_unlisted(&mut self, id: &str) {
         let state = lock(&self.state);
-        let list = self
-            .pair
-            .id
-            .as_ref()
-            .and_then(|rid| state.receivers.list(rid));
+        let list = (self.pair.id.as_ref()).and_then(|rid| state.receivers.list(rid));
         let unlisted = unlisted(list, id);
         drop(state);
         if unlisted && !self.pair.refreshing {

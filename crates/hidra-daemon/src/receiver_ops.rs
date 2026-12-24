@@ -90,6 +90,7 @@ pub enum What {
     /// worker answers `reply` with `answer` once it has the list.
     Unpaired {
         slot: u8,
+        unit_id: String,
         written: bool,
         list: Result<Vec<Paired>, ()>,
         reply: Reply,
@@ -384,6 +385,7 @@ fn unpair(
 ) -> What {
     let over = |reply: Reply, answer: Refused| What::Unpaired {
         slot,
+        unit_id: unit_id.to_string(),
         written: false,
         list: Err(()),
         reply,
@@ -416,6 +418,7 @@ fn unpair(
     };
     What::Unpaired {
         slot,
+        unit_id: unit_id.to_string(),
         written: r.is_ok(),
         list: list.map_err(|e| eprintln!("hidrad: cannot read the receiver's list: {e}")),
         reply,

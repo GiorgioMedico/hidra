@@ -56,6 +56,10 @@ pub struct DeviceConfig {
     /// or `wm-class:<WM_CLASS>`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, AppProfile>,
+    /// The user removed the device in Hidra (an unpair): it is hidden until it is in a list or
+    /// online again. Not part of an export, and not changed by an import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
 }
 
 /// The settings of one application: only what differs from the device's `default`.

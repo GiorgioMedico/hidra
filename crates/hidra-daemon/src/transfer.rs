@@ -80,6 +80,7 @@ impl HidraApi {
                     default: Settings::default(),
                     gesture_threshold: None,
                     apps: Default::default(),
+                    removed: false,
                 };
                 config.devices.insert(id.clone(), bare);
             }
@@ -221,6 +222,7 @@ mod tests {
                 default: default.clone(),
                 gesture_threshold: None,
                 apps: Default::default(),
+                removed: false,
             };
             cfg.devices.insert((*id).into(), device);
         }
@@ -235,6 +237,7 @@ mod tests {
             default: dpi(800),
             gesture_threshold: None,
             apps: Default::default(),
+            removed: false,
         };
         state.config.devices.insert(id.into(), device);
         let (sender, worker) = mpsc::channel();
@@ -529,6 +532,7 @@ mod tests {
             default: initial_settings(),
             gesture_threshold: None,
             apps,
+            removed: false,
         };
         lock(&f.api.state)
             .config
@@ -680,6 +684,7 @@ mod tests {
                 default: dpi(900),
                 gesture_threshold: None,
                 apps: Default::default(),
+                removed: false,
             };
             state.config.devices.insert("LATER".into(), device);
         }
@@ -732,6 +737,7 @@ mod tests {
             default,
             gesture_threshold: None,
             apps: apps.collect(),
+            removed: false,
         };
         cfg.devices.insert(ID.into(), device);
         export_text(&cfg).unwrap()

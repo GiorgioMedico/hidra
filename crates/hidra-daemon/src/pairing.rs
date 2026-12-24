@@ -1108,6 +1108,42 @@ mod tests {
         assert!(s.active());
     }
 
+    /// One unit id can fill several slots (a mouse on two channels): a session succeeds on a
+    /// slot that is new or changed, never because the id is in the list.
+    #[test]
+    fn the_id_of_an_old_slot_is_no_success() {
+        let old = [device(1, "AAAA", "Mouse")];
+        let both = [device(1, "AAAA", "Mouse"), device(2, "AAAA", "Mouse")];
+        // The write ended badly and the list is as it was: failed, though the id is in it.
+        let mut s = connecting(old.to_vec());
+        s.paired(s.epoch(), Outcome::Unknown, at(200));
+        s.list(s.epoch(), Ok(&old), at(300));
+        assert_eq!(s.view(), failed(FAIL_FAILED));
+        // The same with a close that names no slot, once its wait is over.
+        let mut s = connecting(old.to_vec());
+        s.notice(closed(None, None), at(200));
+        s.tick(at(200 + 1_200));
+        s.list(s.epoch(), Ok(&old), at(1_500));
+        assert_eq!(s.view(), failed(FAIL_FAILED));
+        // A new slot with the same id is the device.
+        for notice in [Some(2), None] {
+            let mut s = connecting(old.to_vec());
+            match notice {
+                Some(_) => s.notice(closed(Some(2), None), at(200)),
+                None => s.paired(s.epoch(), Outcome::Unknown, at(200)),
+            };
+            s.list(s.epoch(), Ok(&both), at(300));
+            assert_eq!(
+                s.view(),
+                PairingView::Done {
+                    id: "AAAA".into(),
+                    name: "Mouse".into()
+                },
+                "{notice:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_unknown_pair_write_is_ignored_once_the_passkey_came() {
         let mut s = connecting(vec![]);

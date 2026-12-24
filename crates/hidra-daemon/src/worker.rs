@@ -429,7 +429,16 @@ impl Worker {
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
         // Another device in the slot: the old one is no longer there.
         if let Some(old) = self.known.get(&index).filter(|old| old.id != known.id) {
-            lock(&self.state).set_offline(&old.id);
+            lock(&self.state).set_offline(&old.id, index);
+        }
+        // The same device through another slot (a mouse on two channels): the old slot has
+        // nothing of it any more.
+        let moved: Vec<u8> = (self.known.iter())
+            .filter(|(i, k)| **i != index && k.id == known.id)
+            .map(|(i, _)| *i)
+            .collect();
+        for other in moved {
+            self.forget_index(other);
         }
         let same = self.known.get(&index).filter(|old| old.id == known.id);
         // Nothing changes for what is held, nor for a gesture under way. A switch waited for the
@@ -468,7 +477,7 @@ impl Worker {
             // Its device is not there: nothing is recorded, retried or reported.
             self.known.remove(&index);
             if let Some(id) = &outcome.id {
-                lock(&self.state).set_offline(id);
+                lock(&self.state).set_offline(id, index);
             }
             for event in &setup.waiting {
                 self.handle_event(event);
@@ -510,7 +519,7 @@ impl Worker {
             return;
         }
         if let Some(id) = id.or_else(|| self.known.get(&index).map(|k| k.id.clone())) {
-            lock(&self.state).setup_failed(&id, format!("{SETUP_STEP}: {e}"));
+            lock(&self.state).setup_failed(&id, index, format!("{SETUP_STEP}: {e}"));
         }
     }
 
@@ -620,10 +629,14 @@ impl Worker {
     /// The indices of the devices that are online.
     fn online(&self) -> Vec<u8> {
         let state = lock(&self.state);
-        let is_online = |k: &Known| state.live.get(&k.id).is_some_and(|l| l.online);
+        // Online through this index: another slot may have the device.
+        let is_online = |i: u8, k: &Known| {
+            let live = state.live.get(&k.id);
+            live.is_some_and(|l| l.online && l.handle.as_ref().is_none_or(|h| h.1 == i))
+        };
         let known = self.known.iter();
         known
-            .filter(|(_, k)| is_online(k))
+            .filter(|(i, k)| is_online(**i, k))
             .map(|(i, _)| *i)
             .collect()
     }
@@ -791,7 +804,9 @@ impl Worker {
         if let Some(k) = self.known.get_mut(&index) {
             k.set_up = None;
             k.written = None;
-            lock(&self.state).set_offline(&k.id);
+            let id = k.id.clone();
+            lock(&self.state).set_offline(&id, index);
+            self.note_offline(&id);
         }
     }
 
@@ -805,7 +820,7 @@ impl Worker {
         let mut state = lock(&self.state);
         let known = self.known.values().map(|k| &k.id);
         for id in known.chain(outcome.iter().filter_map(|o| o.id.as_ref())) {
-            state.set_offline(id);
+            state.take_offline(id);
         }
     }
 }
