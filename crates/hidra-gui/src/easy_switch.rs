@@ -3,6 +3,7 @@
 //! has stored: shown as plain text.
 
 use crate::client::{Refusal, Why};
+use crate::receiver_dialog::glue_name;
 use adw::prelude::*;
 use hidra_config::lang::{Text, tr, trf, txt};
 use hidra_config::{ChannelsView, DeviceView};
@@ -116,7 +117,10 @@ pub fn how_to_fill(number: u8) -> String {
 pub fn question(device: &str, target: &str, from: u8, seems_here: bool) -> (String, String) {
     let heading = trf(
         "Switch {device} to {computer}?",
-        &[("device", &device), ("computer", &target)],
+        &[
+            ("device", &glue_name(device)),
+            ("computer", &glue_name(target)),
+        ],
     );
     let values: &[(&str, &dyn std::fmt::Display)] =
         &[("device", &device), ("computer", &target), ("n", &from)];
@@ -426,7 +430,7 @@ mod tests {
     #[test]
     fn the_question_says_how_to_come_back() {
         let (heading, body) = question("MX Master 3S", "Laptop", 1, false);
-        assert_eq!(heading, "Switch MX Master 3S to Laptop?");
+        assert_eq!(heading, "Switch MX\u{a0}Master\u{a0}3S to Laptop?");
         assert!(body.contains("leave this computer"));
         assert!(body.contains("button under the mouse until light 1 is on"));
     }

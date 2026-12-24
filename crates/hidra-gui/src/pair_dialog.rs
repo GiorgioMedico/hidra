@@ -97,6 +97,8 @@ pub enum Reason {
     Busy,
     /// A reason this version does not know.
     Other,
+    /// The search for devices could not start.
+    NoSearch,
 }
 
 impl Reason {
@@ -114,6 +116,9 @@ impl Reason {
             Reason::Ended => tr("Adding the device was stopped."),
             Reason::Busy => tr("A search for devices is still open. Try again in a moment."),
             Reason::Other => tr("The device could not be added."),
+            Reason::NoSearch => tr(
+                "Hidra could not start the search for devices. Check that the receiver is plugged in, then try again.",
+            ),
         }
     }
 }
@@ -196,8 +201,6 @@ pub enum Page {
     Problem(String),
 }
 
-/// The page for what `GetPairing` said. `Idle` is a session that is over: the dialog is only
-/// open to follow one, so it is never "nothing to show".
 impl Page {
     /// The name of the page in the dialog's stack: pages of one kind replace each other.
     pub fn kind(&self) -> &'static str {
@@ -219,6 +222,17 @@ impl Page {
     }
 }
 
+/// A failure before any device was chosen is the search's, not a device's.
+pub fn refine(before: Option<&Page>, page: Page) -> Page {
+    let searching = matches!(before, None | Some(Page::Starting | Page::Searching(_)));
+    match page {
+        Page::Failed(Reason::Failed) if searching => Page::Failed(Reason::NoSearch),
+        other => other,
+    }
+}
+
+/// The page for what `GetPairing` said. `Idle` is a session that is over: the dialog is only
+/// open to follow one, so it is never "nothing to show".
 pub fn page_for(view: &PairingView) -> Page {
     match view {
         PairingView::Idle => Page::Failed(Reason::Ended),
@@ -297,16 +311,20 @@ pub fn digits_words(digits: &str) -> String {
 pub enum Outcome {
     Ready,
     GettingReady,
-    /// The device did not become ready: it works, but there is nothing to set up for it.
+    /// The wait is over and the device is still not set up: it may only be slow.
+    Slow,
+    /// Set up, but Hidra has no description of it: it works, and there is nothing to show.
     Unsupported,
 }
 
 impl Outcome {
-    pub fn of(ready: bool, waited: bool) -> Outcome {
-        match (ready, waited) {
-            (true, _) => Outcome::Ready,
-            (false, false) => Outcome::GettingReady,
-            (false, true) => Outcome::Unsupported,
+    pub fn of(set_up: bool, described: bool, waited: bool) -> Outcome {
+        match (set_up, described, waited) {
+            (true, true, _) => Outcome::Ready,
+            // Set up, as a keyboard is by its caps, but there is no page for it.
+            (true, false, _) => Outcome::Unsupported,
+            (false, _, false) => Outcome::GettingReady,
+            (false, _, true) => Outcome::Slow,
         }
     }
 
@@ -314,6 +332,9 @@ impl Outcome {
         match self {
             Outcome::Ready => tr("It is ready to use."),
             Outcome::GettingReady => tr("Hidra is getting it ready…"),
+            Outcome::Slow => {
+                tr("It works with this computer. Hidra has not finished getting it ready.")
+            }
             Outcome::Unsupported => {
                 tr("It works with this computer, but Hidra cannot set it up yet.")
             }
@@ -324,7 +345,7 @@ impl Outcome {
     pub fn button(self) -> &'static str {
         match self {
             Outcome::Ready => tr("Open"),
-            Outcome::GettingReady | Outcome::Unsupported => tr("Done"),
+            Outcome::GettingReady | Outcome::Slow | Outcome::Unsupported => tr("Done"),
         }
     }
 }
@@ -348,7 +369,9 @@ const FADE_MS: u32 = 150;
 pub struct Listed {
     pub name: String,
     /// Online, and the service has read what it can do.
-    pub ready: bool,
+    pub set_up: bool,
+    /// Hidra has a description of the device (buttons, picture): a page to open.
+    pub described: bool,
     /// The receiver's word for its kind; empty when it has none.
     pub kind: String,
 }
@@ -581,6 +604,7 @@ impl PairDialog {
         if self.shown.borrow().as_ref() == Some(&page) {
             return;
         }
+        let page = refine(self.shown.borrow().as_ref(), page);
         let before = self.shown.replace(Some(page.clone()));
         let same_kind = before.as_ref().map(Page::kind) == Some(page.kind());
         if self.only_marks_changed(before.as_ref(), &page) {
@@ -662,7 +686,8 @@ impl PairDialog {
             return None;
         };
         let listed = (self.host.listed)(id);
-        let ready = listed.as_ref().is_some_and(|l| l.ready);
+        let set_up = listed.as_ref().is_some_and(|l| l.set_up);
+        let described = listed.as_ref().is_some_and(|l| l.described);
         let name = listed.as_ref().map_or(name.as_str(), |l| l.name.as_str());
         let kind = listed
             .as_ref()
@@ -673,7 +698,7 @@ impl PairDialog {
             id: id.clone(),
             title: device_title(name, &kind),
             icon: kind_icon(&kind),
-            outcome: Outcome::of(ready, self.waited.get()),
+            outcome: Outcome::of(set_up, described, self.waited.get()),
         })
     }
 
@@ -939,17 +964,55 @@ mod tests {
     }
 
     #[test]
-    fn done_opens_a_page_only_when_the_device_is_ready() {
-        assert_eq!(Outcome::of(true, false), Outcome::Ready);
-        assert_eq!(Outcome::of(true, true), Outcome::Ready);
-        assert_eq!(Outcome::of(false, false), Outcome::GettingReady);
-        assert_eq!(Outcome::of(false, true), Outcome::Unsupported);
+    fn done_opens_a_page_only_when_the_device_is_ready_and_described() {
+        // (set up, described, waited)
+        assert_eq!(Outcome::of(true, true, false), Outcome::Ready);
+        assert_eq!(Outcome::of(true, true, true), Outcome::Ready);
+        // Set up but nothing to show for it (a keyboard): said at once, no Open.
+        assert_eq!(Outcome::of(true, false, false), Outcome::Unsupported);
+        assert_eq!(Outcome::of(true, false, true), Outcome::Unsupported);
+        // Not set up yet: wait, and when the wait is over say only that it is not done.
+        assert_eq!(Outcome::of(false, true, false), Outcome::GettingReady);
+        assert_eq!(Outcome::of(false, false, false), Outcome::GettingReady);
+        assert_eq!(Outcome::of(false, true, true), Outcome::Slow);
+        assert_eq!(Outcome::of(false, false, true), Outcome::Slow);
         assert_eq!(Outcome::Ready.button(), "Open");
-        assert_eq!(Outcome::GettingReady.button(), "Done");
-        assert_eq!(Outcome::Unsupported.button(), "Done");
+        for other in [Outcome::GettingReady, Outcome::Slow, Outcome::Unsupported] {
+            assert_eq!(other.button(), "Done", "{other:?}");
+        }
         assert_eq!(Outcome::Ready.text(), "It is ready to use.");
         assert_eq!(Outcome::GettingReady.text(), "Hidra is getting it ready…");
         assert!(Outcome::Unsupported.text().contains("cannot set it up yet"));
+        assert!(!Outcome::Slow.text().contains("cannot set it up"));
+    }
+
+    #[test]
+    fn a_search_that_could_not_start_does_not_ask_about_a_code() {
+        let failed = Page::Failed(Reason::Failed);
+        let searching = Page::Searching(vec![]);
+        let connecting = Page::Connecting("M".into());
+        for before in [Some(&Page::Starting), Some(&searching), None] {
+            assert_eq!(
+                refine(before, failed.clone()),
+                Page::Failed(Reason::NoSearch),
+                "{before:?}"
+            );
+        }
+        for before in [
+            &connecting,
+            &Page::Digits {
+                name: "K".into(),
+                digits: "1".into(),
+            },
+        ] {
+            assert_eq!(refine(Some(before), failed.clone()), failed);
+        }
+        // Other reasons and other pages are as they were.
+        let timeout = Page::Failed(Reason::Timeout);
+        assert_eq!(refine(Some(&searching), timeout.clone()), timeout);
+        assert_eq!(refine(Some(&searching), Page::Lost), Page::Lost);
+        assert!(!Reason::NoSearch.text().contains("code"));
+        assert!(Reason::Failed.text().contains("code"));
     }
 
     #[test]

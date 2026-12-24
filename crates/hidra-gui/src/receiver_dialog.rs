@@ -15,7 +15,7 @@ const NO_RECEIVER: Text = txt("Plug in the Logi Bolt receiver.");
 const EMPTY: Text = txt("No devices are paired with this receiver.");
 const REMOVE: Text = txt("Remove");
 const ADD: Text = txt("Add device");
-const LOST: Text = txt("The service stopped. Close this window and open it again.");
+const LOST: Text = txt("The service stopped. The list comes back when it runs again.");
 const DIALOG_WIDTH: i32 = 480;
 const MARGIN: i32 = 18;
 const SPACING: i32 = 18;
@@ -87,7 +87,7 @@ pub fn same_device<'a>(receiver: &'a ReceiverView, d: &PairedView) -> Vec<&'a Pa
 }
 
 /// The devices in the order they are shown: the slots of one device next to each other, at the
-/// place of its first slot.
+/// place of its first slot, the connected one first.
 pub fn display_order(devices: &[PairedView]) -> Vec<PairedView> {
     let mut sorted = devices.to_vec();
     sorted.sort_by_key(|d| d.slot);
@@ -98,13 +98,16 @@ pub fn display_order(devices: &[PairedView]) -> Vec<PairedView> {
             continue;
         }
         placed[i] = true;
-        out.push(sorted[i].clone());
+        let mut group = vec![sorted[i].clone()];
         for j in i + 1..sorted.len() {
             if !placed[j] && !sorted[i].id.is_empty() && sorted[j].id == sorted[i].id {
                 placed[j] = true;
-                out.push(sorted[j].clone());
+                group.push(sorted[j].clone());
             }
         }
+        // Stable: the slot order stays among the connected and among the others.
+        group.sort_by_key(|d| !d.online);
+        out.extend(group);
     }
     out
 }
@@ -165,6 +168,8 @@ pub enum Removal {
     Unused { total: usize },
     /// The slot in use of a device that has `total`.
     InUse { total: usize },
+    /// One of `total` slots of a device that is connected on none of them.
+    Idle { total: usize },
 }
 
 impl Removal {
@@ -173,66 +178,118 @@ impl Removal {
     }
 }
 
+/// How many slots, on every receiver, hold the same device as `d` of `receiver`, `d` included,
+/// and whether one of them is connected. A device paired on two receivers of this computer has
+/// a pairing on each.
+fn pairings_of(receivers: &[ReceiverView], receiver: &str, d: &PairedView) -> (usize, bool) {
+    let own = receivers.iter().find(|r| r.id == receiver);
+    let mut all: Vec<&PairedView> = own.map(|r| same_device(r, d)).unwrap_or_default();
+    all.extend(
+        (receivers.iter().filter(|r| r.id != receiver))
+            .flat_map(|r| &r.devices)
+            .filter(|o| !d.id.is_empty() && o.id == d.id),
+    );
+    (all.len(), all.iter().any(|o| o.online))
+}
+
 pub fn removal_of(receivers: &[ReceiverView], receiver: &str, d: &PairedView) -> Removal {
-    let total = receivers
-        .iter()
-        .find(|r| r.id == receiver)
-        .map_or(1, |r| same_device(r, d).len());
-    match (total, d.online) {
-        (0 | 1, _) => Removal::Alone {
+    let (total, any_online) = pairings_of(receivers, receiver, d);
+    match total {
+        0 | 1 => Removal::Alone {
             only_mouse: only_connected_mouse(receivers, receiver, d.slot),
         },
-        (total, true) => Removal::InUse { total },
-        (total, false) => Removal::Unused { total },
+        _ if d.online => Removal::InUse { total },
+        _ if any_online => Removal::Unused { total },
+        _ => Removal::Idle { total },
     }
 }
 
 /// The question before a removal: heading and body.
 pub fn remove_question(name: &str, removal: Removal) -> (String, String) {
     let n: &[(&str, &dyn Display)] = &[("name", &name)];
+    let glued = glue_name(name);
+    let h: &[(&str, &dyn Display)] = &[("name", &glued)];
+    let one = || trf("Remove one pairing of {name}?", h);
     match removal {
         Removal::Alone { only_mouse: true } => (
-            trf("Remove {name}?", n),
+            trf("Remove {name}?", h),
             trf(
                 "{name} is the only mouse connected now. Once it is removed it stops working on this computer, and you will need another mouse or the keyboard to add it again. Its settings in Hidra are kept.",
                 n,
             ),
         ),
         Removal::Alone { only_mouse: false } => (
-            trf("Remove {name}?", n),
+            trf("Remove {name}?", h),
             trf(
                 "{name} stops working on this computer until you add it again. Its settings in Hidra are kept.",
                 n,
             ),
         ),
         Removal::Unused { total: 2 } => (
-            trf("Remove the unused pairing of {name}?", n),
+            trf("Remove the unused pairing of {name}?", h),
             trf(
                 "{name} is paired with this computer on two Easy-Switch channels. This removes the one not in use: it keeps working here on the other.",
                 n,
             ),
         ),
         Removal::Unused { total } => (
-            trf("Remove the unused pairing of {name}?", n),
+            one(),
             trf(
                 "{name} is paired with this computer on {n} Easy-Switch channels. This removes one that is not in use: it keeps working here on the others.",
                 &[("name", &name), ("n", &total)],
             ),
         ),
         Removal::InUse { total: 2 } => (
-            trf("Remove the pairing in use of {name}?", n),
+            trf("Remove the pairing in use of {name}?", h),
             trf(
                 "{name} stops working here until you press its Easy-Switch button to go to its other channel on this computer. Its settings in Hidra are kept.",
                 n,
             ),
         ),
         Removal::InUse { .. } => (
-            trf("Remove the pairing in use of {name}?", n),
+            one(),
             trf(
                 "{name} stops working here until you press its Easy-Switch button to go to one of its other channels on this computer. Its settings in Hidra are kept.",
                 n,
             ),
         ),
+        Removal::Idle { total } => (
+            one(),
+            trf(
+                "{name} is paired with this computer on {n} Easy-Switch channels and is not connected now. This removes one of them. If it was the one the device last used, press its Easy-Switch button to go to another channel on this computer. Its settings in Hidra are kept.",
+                &[("name", &name), ("n", &total)],
+            ),
+        ),
+    }
+}
+
+/// Whether `d`'s slot still holds the device and the removal is the one that was asked about:
+/// the mouse may have changed channel while the question was open.
+pub fn still_asked(
+    receivers: &[ReceiverView],
+    receiver: &str,
+    d: &PairedView,
+    asked: Removal,
+) -> bool {
+    let now = (receivers.iter().find(|r| r.id == receiver))
+        .and_then(|r| r.devices.iter().find(|o| o.slot == d.slot && o.id == d.id));
+    now.is_some_and(|now| removal_of(receivers, receiver, now) == asked)
+}
+
+/// Whether `asked` is the dialog that is open now, not one closed and opened again.
+pub fn is_current<T>(open: &RefCell<Option<Rc<T>>>, asked: &Rc<T>) -> bool {
+    open.borrow().as_ref().is_some_and(|d| Rc::ptr_eq(d, asked))
+}
+
+/// Names up to this long do not break at a space in a title.
+const GLUE_MAX_CHARS: usize = 24;
+
+/// A short name with its spaces unbreakable, so a title does not split it. A long one wraps.
+pub fn glue_name(name: &str) -> String {
+    if name.chars().count() <= GLUE_MAX_CHARS {
+        name.replace(' ', "\u{a0}")
+    } else {
+        name.to_string()
     }
 }
 
@@ -318,6 +375,10 @@ pub struct ReceiversDialog {
     busy: Cell<bool>,
     /// The list cannot be read: nothing can be removed from it.
     lost: Cell<bool>,
+    /// A question is open over the list: it does not move until it is answered.
+    held: Cell<bool>,
+    /// The list that came meanwhile.
+    pending: RefCell<Option<Vec<ReceiverView>>>,
     callbacks: Callbacks,
 }
 
@@ -367,6 +428,8 @@ impl ReceiversDialog {
             shown: RefCell::new(None),
             busy: Cell::new(false),
             lost: Cell::new(false),
+            held: Cell::new(false),
+            pending: RefCell::new(None),
             callbacks,
         });
         let closed = Rc::downgrade(&me);
@@ -400,6 +463,11 @@ impl ReceiversDialog {
         let list = receivers.map(<[ReceiverView]>::to_vec);
         // A list that came back after the service went away makes the buttons work again.
         self.lost.set(list.is_none());
+        if list.is_some() && self.held.get() {
+            self.pending.replace(list);
+            return;
+        }
+        self.pending.take();
         if *self.list.borrow() == list {
             return;
         }
@@ -434,6 +502,15 @@ impl ReceiversDialog {
     /// The service stopped: the list is old and nothing can be removed.
     pub fn service_lost(self: &Rc<Self>) {
         self.update(None);
+    }
+
+    /// While a question is open over the list the rows stay where they are; what came
+    /// meanwhile is shown when it is answered.
+    pub fn hold(self: &Rc<Self>, on: bool) {
+        self.held.set(on);
+        if !on && let Some(list) = self.pending.take() {
+            self.update(Some(&list));
+        }
     }
 
     pub fn set_busy(&self, busy: bool) {
@@ -747,7 +824,11 @@ mod tests {
             "the connected one is slot 2"
         );
         let order: Vec<u8> = display_order(&r.devices).iter().map(|d| d.slot).collect();
-        assert_eq!(order, [1, 3, 2, 4], "the slots of a device stay together");
+        assert_eq!(
+            order,
+            [3, 1, 2, 4],
+            "the slots of a device stay together, the connected one first"
+        );
         assert_eq!(free_places(&r), 2, "each slot is a place taken");
     }
 
@@ -807,7 +888,7 @@ mod tests {
     #[test]
     fn the_question_says_what_happens_and_is_stronger_for_the_only_mouse() {
         let (heading, body) = remove_question("MX Master 3S", Removal::Alone { only_mouse: false });
-        assert_eq!(heading, "Remove MX Master 3S?");
+        assert_eq!(heading, "Remove MX\u{a0}Master\u{a0}3S?");
         assert!(body.contains("stops working on this computer until you add it again"));
         assert!(body.contains("settings in Hidra are kept"));
         let (_, strong) = remove_question("MX Master 3S", Removal::Alone { only_mouse: true });
@@ -849,6 +930,125 @@ mod tests {
         assert!(!b.contains("only mouse"));
         let (_, b) = remove_question("M", Removal::InUse { total: 3 });
         assert!(b.contains("go to one of its other channels"));
+    }
+
+    #[test]
+    fn the_connected_slot_of_a_device_comes_first() {
+        let r = receiver(
+            "a",
+            vec![
+                twin(1, "U1", "mouse", false),
+                twin(2, "U2", "keyboard", true),
+                twin(3, "U1", "mouse", true),
+                twin(4, "U1", "mouse", false),
+            ],
+        );
+        let order: Vec<u8> = display_order(&r.devices).iter().map(|d| d.slot).collect();
+        assert_eq!(
+            order,
+            [3, 1, 4, 2],
+            "the group stays where its first slot was"
+        );
+        let mut moved = r.clone();
+        moved.devices[0].online = true;
+        moved.devices[2].online = false;
+        let order: Vec<u8> = display_order(&moved.devices)
+            .iter()
+            .map(|d| d.slot)
+            .collect();
+        assert_eq!(order, [1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn a_device_paired_on_another_receiver_here_is_one_of_several_pairings() {
+        let a = receiver("a", vec![twin(1, "U1", "mouse", false)]);
+        let b = receiver("b", vec![twin(1, "U1", "mouse", true)]);
+        let all = [a.clone(), b.clone()];
+        assert_eq!(
+            removal_of(&all, "a", &a.devices[0]),
+            Removal::Unused { total: 2 }
+        );
+        assert_eq!(
+            removal_of(&all, "b", &b.devices[0]),
+            Removal::InUse { total: 2 }
+        );
+        let (_, body) = remove_question("M", removal_of(&all, "a", &a.devices[0]));
+        assert!(!body.contains("stops working on this computer"));
+        // Another device on the other receiver is not a pairing of this one.
+        let c = receiver("c", vec![twin(1, "U9", "mouse", true)]);
+        assert_eq!(
+            removal_of(&[a.clone(), c], "a", &a.devices[0]),
+            Removal::Alone { only_mouse: false }
+        );
+    }
+
+    #[test]
+    fn with_none_connected_or_many_slots_the_question_names_no_pairing_in_use() {
+        let r = receiver(
+            "a",
+            vec![twin(1, "U1", "mouse", false), twin(2, "U1", "mouse", false)],
+        );
+        let all = [r.clone()];
+        let idle = removal_of(&all, "a", &r.devices[0]);
+        assert_eq!(idle, Removal::Idle { total: 2 });
+        let (heading, body) = remove_question("M", idle);
+        assert_eq!(heading, "Remove one pairing of M?");
+        assert!(body.contains("not connected now"), "{body}");
+        assert!(!body.contains("not in use"), "{body}");
+        assert!(idle.partial());
+        let (heading, _) = remove_question("M", Removal::Unused { total: 3 });
+        assert_eq!(heading, "Remove one pairing of M?");
+        let (heading, _) = remove_question("M", Removal::InUse { total: 3 });
+        assert_eq!(heading, "Remove one pairing of M?");
+    }
+
+    #[test]
+    fn a_removal_is_only_done_if_the_list_still_asks_the_same_question() {
+        let two = |a_online, b_online| {
+            [receiver(
+                "a",
+                vec![
+                    twin(1, "U1", "mouse", a_online),
+                    twin(2, "U1", "mouse", b_online),
+                ],
+            )]
+        };
+        let before = two(true, false);
+        let asked = removal_of(&before, "a", &before[0].devices[0]);
+        assert_eq!(asked, Removal::InUse { total: 2 });
+        let d = &before[0].devices[0];
+        assert!(still_asked(&before, "a", d, asked));
+        // The mouse went to the other channel while the question was open.
+        assert!(!still_asked(&two(false, true), "a", d, asked));
+        // A pairing was removed from outside: it is alone now.
+        let alone = [receiver("a", vec![twin(1, "U1", "mouse", true)])];
+        assert!(!still_asked(&alone, "a", d, asked));
+        // Another device in the slot, or no slot, or no receiver.
+        let other = [receiver("a", vec![twin(1, "U2", "mouse", true)])];
+        assert!(!still_asked(&other, "a", d, asked));
+        assert!(!still_asked(&[], "a", d, asked));
+        assert!(!still_asked(&before, "z", d, asked));
+    }
+
+    #[test]
+    fn a_dialog_is_current_only_if_it_is_the_one_that_is_open() {
+        let open = Rc::new(1);
+        let asked = open.clone();
+        let cell = RefCell::new(Some(open));
+        assert!(is_current(&cell, &asked));
+        // Closed and opened again: another one.
+        cell.replace(Some(Rc::new(1)));
+        assert!(!is_current(&cell, &asked));
+        cell.take();
+        assert!(!is_current(&cell, &asked));
+    }
+
+    #[test]
+    fn short_names_do_not_break_inside_a_title() {
+        assert_eq!(glue_name("MX Keys S"), "MX\u{a0}Keys\u{a0}S");
+        assert_eq!(glue_name("MX"), "MX");
+        let long = "A really long keyboard name that has to wrap somewhere";
+        assert_eq!(glue_name(long), long);
     }
 
     #[test]

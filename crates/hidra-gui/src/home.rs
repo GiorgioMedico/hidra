@@ -2,12 +2,14 @@
 
 use crate::buttons::descriptor_for;
 use crate::picture::{cached, load_texture_in_background};
+use crate::receiver_dialog::kind_icon;
 use adw::glib;
 use adw::prelude::*;
 use gtk::gdk;
-use hidra_config::DeviceView;
 use hidra_config::lang::{Text, tr, trf, txt};
+use hidra_config::{DeviceView, ReceiverView};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const CARD_WIDTH: i32 = 300;
@@ -22,17 +24,38 @@ const CARD_SPACING: i32 = 10;
 const CARD_MARGIN_TOP: i32 = 14;
 const CARD_MARGIN_BOTTOM: i32 = 18;
 const CARD_MARGIN_SIDE: i32 = 14;
-const ICON_SIZE: i32 = 96;
+/// A symbolic icon is drawn small, in a round badge: at a large size it looks blurry.
+const ICON_SIZE: i32 = 56;
 const ADD_DEVICE: Text = txt("Add device");
 const NOTHING_NOTE: Text = txt(
     "Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet.",
 );
 
 /// What a card shows; the cards are rebuilt only when one of these changes.
-type CardKey = (String, String, bool, String);
+type CardKey = (String, String, bool, String, String);
 
-/// Whether the home page shows the device: one that is offline and that no receiver lists any
-/// more was removed from its receiver, and only its saved settings are left.
+/// The kind each receiver gives a paired device, by unit id: what the card of a device with no
+/// picture draws. A device on several receivers has the first that says.
+pub fn kinds_of(receivers: &[ReceiverView]) -> BTreeMap<String, String> {
+    let mut kinds = BTreeMap::new();
+    for d in receivers.iter().flat_map(|r| &r.devices) {
+        if !d.id.is_empty() {
+            kinds.entry(d.id.clone()).or_insert_with(|| d.kind.clone());
+        }
+    }
+    kinds
+}
+
+/// The icon of a device with no picture: that of its kind, a mouse when no receiver said.
+pub fn fallback_icon(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some(kind) if !kind.is_empty() => kind_icon(kind),
+        _ => "input-mouse-symbolic",
+    }
+}
+
+/// Whether the home page shows the device: one that is offline and that the user removed in
+/// Hidra (no receiver lists it any more) is hidden, and only its saved settings are left.
 pub fn listed(d: &DeviceView) -> bool {
     d.online || d.paired != Some(false)
 }
@@ -143,14 +166,16 @@ impl HomePage {
         self.add[1].set_visible(can_add && present);
     }
 
-    pub fn set_devices(self: &Rc<Self>, devices: &[DeviceView]) {
-        let keys: Vec<CardKey> = devices.iter().map(card_key).collect();
+    /// `kinds`: what the receivers say each device is, by unit id (see `kinds_of`).
+    pub fn set_devices(self: &Rc<Self>, devices: &[DeviceView], kinds: &BTreeMap<String, String>) {
+        let kind_of = |d: &DeviceView| kinds.get(&d.id).cloned().unwrap_or_default();
+        let keys: Vec<CardKey> = devices.iter().map(|d| card_key(d, kind_of(d))).collect();
         if *self.shown.borrow() == keys {
             return;
         }
         self.cards.remove_all();
         for d in devices {
-            self.cards.append(&self.card(d));
+            self.cards.append(&self.card(d, &kind_of(d)));
             // The card is the control: the box around it must not take a second Tab stop.
             if let Some(child) = self.cards.last_child() {
                 child.set_focusable(false);
@@ -165,12 +190,12 @@ impl HomePage {
     }
 
     /// The device picture, its name, battery and connection dot; dimmed when not connected.
-    fn card(self: &Rc<Self>, d: &DeviceView) -> gtk::Button {
+    fn card(self: &Rc<Self>, d: &DeviceView, kind: &str) -> gtk::Button {
         let art = gtk::Box::builder()
             .css_classes(["home-card-art"])
             .halign(gtk::Align::Center)
             .build();
-        art.append(&self.art(d));
+        art.append(&self.art(d, kind));
         let name = gtk::Label::builder()
             .label(&d.name)
             .css_classes(["title-2"])
@@ -211,29 +236,28 @@ impl HomePage {
         card
     }
 
-    /// The descriptor's picture, or a plain mouse icon when there is none.
+    /// The descriptor's picture, or the icon of the device's kind in a badge when there is none.
     // shortcut: a currentColor picture keeps the colour it had when drawn; no device has one, redraw on a style change if one does.
-    fn art(&self, d: &DeviceView) -> gtk::Image {
+    fn art(&self, d: &DeviceView, kind: &str) -> gtk::Widget {
+        let Some(path) = descriptor_for(&d.name).and_then(|desc| desc.picture.clone()) else {
+            return icon_badge(fallback_icon(Some(kind)));
+        };
         let art = gtk::Image::builder()
             .width_request(ART_WIDTH)
             .height_request(ART_HEIGHT)
             .pixel_size(ART_HEIGHT)
             .build();
-        let Some(path) = descriptor_for(&d.name).and_then(|desc| desc.picture.clone()) else {
-            show_art(&art, None);
-            return art;
-        };
         let fg = self.cards.color();
         if let Some(texture) = cached(&path, &fg) {
             show_art(&art, texture.ok());
-            return art;
+            return art.upcast();
         }
         let later = art.clone();
         glib::spawn_future_local(async move {
             let texture = load_texture_in_background(path, fg).await;
             show_art(&later, texture.ok());
         });
-        art
+        art.upcast()
     }
 }
 
@@ -249,8 +273,37 @@ fn show_art(art: &gtk::Image, texture: Option<gdk::Texture>) {
     }
 }
 
-fn card_key(d: &DeviceView) -> CardKey {
-    (d.id.clone(), d.name.clone(), d.online, battery_text(d))
+fn card_key(d: &DeviceView, kind: String) -> CardKey {
+    (
+        d.id.clone(),
+        d.name.clone(),
+        d.online,
+        battery_text(d),
+        kind,
+    )
+}
+
+/// A round badge with a small icon, where a picture of the device would be.
+fn icon_badge(icon: &str) -> gtk::Widget {
+    let badge = gtk::Box::builder()
+        .css_classes(["home-icon-badge"])
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    badge.append(
+        &gtk::Image::builder()
+            .icon_name(icon)
+            .pixel_size(ICON_SIZE)
+            .hexpand(true)
+            .vexpand(true)
+            .build(),
+    );
+    let room = gtk::Box::builder()
+        .width_request(ART_WIDTH)
+        .height_request(ART_HEIGHT)
+        .build();
+    room.append(&badge);
+    room.upcast()
 }
 
 /// Battery text and connection dot, side by side.
@@ -308,6 +361,39 @@ mod tests {
         d.online = online;
         d.paired = paired;
         d
+    }
+
+    #[test]
+    fn a_device_with_no_picture_has_the_icon_of_its_kind_when_a_receiver_gave_one() {
+        use hidra_config::{PairedView, ReceiverView};
+        let paired = |slot, id: &str, kind: &str| PairedView {
+            slot,
+            id: id.into(),
+            name: "x".into(),
+            kind: kind.into(),
+            online: true,
+        };
+        let receivers = [
+            ReceiverView {
+                id: "a".into(),
+                slots: 6,
+                devices: vec![paired(1, "K1", "keyboard"), paired(2, "M1", "mouse")],
+            },
+            ReceiverView {
+                id: "b".into(),
+                slots: 6,
+                devices: vec![paired(1, "K1", "other"), paired(2, "", "mouse")],
+            },
+        ];
+        let kinds = kinds_of(&receivers);
+        assert_eq!(kinds.get("K1").map(String::as_str), Some("keyboard"));
+        assert_eq!(kinds.get("M1").map(String::as_str), Some("mouse"));
+        assert_eq!(kinds.get(""), None, "no id, no kind");
+        assert_eq!(fallback_icon(Some("keyboard")), "input-keyboard-symbolic");
+        assert_eq!(fallback_icon(Some("mouse")), "input-mouse-symbolic");
+        // Nothing known: what the page always showed.
+        assert_eq!(fallback_icon(None), "input-mouse-symbolic");
+        assert_eq!(fallback_icon(Some("")), "input-mouse-symbolic");
     }
 
     #[test]

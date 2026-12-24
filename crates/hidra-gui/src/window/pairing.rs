@@ -3,10 +3,12 @@
 //! answers, and reads the lists again after anything that may have changed them.
 
 use super::Ui;
+use crate::buttons::descriptor_for;
 use crate::easy_switch::{self, Moving, computer_name};
 use crate::pair_dialog::{Host, Listed, PairDialog};
 use crate::receiver_dialog::{
-    Callbacks, ReceiversDialog, Removal, device_title, removal_of, remove_question, unpair_outcome,
+    Callbacks, ReceiversDialog, Removal, device_title, is_current, removal_of, remove_question,
+    still_asked, unpair_outcome,
 };
 use adw::glib;
 use adw::prelude::*;
@@ -82,6 +84,7 @@ impl Ui {
         let can_add = receivers.is_some();
         let present = receivers.as_ref().is_some_and(|r| !r.is_empty());
         self.home.set_pairing(can_add, present);
+        self.render_home();
         self.menus[0].set_receivers_shown(can_add);
         if let Some(dialog) = &*self.receivers_dialog.borrow() {
             dialog.update(receivers.as_deref());
@@ -129,7 +132,8 @@ impl Ui {
                     .find(|p| p.id == id)
                     .map(|p| p.kind.clone());
                 Some(Listed {
-                    ready: d.online && d.caps.is_some(),
+                    set_up: d.online && d.caps.is_some(),
+                    described: descriptor_for(&d.name).is_some(),
                     name: d.name,
                     kind: kind.unwrap_or_default(),
                 })
@@ -204,13 +208,33 @@ impl Ui {
         let (heading, body) = remove_question(&title, removal);
         let ask = confirm(&heading, &body, (REMOVE, tr("Remove")), true);
         let ui = self.clone();
+        dialog.hold(true);
         glib::spawn_future_local(async move {
-            if ask.choose_future(Some(dialog.widget())).await != REMOVE {
+            let answer = ask.choose_future(Some(dialog.widget())).await;
+            dialog.hold(false);
+            if answer != REMOVE {
+                return;
+            }
+            // The mouse may have changed channel meanwhile: another question, not answered.
+            let now = ui.shared.receivers.borrow().clone().unwrap_or_default();
+            if !still_asked(&now, &receiver, &device, removal) {
+                let text = tr("The list had changed, so nothing was removed.");
+                ui.tell(&dialog, text);
                 return;
             }
             ui.unpair(&dialog, &receiver, &device, &title, removal)
                 .await;
         });
+    }
+
+    /// A line for the user: in `dialog` if that is the one open, else in the window (the
+    /// dialog was closed, and perhaps opened again, meanwhile).
+    fn tell(&self, dialog: &Rc<ReceiversDialog>, text: &str) {
+        if is_current(&self.receivers_dialog, dialog) {
+            dialog.toast(text);
+        } else {
+            self.toast(text);
+        }
     }
 
     async fn unpair(
@@ -237,13 +261,7 @@ impl Ui {
         self.read_receivers().await;
         self.refresh().await;
         dialog.set_busy(false);
-        let text = unpair_outcome(&result, title, removal);
-        // The dialog may have been closed meanwhile: the window says it then.
-        if self.receivers_dialog.borrow().is_some() {
-            dialog.toast(&text);
-        } else {
-            self.toast(&text);
-        }
+        self.tell(dialog, &unpair_outcome(&result, title, removal));
     }
 
     /// Shows the open device's Easy-Switch page, and ends a switch that the device shows.

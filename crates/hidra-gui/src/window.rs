@@ -388,7 +388,8 @@ impl Ui {
         self.render();
     }
 
-    fn render(&self) {
+    /// The cards: the devices that are listed, each with the kind a receiver gave it.
+    fn render_home(&self) {
         let shown: Vec<DeviceView> = self
             .shared
             .devices
@@ -397,7 +398,18 @@ impl Ui {
             .filter(|d| home::listed(d))
             .cloned()
             .collect();
-        self.home.set_devices(&shown);
+        let kinds = home::kinds_of(
+            self.shared
+                .receivers
+                .borrow()
+                .as_deref()
+                .unwrap_or_default(),
+        );
+        self.home.set_devices(&shown, &kinds);
+    }
+
+    fn render(&self) {
+        self.render_home();
         self.render_device();
         self.panel.refresh();
         if let Some(dialog) = &*self.pair_dialog.borrow() {

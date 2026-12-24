@@ -4,7 +4,7 @@
 use super::{Click, FoundRow, Outcome, Page, Place, Reason, digits_words, sequence_words};
 use crate::buttons::descriptor_for;
 use crate::picture::{cached, load_texture_in_background};
-use crate::receiver_dialog::places_text;
+use crate::receiver_dialog::{glue_name, places_text};
 use adw::glib;
 use adw::prelude::*;
 use hidra_config::lang::{Text, tr, trf, txt};
@@ -106,7 +106,7 @@ pub fn build(page: &Page, act: &Act, done: Option<&DoneInfo>) -> Built {
             focus: None,
         },
         Page::Connecting(name) => spinner_page(
-            &trf("Connecting to {name}…", &[("name", name)]),
+            &trf("Connecting to {name}…", &[("name", &glue_name(name))]),
             Some(tr("Keep it close to the receiver.")),
         ),
         Page::Clicks {
@@ -129,7 +129,7 @@ pub fn build(page: &Page, act: &Act, done: Option<&DoneInfo>) -> Built {
             "dialog-warning-symbolic",
             Tone::Warning,
             tr("Update Hidra to add devices."),
-            tr("The Hidra service is newer than this window."),
+            tr("The Hidra service is newer than this window. Close Hidra and open it again."),
             None,
             act,
         ),
@@ -244,6 +244,12 @@ fn message(
     body.append(&title);
     body.append(&text);
     let mut focus = None;
+    if button.is_none() {
+        // With no button the title takes the focus, so a screen reader reads the page.
+        title.set_focusable(true);
+        title.update_relation(&[gtk::accessible::Relation::DescribedBy(&[text.upcast_ref()])]);
+        focus = Some(title.clone().upcast());
+    }
     if let Some((label, action)) = button {
         let act = act.clone();
         let button = pill(label, move || act(action.clone()));
@@ -425,7 +431,7 @@ fn clicks_page(name: &str, clicks: &[Click], marked: usize) -> Built {
     let body = column();
     body.append(&title_label(&trf(
         "Click the buttons of {name} in this order",
-        &[("name", &name)],
+        &[("name", &glue_name(name))],
     )));
     let grid = gtk::Grid::builder()
         .column_spacing(GRID_GAP)
@@ -519,7 +525,7 @@ fn digits_page(name: &str, digits: &str) -> Built {
     let body = column();
     body.append(&title_label(&trf(
         "Type this code on {name}",
-        &[("name", &name)],
+        &[("name", &glue_name(name))],
     )));
     let row = gtk::Box::builder()
         .spacing(GRID_GAP)
@@ -602,7 +608,7 @@ fn finished(done: Option<&DoneInfo>, act: &Act) -> Built {
     body.append(&picture);
     body.append(&title_label(&trf(
         "{name} is connected",
-        &[("name", &done.title)],
+        &[("name", &glue_name(&done.title))],
     )));
     body.append(&text_label(done.outcome.text()));
     let (act, id, open) = (act.clone(), done.id.clone(), done.outcome == Outcome::Ready);
@@ -642,15 +648,22 @@ impl Search {
         root.append(&badge);
         root.append(&title_label(PAIRING_MODE.tr()));
         root.append(&text_label(HOW_TO.tr()));
-        for text in [REPLACES, CONNECT_BUTTON] {
-            let small = gtk::Label::builder()
-                .label(no_orphan(text.tr()))
+        // What the user must not miss: normal size and colour.
+        root.append(
+            &gtk::Label::builder()
+                .label(no_orphan(REPLACES.tr()))
+                .wrap(true)
+                .justify(gtk::Justification::Center)
+                .build(),
+        );
+        root.append(
+            &gtk::Label::builder()
+                .label(no_orphan(CONNECT_BUTTON.tr()))
                 .css_classes(["caption", "dim-label"])
                 .wrap(true)
                 .justify(gtk::Justification::Center)
-                .build();
-            root.append(&small);
-        }
+                .build(),
+        );
         let status = gtk::Box::builder()
             .spacing(10)
             .halign(gtk::Align::Center)
@@ -686,6 +699,7 @@ impl Search {
             .margin_bottom(2)
             .build();
         let scroll = gtk::ScrolledWindow::builder()
+            .css_classes(["found-scroll"])
             .hscrollbar_policy(gtk::PolicyType::Never)
             .min_content_height(LIST_HEIGHT)
             .vexpand(true)
