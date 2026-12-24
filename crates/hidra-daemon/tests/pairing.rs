@@ -113,6 +113,24 @@ impl Rig {
         begin.elapsed()
     }
 
+    /// A second worker on a second simulated mouse, for the state of this rig: the service
+    /// after a worker was lost and the node came back.
+    fn second_worker(&self) -> (Sim, JoinHandle<()>) {
+        let (wire, to_host) = mpsc::channel();
+        let sim = new_sim(wire);
+        let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
+        let st = self.state.clone();
+        (
+            sim,
+            thread::spawn(move || run(channel, BOLT_PRODUCT_ID, st)),
+        )
+    }
+
+    /// Every control the config diverts is let go.
+    fn undone(&self) -> bool {
+        self.sim.mouse().diverted.is_empty()
+    }
+
     fn closed(&self) -> bool {
         let rx = &self.sim.mouse().receiver;
         !rx.discovery_open && !rx.pairing_open
@@ -527,7 +545,11 @@ fn unpairing_at_every_request_of_a_setup() {
             }
         });
         let what = format!("unpair at request {at}");
-        rig.wait(&what, |r| r.online() || r.hook_was_called());
+        // The channels are the last reads of a setup, after the device is recorded.
+        rig.wait(&what, |r| {
+            r.hook_was_called()
+                || (r.online() && r.view(ID).caps.is_some_and(|c| c.channels.is_some()))
+        });
         let called = rig.hook_was_called();
         if called {
             rig.wait(&what, |r| {
@@ -547,7 +569,7 @@ fn unpairing_at_every_request_of_a_setup() {
         rig.unplug();
         if !called {
             eprintln!("unpair tried at {} requests of the setup", at - START - 1);
-            assert!(at > START + 60, "the whole setup was tried: {at}");
+            assert!(at > START + 70, "the whole setup was tried: {at}");
             return;
         }
     }
@@ -602,6 +624,7 @@ fn stopping_at_every_request_of_a_session_leaves_the_receiver_closed() {
             (rx.discovery_open, rx.pairing_open)
         };
         assert_eq!(open, (false, false), "stop at request {at}");
+        assert!(rig.undone(), "controls left diverted: stop at request {at}");
         rig.unplug();
     }
     panic!("the session never ended");
@@ -734,8 +757,12 @@ fn a_stop_cancels_a_pairing_whose_write_got_no_answer() {
     rig.api.choose_device(keys[0]).unwrap();
     rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
     let took = rig.stop_time();
-    eprintln!("stop with the pair write unanswered: {took:?}");
+    eprintln!(
+        "stop with the pair write unanswered: {took:?}, undone {}",
+        rig.undone()
+    );
     assert!(took < STOP_LIMIT, "{took:?}");
+    assert!(rig.undone(), "controls left diverted");
     assert!(rig.closed(), "the receiver was left open");
     rig.unplug();
 }
@@ -751,8 +778,12 @@ fn a_cancel_and_a_stop_at_once_still_close_the_receiver() {
     rig.api.cancel_pairing().unwrap();
     rig.sim.mouse().receiver.silent = false;
     let took = rig.stop_time();
-    eprintln!("cancel and stop at once, receiver thread busy: {took:?}");
+    eprintln!(
+        "cancel and stop at once, receiver thread busy: {took:?}, undone {}",
+        rig.undone()
+    );
     assert!(took < STOP_LIMIT, "{took:?}");
+    assert!(rig.undone(), "controls left diverted");
     let last = rig.sim.mouse().receiver.discovery_writes.last().copied();
     assert_eq!(
         last.map(|w| w[1]),
@@ -922,6 +953,18 @@ fn a_worker_that_panics_during_a_session_releases_it() {
         }
     );
     rig.wait("the receiver is closed", |r| r.closed());
+    // The node comes back: its worker starts a session as any other.
+    let (sim, worker) = rig.second_worker();
+    rig.wait("listed again", |r| !r.receivers().is_empty());
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait_pairing("searching", |v| matches!(v, PairingView::Searching { .. }));
+    rig.api.cancel_pairing().unwrap();
+    rig.wait("the receiver is closed", |_| {
+        let rx = &sim.mouse().receiver;
+        !rx.discovery_open && !rx.pairing_open
+    });
+    sim.mouse().wire = None;
+    worker.join().unwrap();
 }
 
 /// Without the Easy-Switch features answering, the device is online at once.
@@ -958,5 +1001,108 @@ fn channels_that_cannot_be_read_stay_as_they_were() {
     });
     thread::sleep(Duration::from_millis(2300));
     assert!(rig.view(ID).caps.unwrap().channels.is_some());
+    rig.unplug();
+}
+
+/// The user cancels, then the service stops, the receiver not answering and the mouse
+/// answering: the mouse is let go within the stop's limit, whatever the receiver does.
+fn cancel_then_stop(test: &str, pause: Duration) {
+    let rig = Rig::ready(test);
+    assert!(!rig.undone(), "nothing was diverted");
+    rig.sim.mouse().receiver.silent = true;
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    thread::sleep(Duration::from_millis(100)); // the first write is under way, unanswered
+    rig.api.cancel_pairing().unwrap();
+    thread::sleep(pause);
+    let took = rig.stop_time();
+    eprintln!(
+        "cancel, {pause:?}, stop with a silent receiver: {took:?}, undone {}",
+        rig.undone()
+    );
+    // A request under way gives up after 2 s at most, and the undo follows at once.
+    assert!(took < STOP_LIMIT - Duration::from_millis(500), "{took:?}");
+    assert!(rig.undone(), "controls left diverted");
+    rig.unplug();
+}
+
+#[test]
+fn a_cancel_and_a_stop_20_ms_apart_let_the_mouse_go() {
+    cancel_then_stop("cancel_stop_20", Duration::from_millis(20));
+}
+
+#[test]
+fn a_cancel_and_a_stop_1_s_apart_let_the_mouse_go() {
+    cancel_then_stop("cancel_stop_1000", Duration::from_secs(1));
+}
+
+/// A device that went away and came back is let go by an unpair, keys and all.
+#[test]
+fn an_unpair_lets_go_of_a_device_that_woke_up() {
+    let rig = Rig::ready("unpair_woke");
+    rig.sim.mouse().set_link(false);
+    rig.wait("asleep", |r| !r.online());
+    rig.sim.mouse().set_link(true);
+    rig.wait("awake", |r| r.online() && r.as_configured());
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("held", |r| !r.keys.down().is_empty());
+    assert_eq!(unpair(&rig, 1, ID), Ok(()));
+    rig.wait("offline", |r| !r.online());
+    assert!(rig.keys.down().is_empty(), "keys left down");
+    rig.unplug();
+}
+
+/// A read forgets the link-ups before it began: a swap that came after a wake-up is seen.
+#[test]
+fn a_read_that_starts_forgets_the_link_ups_before_it() {
+    let rig = Rig::ready("fresh_cleared");
+    rig.sim.mouse().set_link(false);
+    rig.wait("asleep", |r| !r.online());
+    rig.sim.mouse().set_link(true);
+    rig.wait("awake", |r| r.online() && r.as_configured());
+    rig.seat(1, OTHER_UNIT, 2, "Other Mouse");
+    rig.sim.mouse().unit = Some(OTHER_UNIT);
+    rig.seat(5, NEW_UNIT, 2, "Five");
+    rig.raise(link_up(5)); // the list is read
+    rig.wait("the new device is up", |r| r.up(OTHER_ID));
+    rig.unplug();
+}
+
+/// The receiver lists another unit id than the mouse gives: it is set up once more and then
+/// left alone, working, with no word on whether it is paired.
+#[test]
+fn a_receiver_and_a_mouse_that_disagree_on_the_unit_settle() {
+    let rig = start_with(
+        "unit_clash",
+        usize::MAX,
+        |_, _| {},
+        |m| m.unit = Some(OTHER_UNIT),
+    );
+    rig.wait_up_to(WAIT, "the mouse is up", |r| r.up(OTHER_ID));
+    thread::sleep(Duration::from_millis(2500)); // the reads and the one more setup
+    let made = rig.requests();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(rig.requests(), made, "still busy after {made} requests");
+    assert!(made < 400, "{made} requests");
+    assert!(rig.up(OTHER_ID));
+    let view = rig.state.lock().unwrap().view(OTHER_ID).unwrap();
+    assert_eq!(view.paired, None);
+    rig.unplug();
+}
+
+/// A cancel that comes while an `Unpair` waits out the cooldown of its silent read does not
+/// take the list read from it: the answer comes from the list.
+#[test]
+fn a_cancel_during_an_unpairs_cooldown_still_reads_the_list() {
+    let rig = Rig::ready("unpair_cancel");
+    rig.sim.mouse().receiver.mute_info = 1; // the slot read of the unpair gets no answer
+    let (api, id) = (rig.api.clone(), rig.receiver_id());
+    let call = thread::spawn(move || api.unpair(&id, 3, "A0000003"));
+    thread::sleep(Duration::from_millis(300));
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.api.cancel_pairing().unwrap();
+    match call.join().unwrap() {
+        Err(ApiError::Io(m)) => assert!(!m.contains("too late"), "{m}"),
+        other => panic!("{other:?}"),
+    }
     rig.unplug();
 }

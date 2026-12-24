@@ -9,14 +9,14 @@ use hidpp::Report;
 use hidpp::pairing::{self as proto, Paired};
 use hidpp::receiver::{BOLT_PRODUCT_ID, MAX_SLOTS};
 use hidra_config::{ERR_BUSY, PairingView};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// A stop waits this long for the receiver to be closed: a request under way can take
-/// `DEFAULT_TIMEOUT` to give up, and the cancel is written at once after that. What is left of
-/// the stop's time limit is for the undo that follows.
-const STOP_CANCEL_WAIT: Duration = Duration::from_millis(2300);
+/// A stop acknowledges after the undo, and waits for the receiver to be closed until this long
+/// after it began: a request under way gives up after `DEFAULT_TIMEOUT` (2 s) and the cancel,
+/// which waits for no answer, follows at once. The undo does not wait for any of it.
+const STOP_CLOSE_WITHIN: Duration = Duration::from_millis(2500);
 /// The first read of the receiver is tried again this many times, this far apart, when it got
 /// no answer: with nothing paired no event would ever ask again.
 const START_READ_ATTEMPTS: u32 = 3;
@@ -26,6 +26,8 @@ const START_READ_RETRY: Duration = Duration::from_secs(2);
 pub(super) struct Side {
     bolt: bool,
     ops: Option<Ops>,
+    /// The thread of a stop that has its cancel to write, and how long the stop waits for it.
+    closing: Option<(Ops, Instant)>,
     session: Session,
     /// The receiver's id, once read.
     id: Option<String>,
@@ -37,6 +39,9 @@ pub(super) struct Side {
     fresh: BTreeSet<u8>,
     /// The first read of the receiver failed: tries left and when the next one is due.
     first_read: Option<(u32, Instant)>,
+    /// Slots that a read told to set up again since their last link-up: `false` the setup
+    /// was asked for, `true` the receiver and the device still disagree (said once).
+    resetup: BTreeMap<u8, bool>,
 }
 
 impl Side {
@@ -44,12 +49,14 @@ impl Side {
         Side {
             bolt: false,
             ops: None,
+            closing: None,
             session: Session::default(),
             id: None,
             shown: PairingView::Idle,
             refreshing: false,
             fresh: BTreeSet::new(),
             first_read: None,
+            resetup: BTreeMap::new(),
         }
     }
 
@@ -61,6 +68,24 @@ impl Side {
 
 fn valid_slot(index: u8) -> bool {
     (1..=MAX_SLOTS).contains(&index)
+}
+
+/// The retry of the first read at `now`: what is left of it, and whether to read now. Only a
+/// read really asked for uses up a try; one already under way is waited for.
+fn first_read_step(
+    (left, due): (u32, Instant),
+    now: Instant,
+    busy: bool,
+) -> (Option<(u32, Instant)>, bool) {
+    let later = now + START_READ_RETRY;
+    match (now < due, busy) {
+        (true, _) => (Some((left, due)), false),
+        (false, true) => (Some((left, later)), false),
+        (false, false) => (
+            left.checked_sub(1).filter(|n| *n > 0).map(|n| (n, later)),
+            true,
+        ),
+    }
 }
 
 /// The list was never read, or it lacks the device: it is out of date.
@@ -113,16 +138,12 @@ impl Worker {
 
     /// Time for the next try of a first read that failed.
     fn first_read_tick(&mut self) {
-        let Some((left, due)) = self.pair.first_read else {
+        let Some(first) = self.pair.first_read else {
             return;
         };
-        let now = Instant::now();
-        if now < due {
-            return;
-        }
-        let again = left.checked_sub(1).filter(|n| *n > 0);
-        self.pair.first_read = again.map(|n| (n, now + START_READ_RETRY));
-        if !self.pair.refreshing {
+        let (next, ask) = first_read_step(first, Instant::now(), self.pair.refreshing);
+        self.pair.first_read = next;
+        if ask {
             self.ask_for_list();
         }
     }
@@ -153,10 +174,27 @@ impl Worker {
         let stale = stale_slots(&known, running, list, &self.pair.fresh);
         self.pair.fresh.clear();
         for (index, set_up) in stale {
+            if set_up && self.pair.resetup.contains_key(&index) {
+                self.keep_clashing(index);
+                continue;
+            }
             self.drop_slot(index);
             if set_up {
+                self.pair.resetup.insert(index, false);
                 self.set_up(index, MAX_RETRIES);
             }
+        }
+    }
+
+    /// The receiver lists another unit id for the device than the device gives, after it was
+    /// set up once more: it keeps working, and is not said to be unpaired.
+    fn keep_clashing(&mut self, index: u8) {
+        if self.pair.resetup.insert(index, true) != Some(true) {
+            eprintln!("hidrad: the receiver and the device in slot {index} disagree on its id");
+        }
+        let id = self.known.get(&index).map(|k| k.id.clone());
+        if let Some(id) = id {
+            lock(&self.state).note_direct(&id);
         }
     }
 
@@ -226,6 +264,13 @@ impl Worker {
             }
             (list, _) => list,
         };
+        // Whatever a link-up since said: a list with nothing in the slot lets the device go.
+        if list
+            .as_ref()
+            .is_ok_and(|l| l.iter().all(|p| p.slot != slot))
+        {
+            self.drop_slot(slot);
+        }
         self.refreshed(None, list);
     }
 
@@ -238,7 +283,10 @@ impl Worker {
                     Command::StartDiscovery => Op::Discover,
                     Command::Pair(found) => Op::Pair(found),
                     Command::Cancel { pairing } => Op::Cancel { pairing },
-                    Command::ReadList => Op::Refresh { id: want_id },
+                    Command::ReadList => {
+                        self.pair.fresh.clear();
+                        Op::Refresh { id: want_id }
+                    }
                 };
                 ops.push(Job::new(epoch, op));
             }
@@ -280,6 +328,7 @@ impl Worker {
         }
         if online {
             self.pair.fresh.insert(index);
+            self.pair.resetup.remove(&index);
         }
         let commands = self.pair.session.link(index, online, Instant::now());
         self.run_commands(commands);
@@ -342,6 +391,7 @@ impl Worker {
             _ if self.pair.session.active() => refuse(&reply, Refused::Invalid(ERR_BUSY.into())),
             None => refuse(&reply, Refused::Io("no receiver".into())),
             Some(ops) => {
+                self.pair.fresh.clear();
                 let deadline = Instant::now() + REPLY_WITHIN;
                 let op = Op::Unpair {
                     slot,
@@ -382,8 +432,8 @@ impl Worker {
     }
 
     /// For the stop: a session under way is cancelled on the receiver, and so is one that was
-    /// only asked to be cancelled; the wait for the receiver to be closed is bounded. Nothing
-    /// else is written to the receiver after this.
+    /// only asked to be cancelled. Nothing waits here: the undo comes first, and
+    /// `receiver_closed` then waits for the receiver thread.
     pub(super) fn receiver_stop(&mut self) {
         let commands = self.pair.session.stop();
         self.publish_session();
@@ -392,10 +442,18 @@ impl Worker {
         };
         if let Some(Command::Cancel { pairing }) = commands.first() {
             let epoch = self.pair.session.epoch();
-            ops.push_first(Job::new(epoch, Op::Release { pairing: *pairing }));
+            ops.push_first(Job::new(epoch, Op::Cancel { pairing: *pairing }));
         }
-        // On a timeout the cancel is still to be written: the undo goes on.
-        ops.finish(STOP_CANCEL_WAIT);
+        ops.close();
+        self.pair.closing = Some((ops, Instant::now() + STOP_CLOSE_WITHIN));
+    }
+
+    /// For the stop, after the undo: waits for the receiver thread to write its cancels, as
+    /// long as the stop can. A receiver that does not answer closes by its own timeout.
+    pub(super) fn receiver_closed(&mut self) {
+        if let Some((ops, until)) = self.pair.closing.take() {
+            ops.finish(until.saturating_duration_since(Instant::now()));
+        }
     }
 
     /// The worker ends without a stop, a panic for one: the session ends with it and the
@@ -405,7 +463,7 @@ impl Worker {
             && let Some(ops) = &self.pair.ops
         {
             let epoch = self.pair.session.epoch();
-            ops.push_first(Job::new(epoch, Op::Release { pairing: true }));
+            ops.push_first(Job::new(epoch, Op::Cancel { pairing: true }));
         }
         self.receiver_gone();
     }
@@ -444,6 +502,7 @@ impl Worker {
 
     fn ask_for_list(&mut self) {
         self.pair.refreshing = true;
+        self.pair.fresh.clear();
         let want_id = self.pair.id.is_none();
         if let Some(ops) = &self.pair.ops {
             ops.push(Job::new(0, Op::Refresh { id: want_id }));
@@ -468,6 +527,23 @@ mod tests {
 
     fn stale(known: &[(u8, &str)], running: Option<u8>, list: &[Paired]) -> Vec<(u8, bool)> {
         stale_slots(known, running, list, &BTreeSet::new())
+    }
+
+    #[test]
+    fn a_try_of_the_first_read_is_used_up_by_a_read_asked_for() {
+        let now = Instant::now();
+        let first = (2, now);
+        // A read is under way: nothing is asked, no try is lost, it is looked at again later.
+        let (next, ask) = first_read_step(first, now, true);
+        assert_eq!((next.map(|n| n.0), ask), (Some(2), false));
+        // Not due yet.
+        let (next, ask) = first_read_step((2, now + Duration::from_secs(1)), now, false);
+        assert_eq!((next.map(|n| n.0), ask), (Some(2), false));
+        // Asked: one try less, and the last one leaves nothing.
+        let (next, ask) = first_read_step(first, now, false);
+        assert_eq!((next.map(|n| n.0), ask), (Some(1), true));
+        let (next, ask) = first_read_step((1, now), now, false);
+        assert_eq!((next, ask), (None, true));
     }
 
     #[test]

@@ -301,8 +301,9 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
 - Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers and has not been tried against a real receiver.
 - A receiver that does not answer holds up the requests that wait behind it: a DPI, SmartShift or host action, and a device's setup, for 2 s each. Key and scroll actions do not wait.
-- Stopping the service in the middle of a pairing, or right after a cancel, closes it on the receiver first, within the 3 s a stop has: a request under way can take 2 s to give up, and the stop waits 2.3 s for it before the cancel is written. When the receiver does not answer, the stop goes on without it.
-- A receiver that does not answer the first read at start is asked again 3 times, 2 s apart.
+- Stopping the service in the middle of a pairing, or right after a cancel, closes it on the receiver too, but the undo of the diversions comes first and does not wait for it. A request to the receiver that is under way (a receiver that does not answer) holds the channel for 2 s at most, so the undo starts within 2 s of the stop whatever the receiver does; the cancel is written without waiting for an answer, and the stop waits for it only until 2.5 s are over. A receiver that was not closed closes by its own timeout.
+- A receiver that does not answer the first read at start is asked again 3 times, 2 s apart (a read that is under way does not count as one).
+- If the receiver lists another unit id for a device than the device gives, the device is set up once more, then left working and online; its `paired` is left out of the view (unknown), as for a device that came through no receiver, and one line is logged.
 - A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
 - A receiver plugged in is found within 3 s, by polling.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.

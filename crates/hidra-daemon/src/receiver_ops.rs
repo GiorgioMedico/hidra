@@ -41,11 +41,10 @@ pub enum Op {
     },
     Discover,
     Pair(Found),
+    /// Closes the receiver's discovery, and its pairing if `pairing`. Written without waiting
+    /// for the answers: nothing needs them (the notices tell the rest), and a wait would hold
+    /// the channel's writer lock against the undo of a stop.
     Cancel {
-        pairing: bool,
-    },
-    /// Like `Cancel`, written without waiting for the answers: for the stop.
-    Release {
         pairing: bool,
     },
     Unpair {
@@ -76,7 +75,7 @@ impl Job {
 
     /// What closes the receiver survives the stop of the thread and the clearing of the queue.
     fn closes(&self) -> bool {
-        matches!(self.op, Op::Cancel { .. } | Op::Release { .. })
+        matches!(self.op, Op::Cancel { .. })
     }
 }
 
@@ -228,8 +227,9 @@ impl Cooldown {
         }
     }
 
-    /// Waits until the cooldown is over. False when the stop or a cancel cuts it short: what
-    /// waited is not done then.
+    /// Waits until the cooldown is over. False when the stop cuts it short: what waited is not
+    /// done then. A cancel does not: it is written when its turn comes, and a read that waited
+    /// for its cooldown still wants to be done.
     fn wait(&self, queue: &Queue) -> bool {
         let Some(at) = self.0 else {
             return true;
@@ -241,7 +241,7 @@ impl Cooldown {
             if left.is_zero() {
                 return true;
             }
-            if inner.closed || inner.jobs.iter().any(Job::closes) {
+            if inner.closed {
                 return false;
             }
             inner = queue
@@ -306,10 +306,6 @@ fn execute(channel: &Channel, queue: &Queue, op: Op, cooldown: &mut Cooldown) ->
             Some(What::Paired(outcome(&r)))
         }
         Op::Cancel { pairing } => {
-            cancel(channel, pairing);
-            None
-        }
-        Op::Release { pairing } => {
             if let Err(e) = proto::cancel_nowait(channel, pairing) {
                 eprintln!("hidrad: cannot close the receiver: {e}");
             }
@@ -338,16 +334,6 @@ fn execute(channel: &Channel, queue: &Queue, op: Op, cooldown: &mut Cooldown) ->
             let _ = reply.send(r);
             None
         }
-    }
-}
-
-/// A receiver that cannot close is logged, not shown: the caller can do nothing about it.
-fn cancel(channel: &Channel, pairing: bool) {
-    if pairing && let Err(e) = proto::cancel_pairing(channel) {
-        eprintln!("hidrad: cannot close the receiver's pairing: {e}");
-    }
-    if let Err(e) = proto::cancel_discovery(channel) {
-        eprintln!("hidrad: cannot close the receiver's discovery: {e}");
     }
 }
 

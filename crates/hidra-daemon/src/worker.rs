@@ -639,7 +639,7 @@ impl Worker {
         for index in known {
             self.release_held(index);
         }
-        // Before the undo: the receiver ends closed.
+        // Before the undo, which does not wait for it: the receiver ends closed.
         self.receiver_stop();
         self.stop_done = Some(done);
         self.undo_when_idle();
@@ -662,6 +662,7 @@ impl Worker {
                 }
             }
         }
+        self.receiver_closed();
         // Fails only when the caller stopped waiting for the answer.
         let _ = done.send(());
     }

@@ -433,6 +433,32 @@ fn start_with(
     rig
 }
 
+fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
+    Sim(Arc::new(Mutex::new(Mouse {
+        known: recorded(),
+        wire: Some(wire),
+        up: true,
+        diverted: BTreeSet::new(),
+        dpi: None,
+        thumb: false,
+        thumb_inverted: false,
+        pressed: BTreeSet::new(),
+        requests: 0,
+        writes: Vec::new(),
+        pings: 0,
+        fail: false,
+        fail_control: None,
+        refuse_control: None,
+        refuse_divert: None,
+        hook: None,
+        receiver: SimReceiver::default(),
+        switched: Vec::new(),
+        unit: None,
+        silent_hosts: false,
+        latency: Duration::ZERO,
+    })))
+}
+
 fn rig(
     path: PathBuf,
     at: usize,
@@ -455,29 +481,7 @@ fn rig(
     state.set_output(Executor::new(Box::new(keys.clone())));
     let state = Arc::new(Mutex::new(state));
     let (wire, to_host) = mpsc::channel();
-    let sim = Sim(Arc::new(Mutex::new(Mouse {
-        known: recorded(),
-        wire: Some(wire),
-        up: true,
-        diverted: BTreeSet::new(),
-        dpi: None,
-        thumb: false,
-        thumb_inverted: false,
-        pressed: BTreeSet::new(),
-        requests: 0,
-        writes: Vec::new(),
-        pings: 0,
-        fail: false,
-        fail_control: None,
-        refuse_control: None,
-        refuse_divert: None,
-        hook: None,
-        receiver: SimReceiver::default(),
-        switched: Vec::new(),
-        unit: None,
-        silent_hosts: false,
-        latency: Duration::ZERO,
-    })));
+    let sim = new_sim(wire);
     let (s, st) = (sim.clone(), state.clone());
     {
         let mut mouse = sim.mouse();
