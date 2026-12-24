@@ -53,6 +53,39 @@ pub fn names(dev: &Device) -> Result<Vec<Option<String>>> {
         .collect()
 }
 
+/// One Easy-Switch host channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Channel {
+    /// The device has a computer on this channel (the status of HOSTS INFO fn1).
+    pub paired: bool,
+    /// What the device stored; `None` for no name, or when it cannot report names.
+    pub name: Option<String>,
+}
+
+/// One entry per host channel, with whether it is paired. A device that cannot report names
+/// still tells what is paired.
+pub fn channels(dev: &Device) -> Result<Vec<Channel>> {
+    let r = dev.call(HOSTS_INFO, FN_INFO, &[])?;
+    let (flags, count) = (r[0], r[2]);
+    let infos = (0..count)
+        .map(|host| dev.call(HOSTS_INFO, FN_HOST, &[host]))
+        .collect::<Result<Vec<_>>>()?;
+    infos
+        .iter()
+        .zip(0..)
+        .map(|(info, host)| {
+            let name = match flags & CAP_HOST_NAMES {
+                0 => None,
+                _ => host_name(dev, host, info)?,
+            };
+            Ok(Channel {
+                paired: info[1] != 0,
+                name,
+            })
+        })
+        .collect()
+}
+
 /// `info` is the fn1 reply: `[host, status, bus, pages, name_len, name_max]`.
 fn host_name(dev: &Device, host: u8, info: &[u8; 16]) -> Result<Option<String>> {
     let (status, name_len) = (info[1], usize::from(info[4]));

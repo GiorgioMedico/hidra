@@ -1,0 +1,638 @@
+use evdev::{EventType, InputEvent};
+use hidpp::Channel;
+use hidpp::receiver::BOLT_PRODUCT_ID;
+use hidra_config::{Action, Config};
+use hidra_daemon::dbus::HidraApi;
+use hidra_daemon::exec::Executor;
+use hidra_daemon::output::Output;
+use hidra_daemon::state::State;
+use hidra_daemon::worker::{WorkerMsg, run};
+use std::collections::{BTreeSet, HashMap};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const TRACES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../hidpp/tests/traces");
+const ID: &str = "12345678";
+const WAIT: Duration = Duration::from_secs(5);
+/// More requests than the longest scenario makes.
+const MAX_REQUESTS: usize = 1000;
+/// Bindable controls: middle, back, forward, gesture, wheel mode.
+const CIDS: [u16; 5] = [0x52, 0x53, 0x56, 0xC3, 0xC4];
+
+/// The writes, by feature index and function (with our software id).
+const SET_DPI: [u8; 2] = CONFIRMED[0];
+/// Feature index and function (with our software id) of the writes the mouse remembers.
+const SET_CONTROL: [u8; 2] = [0x09, 0x3B];
+const GET_THUMB: [u8; 2] = [0x10, 0x1B];
+const SET_THUMB: [u8; 2] = [0x10, 0x2B];
+/// Writes it only confirms: DPI, SmartShift, main wheel.
+const CONFIRMED: [[u8; 2]; 3] = [[0x0D, 0x3B], [0x0E, 0x1B], [0x0F, 0x2B]];
+const PING: [u8; 2] = [0x00, 0x1B];
+/// CHANGE HOST fn1 (feature index 0x0A in the recorded mouse): the write that sends it away.
+const SWITCH_HOST: [u8; 2] = [0x0A, 0x1B];
+/// Device index of the receiver itself.
+const RECEIVER: u8 = 0xFF;
+const DIVERT: u8 = 1;
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Profiles for the example device: `TERM` changes the DPI and two controls, `TERM2` the
+/// same controls and another DPI, `PAN` one control, `BAD` has a DPI the mouse cannot take and a binding on left click.
+const TERM: &str = "term.desktop";
+const TERM2: &str = "term2.desktop";
+const SAME: &str = "same.desktop";
+const THUMB: &str = "thumb.desktop";
+const PAN: &str = "pan.desktop";
+const BAD: &str = "bad.desktop";
+const APPS: &str = r#"
+[devices.12345678.apps."term.desktop"]
+name = "Terminal"
+[devices.12345678.apps."term.desktop".settings]
+dpi = 800
+[devices.12345678.apps."term.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_C"]
+[devices.12345678.apps."term.desktop".settings.buttons."0x0053"]
+type = "default"
+
+[devices.12345678.apps."term2.desktop"]
+name = "Terminal 2"
+[devices.12345678.apps."term2.desktop".settings]
+dpi = 900
+[devices.12345678.apps."term2.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_LEFTCTRL", "KEY_C"]
+[devices.12345678.apps."term2.desktop".settings.buttons."0x0053"]
+type = "default"
+
+[devices.12345678.apps."thumb.desktop"]
+name = "Thumb"
+[devices.12345678.apps."thumb.desktop".settings.thumbwheel]
+inverted = true
+interval = 2
+
+[devices.12345678.apps."same.desktop"]
+name = "Same"
+[devices.12345678.apps."same.desktop".settings]
+dpi = 1500
+
+[devices.12345678.apps."pan.desktop"]
+name = "Pan"
+[devices.12345678.apps."pan.desktop".settings.buttons."0x0056"]
+type = "pan"
+
+[devices.12345678.apps."bad.desktop"]
+name = "Bad"
+[devices.12345678.apps."bad.desktop".settings]
+dpi = 1525
+[devices.12345678.apps."bad.desktop".settings.buttons."0x0052"]
+type = "keys"
+keys = ["KEY_B"]
+[devices.12345678.apps."bad.desktop".settings.buttons."0x0050"]
+type = "keys"
+keys = ["KEY_A"]
+"#;
+
+struct Mouse {
+    /// Recorded request, recorded reply.
+    known: HashMap<Vec<u8>, Vec<u8>>,
+    /// To the host; `None` once the receiver is unplugged.
+    wire: Option<Sender<Vec<u8>>>,
+    up: bool,
+    diverted: BTreeSet<u16>,
+    dpi: Option<u16>,
+    thumb: bool,
+    thumb_inverted: bool,
+    pressed: BTreeSet<u16>,
+    requests: usize,
+    /// What was written to it, as sent: DPI, SmartShift, main wheel, controls and thumb wheel.
+    writes: Vec<Vec<u8>>,
+    /// Pings of the mouse: each reading of its feature table starts with one.
+    pings: usize,
+    /// The next request ends in an error.
+    fail: bool,
+    /// The next write to this control ends in an error.
+    fail_control: Option<u16>,
+    /// Every write to this control ends in an error.
+    refuse_control: Option<u16>,
+    /// Every write that diverts this control ends in an error; undiverting it works.
+    refuse_divert: Option<u16>,
+    /// Called once, when that many requests have come, before the answer.
+    hook: Option<(usize, Hook)>,
+    receiver: SimReceiver,
+    /// The Easy-Switch channels (0-based) the mouse was sent to.
+    switched: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct Sim(Arc<Mutex<Mouse>>);
+
+fn describe(write: &[u8]) -> String {
+    match [write[2], write[3]] {
+        SET_DPI => format!("dpi {}", u16::from_be_bytes([write[5], write[6]])),
+        SET_CONTROL => {
+            let cid = u16::from_be_bytes([write[4], write[5]]);
+            let (divert, raw) = (write[6] & DIVERT != 0, write[6] & 0x10 != 0);
+            let how = match (divert, raw) {
+                (false, _) => "undivert",
+                (true, false) => "divert",
+                (true, true) => "divert raw",
+            };
+            format!("control {cid:X} {how}")
+        }
+        SET_THUMB => "thumb".to_string(),
+        [index, _] => format!("write {index:X}"),
+    }
+}
+
+fn long(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = bytes.to_vec();
+    frame.resize(20, 0);
+    frame
+}
+
+fn recorded() -> HashMap<Vec<u8>, Vec<u8>> {
+    let names = "mx3s_slots recorded/fw recorded/name recorded/controls recorded/hosts \
+                 recorded/dpi_list recorded/dpi recorded/smartshift recorded/hires recorded/battery";
+    let mut known = HashMap::new();
+    for name in names.split_whitespace() {
+        let text = std::fs::read_to_string(format!("{TRACES}/{name}.trace")).unwrap();
+        let mut request = Vec::new();
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let (dir, hex) = line.split_at(1);
+            let bytes = hex.split_whitespace();
+            let frame = bytes.map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+            if dir == ">" {
+                request = frame;
+            } else {
+                known.entry(request.clone()).or_insert(frame);
+            }
+        }
+    }
+    known
+}
+
+impl Mouse {
+    /// The writes as text, `dpi 800`, `control 52 divert raw`, `thumb`, in order, and forgotten.
+    fn take_writes(&mut self) -> Vec<String> {
+        let writes = std::mem::take(&mut self.writes);
+        writes.iter().map(|w| describe(w)).collect()
+    }
+
+    /// The last DPI written.
+    fn dpi(&self) -> Option<u16> {
+        self.dpi
+    }
+
+    fn send(&self, frame: Vec<u8>) {
+        if let Some(wire) = &self.wire {
+            let _ = wire.send(frame);
+        }
+    }
+
+    /// What the simulated mouse (or receiver) says to `request`; empty for no answer.
+    fn answer(&mut self, request: &[u8]) -> Vec<u8> {
+        let what = [request[2], request[3]];
+        if request[1] == RECEIVER {
+            return self.receiver.answer(request, self.up);
+        }
+        if (2..=6).contains(&request[1]) && !self.known.contains_key(request) {
+            // Another device of the receiver: away.
+            return vec![0x10, request[1], 0x8F, what[0], what[1], 0x04, 0];
+        }
+        if request[1] == 1 && self.receiver.slots[0].is_none() {
+            // HID++ 1.0 error: resource error, as for an empty slot.
+            return vec![0x10, 1, 0x8F, what[0], what[1], 0x09, 0];
+        }
+        if request[1] == 1 && !self.up {
+            // HID++ 1.0 error: connection request failed.
+            return vec![0x10, 1, 0x8F, what[0], what[1], 0x04, 0];
+        }
+        if request[1] == 1 && what == SWITCH_HOST {
+            // The mouse leaves for another computer and never answers.
+            self.switched.push(request[4]);
+            return Vec::new();
+        }
+        let control = u16::from_be_bytes([request[4], request[5]]);
+        let control_write = what == SET_CONTROL;
+        let failing = control_write && self.fail_control == Some(control);
+        let refusing = control_write
+            && (self.refuse_control == Some(control)
+                || (self.refuse_divert == Some(control) && request[6] & DIVERT != 0));
+        if std::mem::take(&mut self.fail)
+            || refusing
+            || (failing && self.fail_control.take().is_some())
+        {
+            // HID++ 2.0 error: hardware error.
+            return long(&[0x11, 1, 0xFF, what[0], what[1], 0x04]);
+        }
+        self.pings += usize::from(request[1] == 1 && what == PING);
+        if [SET_CONTROL, SET_THUMB].contains(&what) || CONFIRMED.contains(&what) {
+            self.writes.push(request.to_vec());
+            if what == SET_DPI {
+                self.dpi = Some(u16::from_be_bytes([request[5], request[6]]));
+            }
+        }
+        if what == SET_CONTROL {
+            let cid = u16::from_be_bytes([request[4], request[5]]);
+            if request[6] & DIVERT == 0 {
+                self.diverted.remove(&cid);
+            } else {
+                self.diverted.insert(cid);
+            }
+            request.to_vec()
+        } else if what == SET_THUMB {
+            self.thumb = request[4] == 1;
+            self.thumb_inverted = request[5] == 1;
+            request.to_vec()
+        } else if what == GET_THUMB {
+            long(&[
+                0x11,
+                1,
+                0x10,
+                0x1B,
+                u8::from(self.thumb),
+                u8::from(self.thumb_inverted),
+            ])
+        } else if CONFIRMED.contains(&what) {
+            request.to_vec()
+        } else {
+            let reply = self.known.get(request);
+            reply
+                .unwrap_or_else(|| panic!("never recorded: {request:02X?}"))
+                .clone()
+        }
+    }
+
+    /// The diverted controls that are down: what the mouse reports.
+    fn report_buttons(&self) {
+        let mut frame = vec![0x11, 1, 0x09, 0];
+        let held = self.pressed.intersection(&self.diverted).take(4);
+        frame.extend(held.flat_map(|cid| cid.to_be_bytes()));
+        self.send(long(&frame));
+    }
+
+    fn set_link(&mut self, up: bool) {
+        self.up = up;
+        if !up {
+            // As after a power cycle.
+            self.diverted.clear();
+            self.thumb = false;
+        }
+        self.send(vec![0x10, 1, 0x41, 0x10, if up { 0 } else { 0x40 }, 0, 0]);
+    }
+
+    fn press(&mut self, cid: u16, down: bool) {
+        let changed = if down {
+            self.pressed.insert(cid)
+        } else {
+            self.pressed.remove(&cid)
+        };
+        if changed && self.up && self.diverted.contains(&cid) {
+            self.report_buttons();
+        }
+    }
+}
+
+struct ToHost(Receiver<Vec<u8>>);
+
+impl Read for ToHost {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Ok(frame) = self.0.recv() else {
+            return Ok(0);
+        };
+        buf[..frame.len()].copy_from_slice(&frame);
+        Ok(frame.len())
+    }
+}
+
+impl Write for Sim {
+    fn write(&mut self, request: &[u8]) -> io::Result<usize> {
+        let hook = {
+            let mut mouse = self.mouse();
+            mouse.requests += 1;
+            let n = mouse.requests;
+            mouse.hook.take_if(|(at, _)| *at == n)
+        };
+        if let Some((_, call)) = hook {
+            call();
+        }
+        let mut mouse = self.mouse();
+        let reply = mouse.answer(request);
+        if !reply.is_empty() {
+            mouse.send(reply);
+        }
+        Ok(request.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sim {
+    fn mouse(&self) -> MutexGuard<'_, Mouse> {
+        self.0.lock().unwrap()
+    }
+}
+
+/// The keys that are down.
+#[derive(Clone, Default)]
+struct Keys {
+    down: Arc<Mutex<BTreeSet<u16>>>,
+    /// The next key event panics, in the worker.
+    panic: Arc<AtomicBool>,
+}
+
+impl Output for Keys {
+    fn emit(&mut self, events: &[InputEvent]) -> io::Result<()> {
+        assert!(!self.panic.swap(false, SeqCst), "asked for by the test");
+        let mut down = self.down.lock().unwrap();
+        for e in events.iter().filter(|e| e.event_type() == EventType::KEY) {
+            if e.value() == 0 {
+                down.remove(&e.code());
+            } else {
+                down.insert(e.code());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Keys {
+    fn down(&self) -> BTreeSet<u16> {
+        self.down.lock().unwrap().clone()
+    }
+}
+
+struct Rig {
+    sim: Sim,
+    keys: Keys,
+    state: Arc<Mutex<State>>,
+    api: Arc<HidraApi>,
+    /// `DeviceChanged` signals.
+    changes: Arc<AtomicUsize>,
+    worker: JoinHandle<()>,
+}
+
+/// A worker that has just started on the simulated mouse, with the example config. `hook` is
+/// called at request number `at`.
+fn start(
+    test: &str,
+    at: usize,
+    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+) -> Rig {
+    let dir = std::env::temp_dir().join(format!("hidra-sim-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    rig(dir.join("config.toml"), at, hook)
+}
+
+fn rig(
+    path: PathBuf,
+    at: usize,
+    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+) -> Rig {
+    let text = [
+        include_str!("../../../../tests/fixtures/example-config.toml"),
+        APPS,
+    ]
+    .concat();
+    let config: Config = toml::from_str(&text).unwrap();
+    let keys = Keys::default();
+    let changes = Arc::new(AtomicUsize::new(0));
+    let count = changes.clone();
+    let on_change = move |_: &str| {
+        count.fetch_add(1, SeqCst);
+    };
+    let mut state = State::new(config, path, false, Box::new(on_change));
+    state.set_output(Executor::new(Box::new(keys.clone())));
+    let state = Arc::new(Mutex::new(state));
+    let (wire, to_host) = mpsc::channel();
+    let sim = Sim(Arc::new(Mutex::new(Mouse {
+        known: recorded(),
+        wire: Some(wire),
+        up: true,
+        diverted: BTreeSet::new(),
+        dpi: None,
+        thumb: false,
+        thumb_inverted: false,
+        pressed: BTreeSet::new(),
+        requests: 0,
+        writes: Vec::new(),
+        pings: 0,
+        fail: false,
+        fail_control: None,
+        refuse_control: None,
+        refuse_divert: None,
+        hook: None,
+        receiver: SimReceiver::default(),
+        switched: Vec::new(),
+    })));
+    let (s, st) = (sim.clone(), state.clone());
+    sim.mouse().hook = Some((at, Box::new(move || hook(&s, &st))));
+    let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
+    let st = state.clone();
+    Rig {
+        sim,
+        keys,
+        changes,
+        api: Arc::new(HidraApi::new(state.clone())),
+        state,
+        worker: thread::spawn(move || run(channel, BOLT_PRODUCT_ID, st)),
+    }
+}
+
+impl Rig {
+    fn online(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.live.get(ID).is_some_and(|l| l.online)
+    }
+
+    /// The diversion and the DPI of the mouse are those the config asks for, for the
+    /// application in front.
+    fn as_configured(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let device = &state.config.devices[ID];
+        let app = state
+            .active_app
+            .as_deref()
+            .and_then(|a| Some((a, &device.apps.get(a)?.settings)));
+        let caps = state.live.get(ID).and_then(|l| l.caps.as_ref());
+        let Some(caps) = caps else { return false };
+        let wanted = hidra_daemon::profiles::clean(&device.default, app, caps).effective;
+        let bound = wanted
+            .buttons
+            .iter()
+            .filter(|(_, a)| **a != Action::Default);
+        let cid = |key: &String| u16::from_str_radix(key.trim_start_matches("0x"), 16).unwrap();
+        let want: BTreeSet<u16> = bound.map(|(key, _)| cid(key)).collect();
+        let mouse = self.sim.mouse();
+        mouse.thumb && mouse.diverted == want && mouse.dpi() == wanted.dpi
+    }
+
+    /// Waits for `done`; `what` says where it did not come.
+    fn wait(&self, what: &str, done: impl Fn(&Rig) -> bool) {
+        let begin = Instant::now();
+        while !done(self) {
+            let mouse = self.sim.mouse();
+            assert!(
+                begin.elapsed() < WAIT,
+                "{what}: up {}, online {}, diverted {:X?}, keys {:?}",
+                mouse.up,
+                self.online(),
+                mouse.diverted,
+                self.keys.down()
+            );
+            drop(mouse);
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    fn unplug(self) {
+        self.sim.mouse().wire = None;
+        self.worker.join().unwrap();
+        assert_eq!(self.keys.down(), BTreeSet::new(), "keys left down");
+        let state = self.state.lock().unwrap();
+        assert!(state.live.values().all(|l| !l.online && l.handle.is_none()));
+    }
+
+    fn requests(&self) -> usize {
+        self.sim.mouse().requests
+    }
+
+    fn hook_was_called(&self) -> bool {
+        self.sim.mouse().hook.is_none()
+    }
+}
+
+fn bind(cid: u16, action: &str) -> String {
+    format!(r#"{{"buttons":{{"0x{cid:04X}":{action}}}}}"#)
+}
+
+/// Asks for the stop as `startup::shutdown` does, without waiting.
+fn ask_stop(state: &Mutex<State>, done: &Sender<()>) {
+    let mut state = state.lock().unwrap();
+    state.stopping = true;
+    for worker in &state.workers {
+        let done = done.clone();
+        worker.send(WorkerMsg::Shutdown { done }).unwrap();
+    }
+}
+
+
+/// A paired device in a slot of the simulated receiver.
+#[derive(Clone)]
+struct SimPaired {
+    unit: [u8; 4],
+    kind: u8,
+    name: String,
+    connected: bool,
+}
+
+/// The Bolt receiver: its six slots, its notification flags, and whether a discovery or a
+/// pairing is open. It answers what the pairing code asks and never raises a notification by
+/// itself: a test plays the part of the receiver's firmware with `Mouse::send`.
+struct SimReceiver {
+    id: [u8; 16],
+    slots: [Option<SimPaired>; 6],
+    flags: [u8; 3],
+    discovery_open: bool,
+    pairing_open: bool,
+    /// No request to the receiver is answered.
+    silent: bool,
+    /// Registers written, as sent, other than the flags.
+    writes: Vec<Vec<u8>>,
+}
+
+fn paired(unit: [u8; 4], kind: u8, name: &str, connected: bool) -> Option<SimPaired> {
+    Some(SimPaired {
+        unit,
+        kind,
+        name: name.to_string(),
+        connected,
+    })
+}
+
+impl Default for SimReceiver {
+    /// As recorded: slot 1 the mouse, 2 to 4 paired but away, 5 and 6 empty.
+    fn default() -> SimReceiver {
+        SimReceiver {
+            id: [0xAB; 16],
+            slots: [
+                paired([0x12, 0x34, 0x56, 0x78], 2, "MX Master 3S", true),
+                paired([0xA0, 0, 0, 2], 1, "Keys", false),
+                paired([0xA0, 0, 0, 3], 2, "Mouse", false),
+                paired([0xA0, 0, 0, 4], 3, "Pad", false),
+                None,
+                None,
+            ],
+            flags: [0, 1, 0],
+            discovery_open: false,
+            pairing_open: false,
+            silent: false,
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl SimReceiver {
+    fn answer(&mut self, request: &[u8], mouse_up: bool) -> Vec<u8> {
+        if self.silent {
+            return Vec::new();
+        }
+        let (sub, register) = (request[2], request[3]);
+        let echo = request.to_vec();
+        match (sub, register) {
+            (0x81, 0x00) => vec![0x10, 0xFF, 0x81, 0, self.flags[0], self.flags[1], self.flags[2]],
+            (0x80, 0x00) => {
+                self.flags = [request[4], request[5], request[6]];
+                echo
+            }
+            (0x83, 0xFB) => long(&[&[0x11, 0xFF, 0x83, 0xFB][..], &self.id].concat()),
+            (0x83, 0xB5) => self.info(request[4], mouse_up),
+            (0x80, 0xC0) => {
+                self.discovery_open = request[5] == 1;
+                self.writes.push(echo.clone());
+                echo
+            }
+            (0x82, 0xC1) => self.pairing(&echo),
+            other => panic!("the simulated receiver does not know {other:02X?}"),
+        }
+    }
+
+    fn info(&self, selector: u8, mouse_up: bool) -> Vec<u8> {
+        let empty = vec![0x10, 0xFF, 0x8F, 0x83, 0xB5, 0x08, 0];
+        let slot = usize::from(selector & 0x0F);
+        let Some(Some(p)) = slot.checked_sub(1).and_then(|i| self.slots.get(i)) else {
+            return empty;
+        };
+        let connected = p.connected || (slot == 1 && mouse_up);
+        let mut frame = vec![0x11, 0xFF, 0x83, 0xB5, selector];
+        if selector & 0xF0 == 0x50 {
+            let flags = p.kind | if connected { 0 } else { 0x40 };
+            frame.extend([flags, 0x34, 0xB0]);
+            frame.extend(p.unit);
+            frame.extend([1, 0, 2, 0x0A, 1, 0, 0, 0]);
+        } else {
+            frame.extend([1, p.name.len() as u8]);
+            frame.extend(p.name.bytes());
+        }
+        long(&frame)
+    }
+
+    fn pairing(&mut self, request: &[u8]) -> Vec<u8> {
+        self.writes.push(request.to_vec());
+        match request[4] {
+            1 => self.pairing_open = true,
+            2 => self.pairing_open = false,
+            3 => self.slots[usize::from(request[5]) - 1] = None,
+            _ => {}
+        }
+        request.to_vec()
+    }
+}

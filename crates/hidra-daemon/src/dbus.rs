@@ -2,13 +2,16 @@
 //! `DeviceChanged` signal. Payloads are JSON (`DeviceView`, `Settings`).
 
 use crate::startup::{self, PROC_DIR};
-use crate::state::{DeviceHandle, State};
+use crate::state::{DeviceHandle, Signal, State};
 use crate::validate::{self, Caps};
 use crate::worker::{WorkerMsg, lock};
 use hidra_config::{Action, Config, GESTURE_THRESHOLD_RANGE, INTERFACE, OBJECT_PATH, Settings};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use zbus::blocking::Connection;
 use zbus::blocking::connection::Builder;
@@ -26,6 +29,7 @@ pub enum ApiError {
 }
 
 /// The API without D-Bus, so it can be tested without a bus.
+#[derive(Clone)]
 pub struct HidraApi {
     pub(crate) state: Arc<Mutex<State>>,
 }
@@ -227,6 +231,50 @@ pub(crate) const READ_ONLY: &str =
 
 const SERIALIZES: &str = "a DeviceView has only string keys and plain values";
 
+/// A result a thread is producing, and who to wake when it is there.
+struct Slot<T> {
+    value: Option<T>,
+    waker: Option<Waker>,
+}
+
+struct OffThread<T>(Arc<Mutex<Slot<T>>>);
+
+impl<T> Future for OffThread<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.value.take() {
+            Some(value) => Poll::Ready(value),
+            None => {
+                slot.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Runs `f` on a thread of its own. zbus runs every method as a task on one executor thread
+/// and a method that is not `async` blocks it, with every other call: a call that waits for
+/// the receiver awaits this instead.
+fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> OffThread<T> {
+    let slot = Arc::new(Mutex::new(Slot {
+        value: None,
+        waker: None,
+    }));
+    let mine = slot.clone();
+    // A thread that cannot start is an exhausted system: the panic ends this call only.
+    thread::spawn(move || {
+        let value = f();
+        let mut slot = mine.lock().unwrap_or_else(|e| e.into_inner());
+        slot.value = Some(value);
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    });
+    OffThread(slot)
+}
+
 /// The object served at `OBJECT_PATH`.
 pub struct Hidra1(pub HidraApi);
 
@@ -302,9 +350,55 @@ impl Hidra1 {
         self.0.undo_import()
     }
 
+    /// JSON array of `ReceiverView`: each receiver with the devices it has paired.
+    fn list_receivers(&self) -> String {
+        self.0.list_receivers()
+    }
+
+    /// Opens a pairing session on a receiver (`ListReceivers`). `Invalid("busy")` while one
+    /// is under way, `Invalid("full")` with every slot taken.
+    fn start_pairing(&self, receiver: &str) -> Result<(), ApiError> {
+        self.0.start_pairing(receiver)
+    }
+
+    /// JSON `PairingView`.
+    fn get_pairing(&self) -> String {
+        self.0.get_pairing()
+    }
+
+    /// Pairs the device the discovery listed under `key`.
+    fn choose_device(&self, key: u16) -> Result<(), ApiError> {
+        self.0.choose_device(key)
+    }
+
+    fn cancel_pairing(&self) -> Result<(), ApiError> {
+        self.0.cancel_pairing()
+    }
+
+    /// Unpairs the device with unit id `id` from `slot`; answers when the slot is no longer
+    /// its or the request was refused, after 5 s at most.
+    async fn unpair(&self, receiver: String, slot: u8, id: String) -> Result<(), ApiError> {
+        let api = self.0.clone();
+        off_thread(move || api.unpair(&receiver, slot, &id)).await
+    }
+
+    /// Sends the mouse to Easy-Switch channel `channel` (1-based): it leaves this computer.
+    async fn switch_channel(&self, id: String, channel: u8) -> Result<(), ApiError> {
+        let api = self.0.clone();
+        off_thread(move || api.switch_channel(&id, channel)).await
+    }
+
     /// Declared for introspection; emitted by `emit_changes`.
     #[zbus(signal)]
     async fn device_changed(emitter: &SignalEmitter<'_>, id: &str) -> zbus::Result<()>;
+
+    /// The pairing session changed: ask `GetPairing`.
+    #[zbus(signal)]
+    async fn pairing_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The receivers or what they list changed: ask `ListReceivers`.
+    #[zbus(signal)]
+    async fn receivers_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 /// Serves the API under `name` on the session bus and routes `State::changed`
@@ -317,16 +411,20 @@ pub fn serve(
 ) -> zbus::Result<Connection> {
     let iface = Hidra1(HidraApi::new(state.clone()));
     let conn = Builder::session()?.serve_at(OBJECT_PATH, iface)?.build()?;
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<Emit>();
     {
         let mut state = lock(state);
         // Without AllowReplacement and ReplaceExisting, zbus's defaults: a second hidrad
         // would take the name over.
         conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())?;
-        // The hook runs with the State lock held: it only queues the id.
+        // The hooks run with the State lock held: they only queue.
+        let device = tx.clone();
         state.set_on_change(Box::new(move |id| {
             // Fails only if the emitter thread is gone; it runs for the whole process.
-            let _ = tx.send(id.to_string());
+            let _ = device.send(Emit::Device(id.to_string()));
+        }));
+        state.set_on_signal(Box::new(move |signal| {
+            let _ = tx.send(Emit::Signal(signal));
         }));
         on_owned(&mut state);
     }
@@ -335,10 +433,30 @@ pub fn serve(
     Ok(conn)
 }
 
-fn emit_changes(conn: &Connection, ids: &Receiver<String>) {
-    for id in ids {
-        if let Err(e) = conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "DeviceChanged", &id) {
-            eprintln!("hidrad: cannot emit DeviceChanged for {id}: {e}");
+enum Emit {
+    Device(String),
+    Signal(Signal),
+}
+
+fn emit_changes(conn: &Connection, emits: &Receiver<Emit>) {
+    for emit in emits {
+        let sent = match &emit {
+            Emit::Device(id) => {
+                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "DeviceChanged", id)
+            }
+            Emit::Signal(Signal::Pairing) => {
+                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "PairingChanged", &())
+            }
+            Emit::Signal(Signal::Receivers) => {
+                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "ReceiversChanged", &())
+            }
+        };
+        if let Err(e) = sent {
+            let what = match &emit {
+                Emit::Device(id) => format!("DeviceChanged for {id}"),
+                Emit::Signal(s) => format!("{s:?}"),
+            };
+            eprintln!("hidrad: cannot emit {what}: {e}");
         }
     }
 }

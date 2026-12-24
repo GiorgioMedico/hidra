@@ -65,6 +65,7 @@ pub(crate) fn fixture(test: &str, online: bool, read_only: bool) -> Fixture {
         caps: Some(mx3s_caps()),
         errors: Vec::new(),
         handle: online.then_some((sender, 1)),
+        channels: None,
     };
     state.live.insert(ID.into(), live);
     let api = HidraApi::new(Arc::new(Mutex::new(state)));

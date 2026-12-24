@@ -239,6 +239,41 @@ busctl --user call io.github.giorgiomedico.Hidra.Daemon /io/github/giorgiomedico
 
 A bad binding (unknown key name, a control that cannot be diverted, gestures on a control without raw movement, `host = 9`) is skipped with a log line and listed in the device's `errors`; the rest is applied and the config file is not rewritten.
 
+### Receivers, pairing and Easy-Switch over D-Bus
+
+Logi Bolt receivers only. Every JSON below is snake_case; a program that knows only the older fields still works, because the new fields are left out when they have no value.
+
+| call | what it does |
+|---|---|
+| `ListReceivers() -> s` | JSON array of `{id, slots, devices: [{slot, id, name, kind, online}]}`: the receivers whose list was read. `slots` is 6; the receiver's `id` is what the other calls take as `receiver`, and a device's `id` is its unit id, as in `ListDevices`; `kind` is `keyboard`, `mouse`, `numpad`, `trackball`, `touchpad` or `other` |
+| `StartPairing(receiver s)` | opens the one pairing session of the service on that receiver |
+| `GetPairing() -> s` | JSON of the session, below |
+| `ChooseDevice(key q)` | pairs the device with that `key` from the list of the session |
+| `CancelPairing()` | ends the session on the receiver, or clears the result of the last one; never fails |
+| `Unpair(receiver s, slot y, id s)` | removes the device with unit id `id` from `slot`, only if it is still there |
+| `SwitchChannel(id s, channel y)` | sends the mouse to Easy-Switch channel `channel` (1 to 3); it leaves this computer |
+
+Signals: `PairingChanged()` when `GetPairing` has a new answer, `ReceiversChanged()` when `ListReceivers` has one. `DeviceChanged(id)` also goes out when a device's `paired` turns true or false.
+
+`GetPairing` answers one of these, with `state` as the tag:
+
+| `state` | other fields |
+|---|---|
+| `idle` | none |
+| `searching` | `found`: `[{key, name, kind}]`. `key` is Hidra's own number for the device, good only within this session; `name` can be empty |
+| `connecting` | `name` |
+| `passkey` | `name`, `digits` (a keyboard types them and presses Enter, otherwise `null`), `clicks` (a mouse: a list of `"left"` and `"right"` to click in order), `pressed` (how many of them the receiver has seen) |
+| `done` | `id` (the unit id, as in the list), `name` |
+| `failed` | `reason`: `timeout`, `failed`, `full`, `no-receiver` or `gone` |
+
+A `done` or `failed` stays until the next `StartPairing` or `CancelPairing`. The search lasts 30 s, and the whole session is cut off after 35 s of discovery or 60 s of silence while pairing.
+
+Errors are the usual ones. `Invalid("busy")`: a session is under way, anywhere in the service, so `StartPairing` and `Unpair` wait for it to end. `Invalid("full")`: the receiver lists 6 devices. `UnknownDevice`: no such receiver or device. `Invalid`: a slot outside 1 to 6, something that is not a unit id, a slot that holds another device or none (nothing is written), or a channel that is out of range, empty or the current one. `Io`: the receiver or the device did not answer in time.
+
+`Unpair` and `SwitchChannel` answer when the write was done or refused, after 5 s at most, and do not hold up other calls meanwhile. They never write twice. If `Unpair` ends in `Io`, read `ListReceivers`: the list is what tells. `Unpair` releases the buttons of that device, forgets what was queued for it and marks it offline; its saved settings stay.
+
+`DeviceView.paired` is `true` when a receiver's list has the device and `false` when none does; it is left out for a device that did not come through a Bolt receiver and until a list was read. An offline Bluetooth device that was not seen since the service started shows `false`. `caps.channels` is `{current, channels: [{name, paired}]}`, numbered from 1 like the `host` action, and is left out when the mouse has no Easy-Switch or could not be read.
+
 ### Safety
 
 - Left and right click are never diverted, and the cursor is never diverted, except for the raw movement of a gesture/pan/zoom button while it is held.
@@ -265,6 +300,9 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
 - The app cannot remove a device from its list.
+- Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers and has not been tried against a real receiver.
+- A receiver that does not answer holds up the requests that wait behind it: a DPI, SmartShift or host action, and a device's setup, for 2 s each. Key and scroll actions do not wait.
+- Stopping the service in the middle of a pairing cancels it on the receiver first, within the 3 s a stop has.
 - A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
 - A receiver plugged in is found within 3 s, by polling.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.

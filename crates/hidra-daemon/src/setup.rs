@@ -14,8 +14,8 @@ use hidpp::Channel;
 use hidpp::device::Device;
 use hidpp::features::battery::{self, Battery};
 use hidpp::features::dpi::{self, DpiRange};
-use hidpp::features::{THUMB_WHEEL, fw, host, name, reprog};
-use hidra_config::{GESTURE_THRESHOLD_DEFAULT, Settings};
+use hidpp::features::{CHANGE_HOST, HOSTS_INFO, THUMB_WHEEL, fw, host, name, reprog};
+use hidra_config::{ChannelView, ChannelsView, GESTURE_THRESHOLD_DEFAULT, Settings};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -193,6 +193,8 @@ impl Setup {
         profiles::note_refusals(&mut baseline, (&settings, &diverted), progress.refused);
         out.baseline = Some(baseline);
         out.written = Some(Written { settings, diverted });
+        // After the settings are applied; a failure is no error of the setup and starts no retry.
+        let channels = read_channels(&dev);
         let live = Live {
             name,
             online: true,
@@ -200,6 +202,7 @@ impl Setup {
             caps: Some(caps),
             errors: progress.errors,
             handle: Some((self.tx.clone(), self.index)),
+            channels,
         };
         let mut state = lock(&self.state);
         state.device_up(&id, live, snapshot);
@@ -335,6 +338,29 @@ fn read_caps(dev: &Device, old_range: Option<DpiRange>) -> hidpp::Result<Caps> {
         controls,
         thumb_wheel: dev.has(THUMB_WHEEL),
         hosts,
+    })
+}
+
+/// The Easy-Switch channels, 1-based; `None` when the device has none or they cannot be read.
+fn read_channels(dev: &Device) -> Option<ChannelsView> {
+    if !(dev.has(CHANGE_HOST) && dev.has(HOSTS_INFO)) {
+        return None;
+    }
+    let read = || Some((host::current(dev).ok()?, host::channels(dev).ok()?));
+    let ((count, current), channels) = read().or_else(|| {
+        eprintln!("hidrad: cannot read the Easy-Switch channels");
+        None
+    })?;
+    let consistent = usize::from(count) == channels.len() && current < count;
+    consistent.then(|| ChannelsView {
+        current: current + 1,
+        channels: channels
+            .into_iter()
+            .map(|c| ChannelView {
+                name: c.name,
+                paired: c.paired,
+            })
+            .collect(),
     })
 }
 

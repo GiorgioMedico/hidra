@@ -1,0 +1,656 @@
+//! The pairing session, the receiver's list, unpairing and Easy-Switch against the simulated
+//! receiver of `sim/common.rs`. The test plays the receiver's firmware: it raises the
+//! notifications (frames made up from the plan, not recorded) at the moments it chooses.
+
+#![allow(clippy::unwrap_used, reason = "a test helper fails like a test")]
+#![allow(dead_code, reason = "the simulator is shared with simulated.rs")]
+
+include!("sim/common.rs");
+
+use hidra_config::{PairingView, ReceiverView};
+use hidra_daemon::dbus::ApiError;
+
+const NEW_UNIT: [u8; 4] = [0xB0, 0, 0, 5];
+const NEW_ID: &str = "B0000005";
+/// Longer than the delay of a retry (1 s): nothing is tried again in this time.
+const PAST_RETRIES: Duration = Duration::from_millis(1300);
+
+fn short(sub: u8, address: u8, params: [u8; 3]) -> Vec<u8> {
+    vec![
+        0x10, RECEIVER, sub, address, params[0], params[1], params[2],
+    ]
+}
+
+fn discovery_notice(open: bool, error: u8) -> Vec<u8> {
+    short(0x53, u8::from(!open), [error, 0, 0])
+}
+
+/// The address part of a found device (0x4F).
+fn found_address(counter: u16, kind: u8, address: u8, authentication: u8) -> Vec<u8> {
+    let mut f = vec![
+        0x11,
+        RECEIVER,
+        0x4F,
+        counter as u8,
+        (counter >> 8) as u8,
+        0,
+        0,
+        kind,
+    ];
+    f.resize(10, 0);
+    f.extend([address; 6]);
+    f.resize(18, 0);
+    f.push(authentication);
+    long(&f)
+}
+
+/// The name part of a found device (0x4F).
+fn found_name(counter: u16, name: &str) -> Vec<u8> {
+    let mut f = vec![0x11, RECEIVER, 0x4F, counter as u8, (counter >> 8) as u8, 1];
+    f.push(name.len() as u8);
+    f.extend(name.bytes());
+    long(&f)
+}
+
+fn passkey_notice(digits: &str) -> Vec<u8> {
+    long(&[&[0x11, RECEIVER, 0x4D, 0][..], digits.as_bytes()].concat())
+}
+
+fn key_notice() -> Vec<u8> {
+    short(0x4E, 0, [0; 3])
+}
+
+/// The pairing status (0x54): closed, with the slot when it is paired.
+fn pairing_closed(slot: Option<u8>, error: u8) -> Vec<u8> {
+    let mut f = vec![
+        0x11,
+        RECEIVER,
+        0x54,
+        if slot.is_some() { 2 } else { 1 },
+        error,
+    ];
+    f.resize(11, 0);
+    f.push(slot.unwrap_or(0));
+    long(&f)
+}
+
+fn link_up(slot: u8) -> Vec<u8> {
+    vec![0x10, slot, 0x41, 0x10, 0, 0x34, 0xB0]
+}
+
+impl Rig {
+    fn raise(&self, frame: Vec<u8>) {
+        self.sim.mouse().send(frame);
+    }
+
+    fn receivers(&self) -> Vec<ReceiverView> {
+        serde_json::from_str(&self.api.list_receivers()).unwrap()
+    }
+
+    fn receiver_id(&self) -> String {
+        self.receivers()[0].id.clone()
+    }
+
+    fn pairing(&self) -> PairingView {
+        serde_json::from_str(&self.api.get_pairing()).unwrap()
+    }
+
+    fn wait_pairing(&self, what: &str, done: impl Fn(&PairingView) -> bool) {
+        let begin = Instant::now();
+        while !done(&self.pairing()) {
+            assert!(
+                begin.elapsed() < WAIT,
+                "{what}: pairing {:?}, receivers {:?}",
+                self.pairing(),
+                self.receivers()
+            );
+            thread::sleep(Duration::from_micros(500));
+        }
+    }
+
+    /// A rig whose mouse is set up and whose receiver is listed.
+    fn ready(test: &str) -> Rig {
+        let rig = start(test, usize::MAX, |_, _| {});
+        rig.wait("first setup", |r| r.online() && r.as_configured());
+        rig.wait("receiver listed", |r| !r.receivers().is_empty());
+        rig
+    }
+
+    fn found(&self) -> Vec<(u16, String)> {
+        match self.pairing() {
+            PairingView::Searching { found } => {
+                found.into_iter().map(|f| (f.key, f.name)).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The receiver ends a pairing: the device is in `slot`.
+    fn seat(&self, slot: usize, unit: [u8; 4], kind: u8, name: &str) {
+        self.sim.mouse().receiver.slots[slot - 1] = paired(unit, kind, name, true);
+    }
+
+    fn view(&self, id: &str) -> hidra_config::DeviceView {
+        serde_json::from_str(&self.api.get_device(id).unwrap()).unwrap()
+    }
+}
+
+/// Opens a session and has the simulated receiver find two devices; returns the keys.
+fn searching(rig: &Rig) -> Vec<u16> {
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait_pairing("searching", |v| matches!(v, PairingView::Searching { .. }));
+    rig.wait("discovery open", |r| r.sim.mouse().receiver.discovery_open);
+    rig.raise(discovery_notice(true, 0));
+    // The name before the address for the second one; the first found twice.
+    rig.raise(found_address(0x0001, 2, 0xC1, 0));
+    rig.raise(found_name(0x0102, "Slim Keys"));
+    rig.raise(found_address(0x0102, 1, 0xC2, 1));
+    rig.raise(found_name(0x0001, "Pebble"));
+    rig.raise(found_address(0x0001, 2, 0xC1, 0));
+    rig.wait("two found", |r| matches!(r.pairing(), PairingView::Searching { found } if found.len() == 2 && found.iter().all(|f| !f.name.is_empty())));
+    rig.found().into_iter().map(|(key, _)| key).collect()
+}
+
+#[test]
+fn the_receiver_is_listed_with_what_it_has_paired() {
+    let rig = Rig::ready("list");
+    let receivers = rig.receivers();
+    assert_eq!(receivers.len(), 1);
+    assert_eq!(receivers[0].slots, 6);
+    let seen: Vec<_> = receivers[0]
+        .devices
+        .iter()
+        .map(|d| (d.slot, d.id.as_str(), d.online))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (1, ID, true),
+            (2, "A0000002", false),
+            (3, "A0000003", false),
+            (4, "A0000004", false)
+        ]
+    );
+    assert_eq!(receivers[0].devices[1].kind, "keyboard");
+    assert_eq!(rig.view(ID).paired, Some(true));
+    // The channels were read at the end of the setup.
+    let channels = rig.view(ID).caps.unwrap().channels.unwrap();
+    assert_eq!(channels.current, 1);
+    assert_eq!(channels.channels.len(), 3);
+    assert!(channels.channels.iter().all(|c| c.paired));
+    assert_eq!(channels.channels[0].name.as_deref(), Some("host"));
+    rig.unplug();
+}
+
+#[test]
+fn the_link_follows_the_list() {
+    let rig = Rig::ready("link");
+    rig.sim.mouse().set_link(false);
+    rig.wait("offline", |r| !r.receivers()[0].devices[0].online);
+    rig.sim.mouse().set_link(true);
+    rig.wait("online", |r| r.receivers()[0].devices[0].online);
+    rig.unplug();
+}
+
+/// A mouse paired by clicks, from the first click of the user to the end.
+#[test]
+fn a_mouse_is_paired_with_clicks() {
+    let rig = Rig::ready("pair_mouse");
+    let signals = Arc::new(AtomicUsize::new(0));
+    let count = signals.clone();
+    lock_state(&rig).set_on_signal(Box::new(move |_| {
+        count.fetch_add(1, SeqCst);
+    }));
+    let keys = searching(&rig);
+    // The notification flags were set before the discovery, the others kept.
+    assert_eq!(rig.sim.mouse().receiver.flags, [0, 9, 0]);
+    let names: Vec<_> = rig.found().into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["Pebble", "Slim Keys"]);
+    assert_eq!(
+        rig.api.choose_device(999).unwrap_err(),
+        ApiError::Invalid("unknown device".into())
+    );
+    rig.api.choose_device(keys[0]).unwrap();
+    rig.wait_pairing(
+        "connecting",
+        |v| matches!(v, PairingView::Connecting { name } if name == "Pebble"),
+    );
+    rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
+    {
+        let writes = rig.sim.mouse().receiver.writes.clone();
+        let pair = writes.last().unwrap();
+        // Pair, any slot, the address of the one clicked, no authentication, entropy 10.
+        assert_eq!(
+            &pair[2..14],
+            &[0x82, 0xC1, 1, 0, 0xC1, 0xC1, 0xC1, 0xC1, 0xC1, 0xC1, 0, 10]
+        );
+    }
+    rig.raise(passkey_notice("000005"));
+    rig.wait_pairing(
+        "passkey",
+        |v| matches!(v, PairingView::Passkey { clicks, .. } if clicks.len() == 10),
+    );
+    for _ in 0..3 {
+        rig.raise(key_notice());
+    }
+    rig.wait_pairing("pressed", |v| {
+        matches!(v, PairingView::Passkey { pressed: 3, .. })
+    });
+    rig.seat(5, NEW_UNIT, 2, "Pebble");
+    rig.raise(pairing_closed(Some(5), 0));
+    rig.wait_pairing(
+        "done",
+        |v| matches!(v, PairingView::Done { id, .. } if id == NEW_ID),
+    );
+    assert_eq!(rig.receivers()[0].devices.len(), 5);
+    assert!(signals.load(SeqCst) >= 4, "the changes were signalled");
+    // The next session starts clean.
+    assert_eq!(rig.api.start_pairing(&rig.receiver_id()), Ok(()));
+    rig.wait_pairing(
+        "again",
+        |v| matches!(v, PairingView::Searching { found } if found.is_empty()),
+    );
+    rig.unplug();
+}
+
+fn lock_state(rig: &Rig) -> MutexGuard<'_, State> {
+    rig.state.lock().unwrap()
+}
+
+/// A keyboard paired by digits; the receiver closes with no slot and the slot comes with the
+/// link-up of the device.
+#[test]
+fn a_keyboard_is_paired_with_digits() {
+    let rig = Rig::ready("pair_keys");
+    let keys = searching(&rig);
+    rig.api.choose_device(keys[1]).unwrap();
+    rig.wait("pair written", |r| r.sim.mouse().receiver.pairing_open);
+    {
+        let writes = rig.sim.mouse().receiver.writes.clone();
+        let pair = writes.last().unwrap();
+        // The authentication of the device, entropy 20 for a keyboard.
+        assert_eq!(&pair[6..12], &[0xC2; 6][..]);
+        assert_eq!((pair[12], pair[13]), (1, 20));
+    }
+    rig.raise(passkey_notice("481516"));
+    rig.wait_pairing(
+        "digits",
+        |v| matches!(v, PairingView::Passkey { digits: Some(d), .. } if d == "481516"),
+    );
+    rig.seat(6, [0xB0, 0, 0, 6], 1, "Slim Keys");
+    rig.raise(pairing_closed(None, 0));
+    rig.raise(link_up(6));
+    rig.wait_pairing(
+        "done",
+        |v| matches!(v, PairingView::Done { id, .. } if id == "B0000006"),
+    );
+    rig.unplug();
+}
+
+#[test]
+fn a_session_is_one_at_a_time_and_a_full_receiver_is_refused() {
+    let rig = Rig::ready("busy");
+    let id = rig.receiver_id();
+    assert!(matches!(
+        rig.api.start_pairing("nobody"),
+        Err(ApiError::UnknownDevice(_))
+    ));
+    rig.api.start_pairing(&id).unwrap();
+    assert_eq!(
+        rig.api.start_pairing(&id),
+        Err(ApiError::Invalid("busy".into()))
+    );
+    assert!(
+        matches!(rig.api.unpair_start(&id, 2, "A0000002"), Err(ApiError::Invalid(m)) if m == "busy")
+    );
+    rig.api.cancel_pairing().unwrap();
+    rig.wait_pairing("idle", |v| *v == PairingView::Idle);
+    rig.wait("closed", |r| !r.sim.mouse().receiver.discovery_open);
+    // Two more devices: all six slots.
+    rig.seat(5, NEW_UNIT, 2, "Five");
+    rig.seat(6, [0xB0, 0, 0, 6], 2, "Six");
+    rig.raise(link_up(5));
+    rig.wait("list read again", |r| r.receivers()[0].devices.len() == 6);
+    assert_eq!(
+        rig.api.start_pairing(&id),
+        Err(ApiError::Invalid("full".into()))
+    );
+    rig.unplug();
+}
+
+#[test]
+fn a_cancel_closes_the_receiver() {
+    let rig = Rig::ready("cancel");
+    let keys = searching(&rig);
+    rig.api.choose_device(keys[0]).unwrap();
+    rig.wait("pairing open", |r| r.sim.mouse().receiver.pairing_open);
+    rig.api.cancel_pairing().unwrap();
+    rig.wait("closed", |r| {
+        let rx = &r.sim.mouse().receiver;
+        !rx.pairing_open && !rx.discovery_open
+    });
+    assert_eq!(rig.pairing(), PairingView::Idle);
+    rig.unplug();
+}
+
+#[test]
+fn a_silent_discovery_ends_in_a_failure_that_is_cleaned_up() {
+    let rig = Rig::ready("silent_start");
+    rig.sim.mouse().receiver.silent = true;
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait_pairing(
+        "failed",
+        |v| matches!(v, PairingView::Failed { reason } if reason == "failed"),
+    );
+    rig.sim.mouse().receiver.silent = false;
+    rig.unplug();
+}
+
+#[test]
+fn the_receiver_going_away_ends_the_session() {
+    let rig = Rig::ready("gone");
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait("discovery open", |r| r.sim.mouse().receiver.discovery_open);
+    rig.raise(discovery_notice(true, 0));
+    rig.sim.mouse().wire = None;
+    rig.wait_pairing(
+        "failed",
+        |v| matches!(v, PairingView::Failed { reason } if reason == "gone"),
+    );
+    assert!(rig.receivers().is_empty());
+    rig.worker.join().unwrap();
+}
+
+/// Key actions need no receiver, so a receiver that never answers does not slow them.
+#[test]
+fn input_stays_fast_while_the_receiver_is_silent() {
+    let rig = Rig::ready("fast");
+    rig.sim.mouse().receiver.silent = true;
+    rig.api.start_pairing(&rig.receiver_id()).unwrap();
+    rig.wait_pairing("searching", |v| matches!(v, PairingView::Searching { .. }));
+    thread::sleep(Duration::from_millis(100)); // the request is under way, with no answer
+    let mut worst = Duration::ZERO;
+    for _ in 0..20 {
+        let begin = Instant::now();
+        rig.sim.mouse().press(0x53, true);
+        while rig.keys.down().is_empty() {
+            assert!(begin.elapsed() < WAIT, "the key never went down");
+            thread::sleep(Duration::from_micros(100));
+        }
+        worst = worst.max(begin.elapsed());
+        rig.sim.mouse().press(0x53, false);
+        rig.wait("released", |r| r.keys.down().is_empty());
+    }
+    eprintln!("slowest key press while the receiver is silent: {worst:?}");
+    assert!(worst < Duration::from_millis(10), "{worst:?}");
+    rig.sim.mouse().receiver.silent = false;
+    rig.unplug();
+}
+
+fn unpair(rig: &Rig, slot: u8, id: &str) -> Result<(), ApiError> {
+    rig.api.unpair(&rig.receiver_id(), slot, id)
+}
+
+#[test]
+fn unpairing_checks_the_slot_and_writes_once() {
+    let rig = Rig::ready("unpair");
+    let before = rig.sim.mouse().receiver.writes.len();
+    // Another device in the slot, an empty slot, a slot out of range, a bad id.
+    assert!(matches!(
+        unpair(&rig, 2, "A0000003"),
+        Err(ApiError::Invalid(_))
+    ));
+    assert!(matches!(
+        unpair(&rig, 5, "A0000003"),
+        Err(ApiError::Invalid(_))
+    ));
+    assert!(matches!(
+        unpair(&rig, 7, "A0000003"),
+        Err(ApiError::Invalid(_))
+    ));
+    assert!(matches!(
+        unpair(&rig, 2, "not hex"),
+        Err(ApiError::Invalid(_))
+    ));
+    assert_eq!(
+        rig.sim.mouse().receiver.writes.len(),
+        before,
+        "nothing was written"
+    );
+    assert_eq!(unpair(&rig, 3, "a0000003"), Ok(()));
+    let writes = rig.sim.mouse().receiver.writes.clone();
+    assert_eq!(writes.len(), before + 1);
+    assert_eq!(&writes[before][2..7], &[0x82, 0xC1, 3, 3, 0]);
+    rig.wait("list read again", |r| r.receivers()[0].devices.len() == 3);
+    // The settings stay, and the device is known not to be paired.
+    assert_eq!(rig.view(ID).paired, Some(true));
+    rig.unplug();
+}
+
+/// The slot changed since the list was shown: refused, nothing written.
+#[test]
+fn a_slot_that_changed_is_not_unpaired() {
+    let rig = Rig::ready("changed_slot");
+    rig.seat(3, [0xC0, 0, 0, 9], 2, "Other");
+    let before = rig.sim.mouse().receiver.writes.len();
+    assert!(matches!(
+        unpair(&rig, 3, "A0000003"),
+        Err(ApiError::Invalid(_))
+    ));
+    assert_eq!(rig.sim.mouse().receiver.writes.len(), before);
+    rig.unplug();
+}
+
+/// The mouse in use, a button held: keys go up, nothing is retried, the device is offline
+/// and not paired; paired again later it is set up from nothing.
+#[test]
+fn unpairing_the_mouse_in_use() {
+    let rig = Rig::ready("unpair_mouse");
+    rig.sim.mouse().press(0x53, true);
+    rig.wait("held", |r| !r.keys.down().is_empty());
+    assert_eq!(unpair(&rig, 1, ID), Ok(()));
+    rig.wait("offline", |r| !r.online());
+    assert!(rig.keys.down().is_empty(), "keys left down");
+    let view = rig.view(ID);
+    assert_eq!((view.online, view.paired), (false, Some(false)));
+    let made = rig.requests();
+    thread::sleep(PAST_RETRIES);
+    assert_eq!(rig.requests(), made, "something was tried again");
+    // Another device in that slot is a device from nothing: its features are read.
+    let pings = rig.sim.mouse().pings;
+    rig.seat(1, [0x12, 0x34, 0x56, 0x78], 2, "MX Master 3S");
+    rig.sim.mouse().set_link(true);
+    rig.wait("set up again", |r| r.online() && r.as_configured());
+    assert!(
+        rig.sim.mouse().pings > pings,
+        "its features were read again"
+    );
+    rig.unplug();
+}
+
+/// The unpair arrives at any request of the first setup: the setup ends by itself and leaves
+/// no device, no key and no retry behind.
+#[test]
+fn unpairing_at_every_request_of_a_setup() {
+    // The requests of the start: notification flags, six pings, the id and the list.
+    const START: usize = 18;
+    for at in START + 1..MAX_REQUESTS {
+        let rig = start("unpair_at", at, move |_, state| {
+            let id = state
+                .lock()
+                .unwrap()
+                .receivers
+                .views()
+                .first()
+                .map(|r| r.id.clone());
+            if let Some(id) = id {
+                // Only asks: the answer would wait for the request this hook is part of.
+                drop(HidraApi::new(state.clone()).unpair_start(&id, 1, ID));
+            }
+        });
+        let what = format!("unpair at request {at}");
+        rig.wait(&what, |r| r.online() || r.hook_was_called());
+        let called = rig.hook_was_called();
+        if called {
+            rig.wait(&what, |r| {
+                !r.online()
+                    && r.receivers()
+                        .first()
+                        .is_some_and(|rx| rx.devices.iter().all(|d| d.id != ID))
+            });
+            assert!(rig.keys.down().is_empty(), "{what}");
+            // The setup that was under way ends by itself, a moment after the unpair.
+            thread::sleep(Duration::from_millis(150));
+            let state = rig.state.lock().unwrap();
+            let live = state.live.get(ID).map(|l| (l.online, l.handle.is_some()));
+            assert!(live.is_none_or(|l| l == (false, false)), "{what}: {live:?}");
+            drop(state);
+        }
+        rig.unplug();
+        if !called {
+            assert!(at > START + 20, "the whole setup was tried: {at}");
+            return;
+        }
+    }
+    panic!("the setup never ended");
+}
+
+impl Rig {
+    fn first_key(&self) -> Option<u16> {
+        match self.pairing() {
+            PairingView::Searching { found } => found.first().map(|f| f.key),
+            _ => None,
+        }
+    }
+}
+
+/// A stop at any request of a session leaves the receiver closed.
+#[test]
+fn stopping_at_every_request_of_a_session_leaves_the_receiver_closed() {
+    for at in 1..60 {
+        let (done, stopped) = mpsc::channel();
+        let rig = Rig::ready("stop_session");
+        let from = rig.requests();
+        let state = rig.state.clone();
+        rig.sim.mouse().hook = Some((from + at, Box::new(move || ask_stop(&state, &done))));
+        rig.api.start_pairing(&rig.receiver_id()).unwrap();
+        let hooked = |r: &Rig| r.hook_was_called();
+        rig.wait("searching", |r| {
+            hooked(r) || r.sim.mouse().receiver.discovery_open
+        });
+        if !hooked(&rig) {
+            rig.raise(found_address(1, 2, 0xC1, 0));
+            rig.wait("found", |r| hooked(r) || r.first_key().is_some());
+        }
+        if let Some(key) = rig.first_key().filter(|_| !hooked(&rig)) {
+            rig.api.choose_device(key).unwrap();
+            rig.wait("pairing", |r| {
+                hooked(r) || r.sim.mouse().receiver.pairing_open
+            });
+        }
+        if !hooked(&rig) {
+            rig.sim.mouse().hook = None;
+            rig.unplug();
+            assert!(at > 3, "the whole session was covered: {at}");
+            return;
+        }
+        stopped
+            .recv_timeout(WAIT)
+            .expect("the stop was acknowledged");
+        let open = {
+            let rx = &rig.sim.mouse().receiver;
+            (rx.discovery_open, rx.pairing_open)
+        };
+        assert_eq!(open, (false, false), "stop at request {at}");
+        rig.unplug();
+    }
+    panic!("the session never ended");
+}
+
+#[test]
+fn easy_switch_goes_where_there_is_a_computer() {
+    let rig = Rig::ready("switch");
+    assert!(
+        matches!(rig.api.switch_channel(ID, 1), Err(ApiError::Invalid(m)) if m.contains("current"))
+    );
+    for out in [0, 4, 200] {
+        assert!(
+            matches!(rig.api.switch_channel(ID, out), Err(ApiError::Invalid(_))),
+            "{out}"
+        );
+    }
+    assert!(matches!(
+        rig.api.switch_channel("nobody", 2),
+        Err(ApiError::UnknownDevice(_))
+    ));
+    assert!(rig.sim.mouse().switched.is_empty());
+    assert_eq!(rig.api.switch_channel(ID, 2), Ok(()));
+    assert_eq!(rig.sim.mouse().switched, [1]);
+    rig.unplug();
+}
+
+/// zbus runs the calls of a connection on one thread: an `Unpair` that waits for the receiver
+/// must not hold the answers of the other calls. Over a socket pair, with no bus.
+#[test]
+fn a_waiting_unpair_does_not_hold_the_other_calls() {
+    use hidra_config::{INTERFACE, OBJECT_PATH};
+    use std::os::unix::net::UnixStream;
+    use zbus::blocking::connection::Builder;
+
+    let rig = Rig::ready("p2p");
+    let id = rig.receiver_id();
+    let (near, far) = UnixStream::pair().unwrap();
+    let api = HidraApi::new(rig.state.clone());
+    let server = thread::spawn(move || {
+        let iface = hidra_daemon::dbus::Hidra1(api);
+        Builder::async_io_unix_stream(near)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(OBJECT_PATH, iface)
+            .unwrap()
+            .build()
+            .unwrap()
+    });
+    let client = Builder::async_io_unix_stream(far).p2p().build().unwrap();
+    let _server = server.join().unwrap();
+    // The receiver says nothing: the unpair waits for its read to give up.
+    rig.sim.mouse().receiver.silent = true;
+    let slow = {
+        let client = client.clone();
+        thread::spawn(move || {
+            let begin = Instant::now();
+            let reply = client.call_method(
+                None::<&str>,
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "Unpair",
+                &(id, 3u8, "A0000003"),
+            );
+            (begin.elapsed(), reply.is_err())
+        })
+    };
+    thread::sleep(Duration::from_millis(300)); // the unpair is under way
+    let begin = Instant::now();
+    let list = client
+        .call_method(
+            None::<&str>,
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "ListDevices",
+            &(),
+        )
+        .unwrap();
+    let took = begin.elapsed();
+    eprintln!("ListDevices while an Unpair waits: {took:?}");
+    assert!(list.body().deserialize::<String>().unwrap().contains(ID));
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    let (waited, refused) = slow.join().unwrap();
+    assert!(
+        refused && waited > Duration::from_millis(500),
+        "the unpair waited: {waited:?}"
+    );
+    assert!(waited <= Duration::from_secs(6), "{waited:?}");
+    rig.sim.mouse().receiver.silent = false;
+    rig.unplug();
+}

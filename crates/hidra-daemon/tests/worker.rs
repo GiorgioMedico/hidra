@@ -61,9 +61,40 @@ fn tail(name: &str, n: usize) -> String {
     frames(&format!("recorded/{name}.trace"))[skip..][..n].concat()
 }
 
-/// The notification-flags check (WIRELESS already on, so no write), then the slot scan.
+/// The notification-flags check (WIRELESS already on, so no write), then the slot scan, then
+/// the receiver's id and its list: the mouse in slot 1, the other slots empty.
 fn scan() -> String {
-    NOTIFICATIONS_ON.to_string() + &frames("mx3s_slots.trace").concat()
+    NOTIFICATIONS_ON.to_string() + &frames("mx3s_slots.trace").concat() + RECEIVER_READS
+}
+
+/// The receiver's id, then its list as recorded by the scan: the mouse in slot 1, three
+/// devices away in 2 to 4, 5 and 6 empty (made up, as the pairing frames are: see the plan).
+const RECEIVER_READS: &str = "\
+> 10 FF 83 FB 00 00 00\n\
+< 11 FF 83 FB AB AB AB AB AB AB AB AB AB AB AB AB AB AB AB AB\n\
+> 10 FF 83 B5 51 00 00\n\
+< 11 FF 83 B5 51 02 34 B0 12 34 56 78 01 00 02 0A 01 00 00 00\n\
+> 10 FF 83 B5 61 01 00\n\
+< 11 FF 83 B5 61 01 0C 4D 58 20 4D 61 73 74 65 72 20 33 53 00\n\
+> 10 FF 83 B5 52 00 00\n\
+< 11 FF 83 B5 52 41 34 B0 A0 00 00 02 01 00 02 0A 01 00 00 00\n\
+> 10 FF 83 B5 62 01 00\n\
+< 11 FF 83 B5 62 01 04 4B 65 79 73 00 00 00 00 00 00 00 00 00\n\
+> 10 FF 83 B5 53 00 00\n\
+< 11 FF 83 B5 53 42 34 B0 A0 00 00 03 01 00 02 0A 01 00 00 00\n\
+> 10 FF 83 B5 63 01 00\n\
+< 11 FF 83 B5 63 01 05 4D 6F 75 73 65 00 00 00 00 00 00 00 00\n\
+> 10 FF 83 B5 54 00 00\n\
+< 11 FF 83 B5 54 43 34 B0 A0 00 00 04 01 00 02 0A 01 00 00 00\n\
+> 10 FF 83 B5 64 01 00\n\
+< 11 FF 83 B5 64 01 03 50 61 64 00 00 00 00 00 00 00 00 00 00\n\
+> 10 FF 83 B5 55 00 00\n< 10 FF 8F 83 B5 08 00\n\
+> 10 FF 83 B5 56 00 00\n< 10 FF 8F 83 B5 08 00\n";
+
+/// The Easy-Switch reads at the end of a full setup: the recorded exchange of the hosts.
+fn channel_reads() -> String {
+    let skip = frames("mx3s_open.trace").len();
+    frames("recorded/hosts.trace")[skip..].concat()
 }
 
 /// Open, identity, name, capabilities, then `settings`, battery, and the undo of every
@@ -80,7 +111,8 @@ fn bring_up_with(settings: &str, battery: &str) -> String {
 /// `bring_up` with the given diversion exchanges after the battery read.
 fn bring_up_diverting(settings: &str, battery: &str, divert: &str) -> String {
     let open = frames("mx3s_open.trace").concat();
-    open + &tail("fw", 2) + &tail("name", 4) + &caps_reads() + settings + battery + divert
+    let setup = open + &tail("fw", 2) + &tail("name", 4) + &caps_reads() + settings + battery;
+    setup + divert + &channel_reads()
 }
 
 /// Control table (count and eight controls), host count, DPI list.
@@ -450,7 +482,8 @@ fn silent_slot_at_startup_is_retried() {
     let path = temp_path("retry_silent");
     // Slot 1 does not answer its scan ping, then answers the bring-up.
     let slots = frames("mx3s_slots.trace");
-    let silent_scan = NOTIFICATIONS_ON.to_string() + &slots[0] + &slots[2..].concat();
+    let silent_scan =
+        NOTIFICATIONS_ON.to_string() + &slots[0] + &slots[2..].concat() + RECEIVER_READS;
     let script = silent_scan + &bring_up(&apply_1600()) + SENTINEL;
     let h = start(&script, known_config(), path, false);
     h.expect_changes(1);
@@ -471,7 +504,8 @@ fn failed_reread_keeps_battery_and_dpi_range() {
         + &failing(request_of(&range))
         + &apply_1600()
         + &failing(request_of(&battery))
-        + &undo_all();
+        + &undo_all()
+        + &channel_reads();
     let script = scan() + &bring_up(&apply_1600()) + LINK_DOWN + LINK_UP + &second + SENTINEL;
     let h = start(&script, known_config(), path, false);
     // bring-up, link down, bring-up
@@ -926,7 +960,7 @@ fn silent_identity() -> String {
 /// `bring_up_diverting` of a device that is still open: its features are not read again.
 fn set_up_again(divert: &str) -> String {
     let again = tail("fw", 2) + &tail("name", 4) + &caps_reads() + &apply_1600();
-    again + &tail("battery", 2) + divert
+    again + &tail("battery", 2) + divert + &channel_reads()
 }
 
 fn apply(h: &Harness) {
@@ -976,7 +1010,8 @@ fn input_during_a_setup_has_the_old_or_the_new_bindings() {
         + &control_write(0x53, b53)
         + &rest
         + &thumb
-        + &tail("hires", 2);
+        + &tail("hires", 2)
+        + &channel_reads();
     let (h, log) = run_example(&second);
     h.expect_changes(1);
     let keys = |name: &str| Action::Keys {
@@ -1023,7 +1058,8 @@ fn gesture_across_a_setup_with_the_same_bindings() {
         + &raw_dy(-60)
         + &inject(RELEASED)
         + &thumb
-        + &tail("hires", 2);
+        + &tail("hires", 2)
+        + &channel_reads();
     let (h, log) = run_example(&second);
     h.expect_changes(1);
     apply(&h);

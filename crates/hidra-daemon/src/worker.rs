@@ -6,6 +6,7 @@ use crate::divert;
 use crate::exec::{Executor, Target};
 use crate::input::{Bindings, InputState};
 use crate::profiles::{Baseline, Switches, Written};
+use crate::receiver_ops::{Done, Refused};
 use crate::setup::{Outcome, Setup, SwitchFrom};
 use crate::state::State;
 use crate::validate::Caps;
@@ -20,6 +21,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod receiver_side;
 
 /// A reconnect often emits both the 0x41 link-up and the 0x1D4B reconfigure
 /// notification: set the device up once for both.
@@ -69,6 +72,26 @@ pub enum WorkerMsg {
     Shutdown { done: mpsc::Sender<()> },
     /// The node went away; sent by the forwarder after the last report.
     Disconnected,
+    /// The receiver thread finished a request.
+    Receiver(Done),
+    /// D-Bus: open a pairing session on this receiver.
+    StartPairing,
+    /// D-Bus: pair the device the discovery listed under this key.
+    ChooseDevice(u16),
+    /// D-Bus: end the session.
+    CancelPairing,
+    /// D-Bus: unpair `unit_id` from `slot`. `reply` gets what became of it.
+    Unpair {
+        slot: u8,
+        unit_id: String,
+        reply: mpsc::Sender<Result<(), Refused>>,
+    },
+    /// D-Bus: send the device at `index` to Easy-Switch channel `host` (0-based).
+    SwitchChannel {
+        index: u8,
+        host: u8,
+        reply: mpsc::Sender<Result<(), Refused>>,
+    },
 }
 
 /// What the worker knows about the device at one index.
@@ -120,6 +143,8 @@ struct Running {
     thread: JoinHandle<Outcome>,
     /// Link and battery events of this device, handled when the setup is over.
     waiting: Vec<Event>,
+    /// The device left its slot meanwhile: the setup ends without recording it.
+    gone: bool,
 }
 
 /// A setup waiting for its next attempt.
@@ -153,6 +178,8 @@ struct Worker {
     stopping: bool,
     /// Answers the `Shutdown` that waits for the setup under way.
     stop_done: Option<mpsc::Sender<()>>,
+    /// The receiver itself: its list and the pairing session.
+    pair: receiver_side::Side,
 }
 
 /// A worker that panics waits for its setup: it would go on beside the next worker and could
@@ -225,6 +252,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         foreign: HashSet::new(),
         stopping: false,
         stop_done: None,
+        pair: receiver_side::Side::none(),
     };
     // After the worker, so a panic drops it first: the keys do not wait for a setup.
     let mut release = ReleaseOnDrop(exec);
@@ -237,6 +265,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
     loop {
         worker.run_due_retries();
         worker.queue_due_switches();
+        worker.session_tick();
         worker.start_next();
         // Nothing pending: block until a message, so an offline mouse costs nothing.
         let next = match worker.next_wake() {
@@ -254,6 +283,18 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
             Ok(WorkerMsg::Bind(known)) => worker.bind(*known),
             Ok(WorkerMsg::SetupEnded) => worker.setup_ended(),
             Ok(WorkerMsg::Shutdown { done }) => worker.shutdown(done),
+            Ok(WorkerMsg::Receiver(done)) => worker.receiver_done(done),
+            Ok(WorkerMsg::StartPairing) => worker.pairing_start(),
+            Ok(WorkerMsg::ChooseDevice(key)) => worker.pairing_choose(key),
+            Ok(WorkerMsg::CancelPairing) => worker.pairing_cancel(),
+            Ok(WorkerMsg::Unpair {
+                slot,
+                unit_id,
+                reply,
+            }) => worker.unpair_requested(slot, unit_id, reply),
+            Ok(WorkerMsg::SwitchChannel { index, host, reply }) => {
+                worker.switch_requested(index, host, reply);
+            }
             Ok(WorkerMsg::Disconnected) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -267,6 +308,7 @@ impl Worker {
     fn start(&mut self, product: u16) {
         let mut silent = Vec::new();
         let online = self.scan_slots(product, &mut silent);
+        self.receiver_start(product);
         for index in online {
             self.set_up(index, MAX_RETRIES);
         }
@@ -354,6 +396,7 @@ impl Worker {
             switch: setup.switch.is_some(),
             thread: setup.spawn(),
             waiting: Vec::new(),
+            gone: false,
         });
     }
 
@@ -377,7 +420,8 @@ impl Worker {
     /// The bindings and the capabilities change in one step. Until this message those of the
     /// last setup are good, also for the undo at the stop.
     fn bind(&mut self, mut known: Known) {
-        let Some(index) = self.running.as_ref().map(|r| r.index) else {
+        // A setup whose device left its slot records nothing.
+        let Some(index) = self.running.as_ref().filter(|r| !r.gone).map(|r| r.index) else {
             return;
         };
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
@@ -413,6 +457,21 @@ impl Worker {
         // Kept whatever the outcome: a value read or put back is true also when the rest failed.
         if let (Some(id), Some(baseline)) = (outcome.id.clone(), outcome.baseline) {
             self.baselines.insert(id, baseline);
+        }
+        if setup.gone {
+            // Its device is not there: nothing is recorded, retried or reported.
+            self.known.remove(&index);
+            if let Some(id) = &outcome.id {
+                lock(&self.state).set_offline(id);
+            }
+            for event in &setup.waiting {
+                self.handle_event(event);
+            }
+            self.undo_when_idle();
+            return;
+        }
+        if let Some(id) = outcome.id.as_deref().filter(|_| outcome.complete.is_ok()) {
+            self.note_device(id);
         }
         match outcome.complete {
             Ok(true) => {
@@ -467,7 +526,11 @@ impl Worker {
     /// When the loop has to look again: a retry is due, or a switch is.
     fn next_wake(&self) -> Option<Instant> {
         let retry = self.retries.values().map(|r| r.due).min();
-        [retry, self.switches.wake()].into_iter().flatten().min()
+        let session = self.pair.deadline();
+        [retry, self.switches.wake(), session]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Queues the switches whose time has come: the focus has settled and nothing is held. One
@@ -570,6 +633,8 @@ impl Worker {
         for index in known {
             self.release_held(index);
         }
+        // Before the undo: the receiver ends closed.
+        self.receiver_stop();
         self.stop_done = Some(done);
         self.undo_when_idle();
     }
@@ -596,10 +661,16 @@ impl Worker {
     }
 
     fn handle(&mut self, report: &Report) {
+        if self.pairing_notice(report) {
+            return;
+        }
         let known = &self.known;
         let Some(event) = events::decode(report, |i| known.get(&i).map(|k| k.features)) else {
             return;
         };
+        if let Event::Link { index, online } = event {
+            self.link_seen(index, online);
+        }
         let input = matches!(
             event,
             Event::Buttons { .. } | Event::RawXy { .. } | Event::Thumb { .. }
@@ -721,6 +792,7 @@ impl Worker {
     /// now. It may still record its device as online, and nobody handles its `Bind` any more:
     /// the device of a first setup is not in `known`.
     fn all_offline(&mut self) {
+        self.receiver_gone();
         let setup = self.running.take().map(|s| s.thread.join());
         let outcome = setup.map(|r| r.unwrap_or_else(|p| resume_unwind(p)));
         let mut state = lock(&self.state);
@@ -803,6 +875,7 @@ mod tests {
             foreign: HashSet::new(),
             stopping: false,
             stop_done: None,
+            pair: receiver_side::Side::none(),
         }
     }
 

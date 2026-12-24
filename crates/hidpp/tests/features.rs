@@ -331,6 +331,42 @@ fn host_names_need_the_capability_flag() {
 }
 
 #[test]
+fn host_channels_tell_paired_from_unnamed() {
+    // Hand-written, as the test above: host 0 "hi"; host 1 unpaired; host 2 paired, no name.
+    let info =
+        |h: u8, status: u8, len: u8| exchange(IDX_HOSTS_INFO, 1, &[h], &[h, status, 5, 1, len, 24]);
+    let d = dev_with(&[
+        exchange(IDX_HOSTS_INFO, 0, &[], &[0x13, 0x08, 3, 0]),
+        info(0, 1, 2),
+        info(1, 0, 0),
+        info(2, 1, 0),
+        exchange(IDX_HOSTS_INFO, 3, &[0, 0], &[0, 0, b'h', b'i']),
+    ]);
+    let channels = host::channels(&d).unwrap();
+    let seen: Vec<_> = channels
+        .iter()
+        .map(|c| (c.paired, c.name.as_deref()))
+        .collect();
+    assert_eq!(seen, [(true, Some("hi")), (false, None), (true, None)]);
+}
+
+#[test]
+fn host_channels_without_the_names_flag_still_know_what_is_paired() {
+    let info = |h: u8, status: u8| exchange(IDX_HOSTS_INFO, 1, &[h], &[h, status, 5, 1, 0, 0]);
+    let d = dev_with(&[
+        exchange(IDX_HOSTS_INFO, 0, &[], &[0x00, 0x00, 2, 0]),
+        info(0, 1),
+        info(1, 0),
+    ]);
+    let paired: Vec<_> = host::channels(&d)
+        .unwrap()
+        .iter()
+        .map(|c| c.paired)
+        .collect();
+    assert_eq!(paired, [true, false]);
+}
+
+#[test]
 fn switch_rejects_out_of_range() {
     // Only the prologue and the count query: any write of fn1 would panic the mock.
     let d = dev_with(&[exchange(IDX_CHANGE_HOST, 0, &[], &[3, 0])]);

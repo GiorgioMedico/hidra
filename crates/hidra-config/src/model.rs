@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, ThumbWheelCfg};
+use crate::receiver::ChannelsView;
 
 /// Only config schema version understood so far.
 pub const CONFIG_VERSION: u32 = 1;
@@ -191,6 +192,10 @@ pub struct DeviceView {
     /// Config fields that were skipped as invalid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+    /// Whether the receiver lists the device. `None`: not known (no receiver, its list not
+    /// read, or not a Bolt device).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired: Option<bool>,
 }
 
 /// What a device can do, for the app's pages. Plain types: no `hidpp` here.
@@ -202,6 +207,9 @@ pub struct CapsView {
     pub thumb_wheel: bool,
     /// Host slots; `None` when unknown.
     pub hosts: Option<u8>,
+    /// The Easy-Switch channels; `None` when the device has none or they could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<ChannelsView>,
 }
 
 /// `{"min","max","step"}` or `{"list":[..]}` in JSON.
@@ -549,6 +557,7 @@ wheel = { high_res = false, inverted = false }
             caps: None,
             gesture_threshold: GESTURE_THRESHOLD_DEFAULT,
             errors: Vec::new(),
+            paired: None,
         };
         for app in [None, Some(TERMINAL), Some("wm-class:blender"), Some("x")] {
             assert_eq!(view.effective(app), device.effective(app), "{app:?}");

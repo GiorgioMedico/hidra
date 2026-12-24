@@ -247,6 +247,7 @@ mod tests {
                 caps: Some(mx3s_caps()),
                 errors: Vec::new(),
                 handle: online.then_some((sender, 2)),
+                channels: None,
             },
         );
         hidra_config::save(&state.config_path, &state.config).unwrap();

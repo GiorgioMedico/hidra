@@ -26,6 +26,8 @@ zbus.workspace = true
 [dev-dependencies]
 hidpp = { workspace = true, features = ["mock"] }
 toml.workspace = true
+# p2p: a test serves the interface over a socket pair, with no bus.
+zbus = { workspace = true, features = ["p2p"] }
 
 [lints]
 workspace = true

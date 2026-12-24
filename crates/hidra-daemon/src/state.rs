@@ -4,15 +4,17 @@
 use crate::battery::LowBattery;
 use crate::exec::Executor;
 use crate::profiles::APP_ERROR_PREFIX;
+use crate::receivers::Receivers;
 use crate::validate::Caps;
 use crate::worker::WorkerMsg;
 use hidpp::discover::HidNode;
 use hidpp::features::battery::Battery;
 use hidpp::features::dpi::DpiRange;
+use hidpp::pairing::Paired;
 use hidpp::receiver::BOLT_PRODUCT_ID;
 use hidra_config::{
-    BatteryView, CapsView, Config, ControlView, DeviceConfig, DeviceView, DpiView,
-    GESTURE_THRESHOLD_DEFAULT, Settings,
+    BatteryView, CapsView, ChannelsView, Config, ControlView, DeviceConfig, DeviceView, DpiView,
+    GESTURE_THRESHOLD_DEFAULT, PairingView, Settings,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -35,6 +37,15 @@ pub struct Live {
     pub errors: Vec<String>,
     /// `None` while offline.
     pub handle: Option<DeviceHandle>,
+    /// The Easy-Switch channels at the last full setup; `None` if it could not read them.
+    pub channels: Option<ChannelsView>,
+}
+
+/// What the service tells its clients besides `DeviceChanged`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Pairing,
+    Receivers,
 }
 
 /// Hidra's own application id: the app you come back from is the one to offer, not this.
@@ -76,7 +87,10 @@ pub struct State {
     // shortcut: a worker that ended leaves its (dead) sender here; a failed send skips it. Prune if replugging in a loop ever matters.
     /// One sender per worker, registered when it starts.
     pub workers: Vec<mpsc::Sender<WorkerMsg>>,
+    /// The receivers and the one pairing session.
+    pub receivers: Receivers,
     on_change: Box<dyn Fn(&str) + Send>,
+    on_signal: Box<dyn Fn(Signal) + Send>,
     on_low_battery: LowBatteryHook,
 }
 
@@ -102,7 +116,9 @@ impl State {
             exec: None,
             denied_nodes: BTreeSet::new(),
             workers: Vec::new(),
+            receivers: Receivers::default(),
             on_change,
+            on_signal: Box::new(|_| {}),
             on_low_battery: Box::new(|_, _| {}),
         }
     }
@@ -110,6 +126,11 @@ impl State {
     /// The hook runs with the State lock held: it must never block or touch State.
     pub fn set_on_change(&mut self, f: Box<dyn Fn(&str) + Send>) {
         self.on_change = f;
+    }
+
+    /// Like `set_on_change`, for `Signal`.
+    pub fn set_on_signal(&mut self, f: Box<dyn Fn(Signal) + Send>) {
+        self.on_signal = f;
     }
 
     /// Called with (device name, percent) when a device turns low. Runs with the
@@ -124,6 +145,60 @@ impl State {
 
     pub fn changed(&self, id: &str) {
         (self.on_change)(id);
+    }
+
+    pub fn signal(&self, signal: Signal) {
+        (self.on_signal)(signal);
+    }
+
+    /// Runs `change` on the receivers; a device whose `paired` goes from yes to no or back gets
+    /// a `DeviceChanged`, and `ReceiversChanged` goes out when `change` says the lists changed.
+    /// A device that turns known or unknown (a receiver came or went) is told by that signal.
+    fn receivers_changed(&mut self, change: impl FnOnce(&mut Receivers) -> bool) {
+        let ids: Vec<String> = self.config.devices.keys().cloned().collect();
+        let before: Vec<Option<bool>> = ids.iter().map(|id| self.receivers.paired(id)).collect();
+        let changed = change(&mut self.receivers);
+        for (id, was) in ids.iter().zip(before) {
+            let now = self.receivers.paired(id);
+            if was.is_some() && now.is_some() && now != was {
+                self.changed(id);
+            }
+        }
+        if changed {
+            self.signal(Signal::Receivers);
+        }
+    }
+
+    /// A read of a receiver's list; a receiver is known from its first.
+    pub fn receiver_list(&mut self, id: &str, list: Vec<Paired>, worker: &mpsc::Sender<WorkerMsg>) {
+        self.receivers_changed(|r| r.set_list(id, list, worker));
+    }
+
+    pub fn receiver_online(&mut self, id: &str, slot: u8, online: bool) {
+        self.receivers_changed(|r| r.set_online(id, slot, online));
+    }
+
+    /// The receiver is gone, and its session with it.
+    pub fn receiver_gone(&mut self, id: &str) {
+        self.receivers_changed(|r| r.remove(id));
+        if self.receivers.release(id) {
+            self.signal(Signal::Pairing);
+        }
+    }
+
+    /// The view of the session changed.
+    pub fn set_pairing(&mut self, view: PairingView) {
+        if self.receivers.set_pairing(view) {
+            self.signal(Signal::Pairing);
+        }
+    }
+
+    /// A device set up through a worker that is no receiver's.
+    pub fn note_direct(&mut self, id: &str) {
+        self.receivers_changed(|r| {
+            r.note_direct(id);
+            false
+        });
     }
 
     /// The virtual input device is there: for the workers still to start and for those that
@@ -245,6 +320,7 @@ impl State {
             caps: None,
             errors: Vec::new(),
             handle: None,
+            channels: None,
         });
         live.errors = vec![error];
         self.changed(id);
@@ -277,11 +353,12 @@ impl State {
             battery: live.and_then(|l| l.battery).map(|b| battery_view(&b)),
             settings: device.default.clone(),
             apps: device.apps.clone(),
-            caps: live.and_then(|l| l.caps.as_ref()).map(caps_view),
+            caps: live.and_then(|l| Some(caps_view(l.caps.as_ref()?, l.channels.clone()))),
             gesture_threshold: device
                 .gesture_threshold
                 .unwrap_or(GESTURE_THRESHOLD_DEFAULT),
             errors: live.map_or_else(Vec::new, |l| l.errors.clone()),
+            paired: self.receivers.paired(id),
         })
     }
 
@@ -295,7 +372,7 @@ impl State {
     }
 }
 
-fn caps_view(caps: &Caps) -> CapsView {
+fn caps_view(caps: &Caps, channels: Option<ChannelsView>) -> CapsView {
     CapsView {
         dpi: caps.dpi_range.as_ref().map(|r| match r {
             DpiRange::Steps { min, max, step } => DpiView::Steps {
@@ -317,6 +394,7 @@ fn caps_view(caps: &Caps) -> CapsView {
             .collect(),
         thumb_wheel: caps.thumb_wheel,
         hosts: caps.hosts,
+        channels,
     }
 }
 
