@@ -349,3 +349,24 @@ fn unpair(
         list: list.map_err(|e| eprintln!("hidrad: cannot read the receiver's list: {e}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_timeout_makes_the_next_read_wait() {
+        let mut quiet = Cooldown::default();
+        quiet.note::<()>(&Err(Error::Register { code: 9 }));
+        quiet.note(&Ok(()));
+        let begin = Instant::now();
+        quiet.wait();
+        assert!(begin.elapsed() < READ_COOLDOWN / 10);
+
+        let mut silent = Cooldown::default();
+        silent.note::<()>(&Err(Error::Timeout));
+        let begin = Instant::now();
+        silent.wait();
+        assert!(begin.elapsed() >= READ_COOLDOWN - Duration::from_millis(50));
+    }
+}

@@ -508,7 +508,8 @@ fn unpairing_at_every_request_of_a_setup() {
         }
         rig.unplug();
         if !called {
-            assert!(at > START + 20, "the whole setup was tried: {at}");
+            eprintln!("unpair tried at {} requests of the setup", at - START - 1);
+            assert!(at > START + 70, "the whole setup was tried: {at}");
             return;
         }
     }
@@ -551,7 +552,8 @@ fn stopping_at_every_request_of_a_session_leaves_the_receiver_closed() {
         if !hooked(&rig) {
             rig.sim.mouse().hook = None;
             rig.unplug();
-            assert!(at > 3, "the whole session was covered: {at}");
+            eprintln!("stop tried at {} requests of a session", at - 1);
+            assert!(at > 4, "the whole session was covered: {at}");
             return;
         }
         stopped
@@ -652,5 +654,35 @@ fn a_waiting_unpair_does_not_hold_the_other_calls() {
     );
     assert!(waited <= Duration::from_secs(6), "{waited:?}");
     rig.sim.mouse().receiver.silent = false;
+    rig.unplug();
+}
+
+/// A read that got no answer may be answered by a late error without a selector. The next read
+/// comes after the cooldown, so the error finds no request to match: the list stays whole.
+#[test]
+fn a_late_error_after_a_silent_read_empties_no_slot() {
+    let rig = Rig::ready("late_error");
+    rig.sim.mouse().receiver.silent = true;
+    let answer = rig
+        .api
+        .unpair_start(&rig.receiver_id(), 3, "A0000003")
+        .unwrap();
+    thread::sleep(Duration::from_millis(2300)); // the read of the slot gave up
+    {
+        let mut mouse = rig.sim.mouse();
+        mouse.receiver.silent = false;
+        mouse.send(short(0x8F, 0x83, [0xB5, 0x08, 0]));
+    }
+    let said = answer.recv_timeout(WAIT).expect("the unpair was answered");
+    assert!(said.is_err(), "it was not done, and it says so");
+    let writes = rig.sim.mouse().receiver.writes.len();
+    assert_eq!(writes, 0, "nothing was written");
+    // Another read, now: still the whole list, the mouse in slot 1 included.
+    rig.seat(5, NEW_UNIT, 2, "Five");
+    rig.raise(link_up(5));
+    rig.wait("list read again", |r| r.receivers()[0].devices.len() == 5);
+    let slots: Vec<u8> = rig.receivers()[0].devices.iter().map(|d| d.slot).collect();
+    assert_eq!(slots, [1, 2, 3, 4, 5]);
+    assert!(rig.online());
     rig.unplug();
 }
