@@ -613,12 +613,17 @@ fn describe(h: &RowHandle, receiver: &ReceiverView, d: &PairedView) {
         .update_property(&[gtk::accessible::Property::Label(&label)]);
 }
 
-fn status(text: &str) -> adw::StatusPage {
-    adw::StatusPage::builder()
-        .icon_name("input-mouse-symbolic")
-        .title(text)
-        .css_classes(["compact"])
+/// A line in the middle of the dialog. No big icon: a symbolic icon at that size is blurry.
+fn status(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .css_classes(["title-3"])
         .vexpand(true)
+        .valign(gtk::Align::Center)
+        .margin_top(MARGIN)
+        .margin_bottom(MARGIN)
         .build()
 }
 
