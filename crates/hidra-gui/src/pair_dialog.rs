@@ -136,7 +136,8 @@ pub fn refusal_page(r: &Refusal) -> Page {
         Why::Busy => Page::Failed(Reason::Busy),
         Why::Unknown => Page::NoReceiver,
         Why::Gone => Page::Lost,
-        Why::Invalid | Why::Io | Why::Other => Page::Problem(r.text.clone()),
+        Why::Io => Page::Problem(tr("The receiver did not answer. Try again.").to_string()),
+        Why::Invalid | Why::Other => Page::Problem(r.text.clone()),
     }
 }
 
@@ -993,6 +994,10 @@ mod tests {
         assert_eq!(refusal_page(&refused(Why::Gone)), Page::Lost);
         assert_eq!(
             refusal_page(&refused(Why::Io)),
+            Page::Problem("The receiver did not answer. Try again.".into())
+        );
+        assert_eq!(
+            refusal_page(&refused(Why::Other)),
             Page::Problem("plain".into())
         );
     }
