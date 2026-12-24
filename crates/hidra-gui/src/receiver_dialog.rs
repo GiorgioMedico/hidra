@@ -340,7 +340,13 @@ impl ReceiversDialog {
         // A banner, not a toast: it cannot cover a button or make the dialog wider.
         let note = adw::Banner::builder().use_markup(false).build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&note);
+        // The clamp keeps a long note (German) from asking for more than the dialog's width.
+        let clamp = adw::Clamp::builder()
+            .maximum_size(DIALOG_WIDTH)
+            .tightening_threshold(DIALOG_WIDTH)
+            .child(&note)
+            .build();
+        content.append(&clamp);
         content.append(&scroll);
         let view = adw::ToolbarView::builder()
             .width_request(DIALOG_WIDTH)

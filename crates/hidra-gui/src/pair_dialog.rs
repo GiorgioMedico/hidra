@@ -152,10 +152,11 @@ pub struct FoundRow {
 /// What to tell the user when `ChooseDevice` was refused. The session shows the rest.
 pub fn refused_connect(r: &Refusal) -> String {
     match r.why {
-        Why::Unknown => tr("That device is no longer in the list.").to_string(),
+        // The service answers Invalid("unknown device") for a key that has left the list.
+        Why::Unknown | Why::Invalid => tr("That device is no longer in the list.").to_string(),
         Why::Io => tr("The receiver did not answer. Try again.").to_string(),
         Why::Gone => r.text.clone(),
-        Why::Busy | Why::Full | Why::Invalid | Why::Other => {
+        Why::Busy | Why::Full | Why::Other => {
             tr("It could not be connected now. Try again.").to_string()
         }
     }
@@ -965,7 +966,8 @@ mod tests {
         };
         assert!(refused_connect(&refused(Why::Unknown)).contains("no longer in the list"));
         assert!(refused_connect(&refused(Why::Io)).contains("did not answer"));
-        assert!(refused_connect(&refused(Why::Invalid)).contains("could not be connected"));
+        assert!(refused_connect(&refused(Why::Invalid)).contains("no longer in the list"));
+        assert!(refused_connect(&refused(Why::Other)).contains("could not be connected"));
         assert_eq!(refused_connect(&refused(Why::Gone)), "plain");
     }
 
