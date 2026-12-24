@@ -96,17 +96,90 @@ fn unreadable_name_is_empty_but_failed_info_is_an_error() {
     let no_name = "> 10 FF 83 B5 61 01 00\n< 10 FF 8F 83 B5 02 00\n";
     let got = pairing::paired(&channel(&format!("{INFO_1}{no_name}")), 1).unwrap();
     assert_eq!(got.unwrap().name, "");
-    let bad_utf8 =
-        "> 10 FF 83 B5 61 01 00\n< 11 FF 83 B5 61 01 02 FF FE 00 00 00 00 00 00 00 00 00 00 00\n";
-    let got = pairing::paired(&channel(&format!("{INFO_1}{bad_utf8}")), 1).unwrap();
-    assert_eq!(got.unwrap().name, "");
-    let too_long =
-        "> 10 FF 83 B5 61 01 00\n< 11 FF 83 B5 61 01 0E 41 41 41 41 41 41 41 41 41 41 41 41 41\n";
-    let got = pairing::paired(&channel(&format!("{INFO_1}{too_long}")), 1).unwrap();
+    // The name answer is for another selector.
+    let wrong =
+        "> 10 FF 83 B5 61 01 00\n< 11 FF 83 B5 61 02 02 41 42 00 00 00 00 00 00 00 00 00 00 00\n";
+    let got = pairing::paired(&channel(&format!("{INFO_1}{wrong}")), 1).unwrap();
     assert_eq!(got.unwrap().name, "");
     // The link dies on the name read: not an empty name.
     let err = pairing::paired(&channel(&format!("{INFO_1}> 10 FF 83 B5 61 01 00\n")), 1);
     assert!(matches!(err, Err(Error::Disconnected)), "{err:?}");
+}
+
+#[test]
+fn a_name_read_that_times_out_is_an_error() {
+    // The later step keeps the link open, so the name read really times out.
+    let t = format!("{INFO_1}> 10 FF 83 B5 61 01 00\n> 10 FF 81 00 00 00 00\n");
+    let err = pairing::paired(&channel(&t), 1);
+    assert!(matches!(err, Err(Error::Timeout)), "{err:?}");
+}
+
+fn name_reply(len: u8, bytes: &[u8]) -> String {
+    let mut frame = vec![0x11, 0xFF, 0x83, 0xB5, 0x61, 0x01, len];
+    frame.extend_from_slice(bytes);
+    frame.resize(20, 0);
+    let hex: Vec<_> = frame.iter().map(|b| format!("{b:02X}")).collect();
+    format!("> 10 FF 83 B5 61 01 00\n< {}\n", hex.join(" "))
+}
+
+fn name_of(len: u8, bytes: &[u8]) -> String {
+    let t = format!("{INFO_1}{}", name_reply(len, bytes));
+    pairing::paired(&channel(&t), 1).unwrap().unwrap().name
+}
+
+#[test]
+fn a_long_name_is_cut_to_what_fits_and_bad_bytes_are_replaced() {
+    assert_eq!(name_of(14, &[b'A'; 13]), "A".repeat(13));
+    assert_eq!(name_of(0xFF, &[b'B'; 13]), "B".repeat(13));
+    // The cut falls inside a two-byte character: no replacement character at the end.
+    let mut cut = vec![b'a'; 12];
+    cut.extend_from_slice("\u{e9}".as_bytes());
+    assert_eq!(name_of(14, &cut), "a".repeat(12));
+    assert_eq!(name_of(2, &[0xFF, 0xFE]), "\u{FFFD}\u{FFFD}");
+}
+
+#[test]
+fn another_slots_late_answer_is_not_taken_for_ours() {
+    // A stale answer for slot 2 arrives before the one for slot 1.
+    let stale = "< 11 FF 83 B5 52 02 34 B0 AA BB CC DD 01 00 02 0A 01 00 00 00\n";
+    let t = INFO_1.replace("< 11", &format!("{stale}< 11"));
+    assert_eq!(
+        pairing::paired(&channel(&format!("{t}{NAME_1}")), 1).unwrap(),
+        Some(mx())
+    );
+    let stale_name = "< 11 FF 83 B5 62 01 02 5A 5A 00 00 00 00 00 00 00 00 00 00 00\n";
+    let t = NAME_1.replace("< 11", &format!("{stale_name}< 11"));
+    assert_eq!(
+        pairing::paired(&channel(&format!("{INFO_1}{t}")), 1).unwrap(),
+        Some(mx())
+    );
+}
+
+#[test]
+fn a_short_answer_to_a_long_read_is_malformed() {
+    let t = "> 10 FF 83 B5 51 00 00\n< 10 FF 83 B5 51 02 34\n";
+    let err = pairing::paired(&channel(t), 1);
+    assert!(matches!(err, Err(Error::Malformed(_))), "{err:?}");
+}
+
+#[test]
+fn kinds_of_other_devices() {
+    for (flags, kind) in [
+        (0x03, Kind::Numpad),
+        (0x08, Kind::Trackball),
+        (0x09, Kind::Touchpad),
+        (0x0F, Kind::Other),
+        (0x00, Kind::Other),
+    ] {
+        let t = format!(
+            "> 10 FF 83 B5 51 00 00\n< 11 FF 83 B5 51 {flags:02X} 34 B0 12 34 56 78 00 00 00 00 00 00 00 00\n\
+             > 10 FF 83 B5 61 01 00\n< 10 FF 8F 83 B5 02 00\n"
+        );
+        assert_eq!(
+            pairing::paired(&channel(&t), 1).unwrap().unwrap().kind,
+            kind
+        );
+    }
 }
 
 #[test]
@@ -165,6 +238,9 @@ fn pair_uses_a_long_write_with_the_entropy_of_the_kind() {
     pairing::pair(&channel(&mouse), &found(Kind::Mouse)).unwrap();
     let kbd = format!("> 11 FF 82 C1 01 00 01 02 03 04 05 06 05 14 00 00 00 00 00 00\n{ack}");
     pairing::pair(&channel(&kbd), &found(Kind::Keyboard)).unwrap();
+    for kind in [Kind::Trackball, Kind::Numpad, Kind::Touchpad, Kind::Other] {
+        pairing::pair(&channel(&mouse), &found(kind)).unwrap();
+    }
 }
 
 #[test]
@@ -195,10 +271,14 @@ fn unpair_refuses_a_changed_or_empty_slot_and_writes_nothing() {
 
 #[test]
 fn unpair_write_is_not_retried() {
-    // The write goes out once and the link ends without an answer.
-    let t = format!("{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n");
+    // The receiver refuses the write. A second write would hit the later step and
+    // panic the mock.
+    let t = format!(
+        "{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n< 10 FF 8F 82 C1 07 00\n\
+         > 10 FF 81 00 00 00 00\n"
+    );
     let err = pairing::unpair(&channel(&t), 1, "12345678").unwrap_err();
-    assert!(matches!(err, Error::Disconnected), "{err:?}");
+    assert!(matches!(err, Error::Register { code: 0x07 }), "{err:?}");
 }
 
 fn long(sub_id: u8, address: u8, params: &[u8]) -> Report {
@@ -266,25 +346,27 @@ fn device_found_name_frame() {
             name: "Keys".into()
         })
     );
-    let full = long(
-        0x4F,
-        0x02,
-        &[
-            0x01, 0x01, 13, b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A', b'A',
-            b'A',
-        ],
+    let mut long_name = vec![0x01, 0x01, 14];
+    long_name.extend_from_slice(&[b'A'; 13]);
+    assert_eq!(
+        pairing::decode(&long(0x4F, 0x02, &long_name)),
+        Some(Notice::Name {
+            counter: 0x0102,
+            name: "A".repeat(13)
+        })
     );
-    assert!(matches!(pairing::decode(&full), Some(Notice::Name { .. })));
+    assert_eq!(
+        pairing::decode(&long(0x4F, 0x02, &[1, 1, 2, 0xFF, 0xFE])),
+        Some(Notice::Name {
+            counter: 0x0102,
+            name: "\u{FFFD}\u{FFFD}".into()
+        })
+    );
 }
 
 #[test]
 fn device_found_junk_is_ignored() {
-    // Name longer than the frame, bad UTF-8, unknown part, short report.
-    assert_eq!(pairing::decode(&long(0x4F, 0x02, &[1, 1, 14, b'A'])), None);
-    assert_eq!(
-        pairing::decode(&long(0x4F, 0x02, &[1, 1, 2, 0xFF, 0xFE])),
-        None
-    );
+    // Unknown part, short report.
     assert_eq!(
         pairing::decode(&long(0x4F, 0x02, &[1, 2, 2, b'A', b'B'])),
         None
@@ -326,13 +408,18 @@ fn pairing_status() {
 }
 
 #[test]
-fn pairing_success_with_a_slot_out_of_range_is_ignored() {
+fn pairing_success_with_an_unusable_slot_is_a_close_without_slot() {
+    let closed = Some(Notice::Pairing {
+        open: false,
+        slot: None,
+        error: None,
+    });
     for slot in [0, 7, 0xFF] {
         let mut p = [0u8; 16];
         p[7] = slot;
-        assert_eq!(pairing::decode(&long(0x54, 0x02, &p)), None);
+        assert_eq!(pairing::decode(&long(0x54, 0x02, &p)), closed);
     }
-    assert_eq!(pairing::decode(&short(0x54, 0x02, &[0])), None);
+    assert_eq!(pairing::decode(&short(0x54, 0x02, &[0])), closed);
 }
 
 #[test]

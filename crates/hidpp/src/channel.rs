@@ -16,6 +16,10 @@ const DIRECT_INDEX: u8 = 0xFF;
 /// Index Bluetooth direct devices may answer with instead.
 const BT_REPLY_INDEX: u8 = 0x00;
 
+/// HID++ 1.0 long register read of the receiver info register (pairing info and names).
+const GET_LONG_REGISTER: u8 = 0x83;
+const REG_RECEIVER_INFO: u8 = 0xB5;
+
 type Pending = (Report, mpsc::Sender<Result<Report>>);
 
 #[derive(Default)]
@@ -45,6 +49,14 @@ fn classify(q: &Report, r: &Report) -> Option<Result<Report>> {
     }
     let echoes_request = r.address == q.sub_id && r.params[0] == q.address;
     if r.sub_id == q.sub_id && r.address == q.address {
+        // Every slot's info and name read is `83 B5`: the selector tells them apart,
+        // as in Solaar base.py; another selector's answer is not ours.
+        if q.sub_id == GET_LONG_REGISTER
+            && q.address == REG_RECEIVER_INFO
+            && r.params[0] != q.params[0]
+        {
+            return None;
+        }
         Some(Ok(*r))
     } else if r.sub_id == ERROR_SUB_ID_2_0 && echoes_request {
         Some(Err(Error::Feature { code: r.params[1] }))

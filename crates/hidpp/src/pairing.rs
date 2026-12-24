@@ -31,6 +31,7 @@ const NOT_CONNECTED: u8 = 0x40;
 const UNIT_ID: std::ops::Range<usize> = 4..8;
 /// A name starts after its 3 header bytes; at most 13 fit a long report.
 const NAME_START: usize = 3;
+const NAME_MAX: usize = 16 - NAME_START;
 /// Notification flags to set before a discovery: WIRELESS and SOFTWARE_PRESENT.
 const NOTIFY_PAIRING: u32 = 0x00_01_00 | 0x00_08_00;
 const DISCOVERY_START: u8 = 0x01;
@@ -134,7 +135,13 @@ fn check_slot(slot: u8) -> Result<()> {
 /// Long answer to a read of `register`, selected by `params`.
 fn read(ch: &Channel, register: u8, params: &[u8]) -> Result<[u8; 16]> {
     let req = Report::new_short(RECEIVER_INDEX, GET_LONG_REGISTER, register, params);
-    Ok(ch.request(req, DEFAULT_TIMEOUT)?.params)
+    let reply = ch.request(req, DEFAULT_TIMEOUT)?;
+    if !reply.long {
+        return Err(Error::Malformed(format!(
+            "short answer to a read of register {register:02x}"
+        )));
+    }
+    Ok(reply.params)
 }
 
 fn write_pairing(ch: &Channel, params: &[u8]) -> Result<()> {
@@ -186,21 +193,25 @@ fn read_info(ch: &Channel, slot: u8) -> Result<Option<Info>> {
     }))
 }
 
-/// Name at `p[2]` (length) and `p[3..]`, as in the name register and the 0x4F notification.
-fn parse_name(p: &[u8; 16]) -> Option<String> {
+/// Name at `p[2]` (length) and `p[3..]`, as in the name register and the 0x4F
+/// notification. A length past the frame is cut to what fits (a character split by the
+/// cut is dropped); bad bytes become replacement characters.
+fn parse_name(p: &[u8; 16]) -> String {
     let len = usize::from(p[2]);
-    String::from_utf8(p.get(NAME_START..NAME_START + len)?.to_vec()).ok()
+    let name = String::from_utf8_lossy(&p[NAME_START..NAME_START + len.min(NAME_MAX)]);
+    if len > NAME_MAX {
+        name.trim_end_matches('\u{FFFD}').to_string()
+    } else {
+        name.into_owned()
+    }
 }
 
-/// An unreadable name is empty; a dead link is still an error.
+/// A protocol error or a name that is not ours reads as empty; a timeout or a dead
+/// link is an error, so a late answer is not mistaken for the next read's.
 fn read_name(ch: &Channel, slot: u8) -> Result<String> {
     match read(ch, REG_RECEIVER_INFO, &[INFO_NAME + slot, NAME_PART]) {
-        Ok(p) if p[0] == INFO_NAME + slot && p[1] == NAME_PART => {
-            Ok(parse_name(&p).unwrap_or_default())
-        }
-        Ok(_) | Err(Error::Register { .. } | Error::Malformed(_) | Error::Timeout) => {
-            Ok(String::new())
-        }
+        Ok(p) if p[0] == INFO_NAME + slot && p[1] == NAME_PART => Ok(parse_name(&p)),
+        Ok(_) | Err(Error::Register { .. } | Error::Malformed(_)) => Ok(String::new()),
         Err(e) => Err(e),
     }
 }
@@ -237,7 +248,8 @@ pub fn cancel_discovery(ch: &Channel) -> Result<()> {
     write_discovery(ch, DISCOVERY_CANCEL_SECONDS, DISCOVERY_CANCEL)
 }
 
-/// Pairs `found` in any free slot.
+/// Pairs `found` in any free slot. An error, a timeout included, does not mean nothing
+/// happened: the caller reads the list again.
 pub fn pair(ch: &Channel, found: &Found) -> Result<()> {
     let entropy = if found.kind == Kind::Keyboard {
         ENTROPY_KEYBOARD
@@ -259,7 +271,8 @@ pub fn cancel_pairing(ch: &Channel) -> Result<()> {
 
 /// Unpairs `slot` only if it still holds `unit_id`: the slot is read right before the
 /// write and a mismatch or an empty slot is `Error::Invalid` with nothing written.
-/// The write is not retried.
+/// The write is not retried; after an error, a timeout included, the caller reads the
+/// list again to see whether the slot is gone.
 pub fn unpair(ch: &Channel, slot: u8, unit_id: &str) -> Result<()> {
     match read_info(ch, slot)? {
         Some(info) if info.unit_id.eq_ignore_ascii_case(unit_id) => {
@@ -355,27 +368,24 @@ fn found_part(r: &Report) -> Option<Notice> {
         }),
         PART_NAME => Some(Notice::Name {
             counter,
-            name: parse_name(p)?,
+            name: parse_name(p),
         }),
         _ => None,
     }
 }
 
-fn pairing_status(r: &Report) -> Option<Notice> {
+fn pairing_status(r: &Report) -> Notice {
     let error = failure(r.params[0]);
-    let slot = if r.address == STATUS_PAIRED && error.is_none() {
-        // The slot is in the long report only.
-        let slot = r.params[7];
-        check_slot(slot).ok().filter(|_| r.long)?;
-        Some(slot)
-    } else {
-        None
-    };
-    Some(Notice::Pairing {
+    // The slot is in the long report only; one out of range is a close without slot,
+    // so the session ends and the caller reads the list again.
+    let slot = (r.address == STATUS_PAIRED && error.is_none() && r.long)
+        .then_some(r.params[7])
+        .filter(|&slot| check_slot(slot).is_ok());
+    Notice::Pairing {
         open: r.address == STATUS_OPEN,
         slot,
         error,
-    })
+    }
 }
 
 /// `None` for anything that is not a well-formed pairing notification.
@@ -389,7 +399,7 @@ pub fn decode(r: &Report) -> Option<Notice> {
             error: failure(r.params[0]),
         }),
         N_DEVICE_FOUND if r.long => found_part(r),
-        N_PAIRING_STATUS => pairing_status(r),
+        N_PAIRING_STATUS => Some(pairing_status(r)),
         N_PASSKEY_REQUEST if r.long => {
             let digits = &r.params[..PASSKEY_DIGITS];
             digits
