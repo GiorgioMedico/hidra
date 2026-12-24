@@ -47,24 +47,6 @@ pub fn switch_before(dev: &Device, host: u8, deadline: Instant) -> Result<()> {
     dev.send(CHANGE_HOST, FN_SWITCH, &[host])
 }
 
-/// One entry per host channel; `None` = not paired or no name stored.
-pub fn names(dev: &Device) -> Result<Vec<Option<String>>> {
-    let r = dev.call(HOSTS_INFO, FN_INFO, &[])?;
-    let (flags, count) = (r[0], r[2]);
-    if flags & CAP_HOST_NAMES == 0 {
-        return Ok(vec![None; count.into()]);
-    }
-    // Same order as the recorded session: all descriptors first, then the names.
-    let infos = (0..count)
-        .map(|host| dev.call(HOSTS_INFO, FN_HOST, &[host]))
-        .collect::<Result<Vec<_>>>()?;
-    infos
-        .iter()
-        .zip(0..)
-        .map(|(info, host)| host_name(dev, host, info))
-        .collect()
-}
-
 /// One Easy-Switch host channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -111,5 +93,5 @@ fn host_name(dev: &Device, host: u8, info: &[u8; 16]) -> Result<Option<String>> 
         let take = (name_len - name.len()).min(NAME_CHUNK);
         name.extend_from_slice(&r[NAME_START..NAME_START + take]);
     }
-    Ok(Some(String::from_utf8_lossy(&name).into_owned()))
+    Ok(Some(crate::printable(&String::from_utf8_lossy(&name))))
 }

@@ -129,6 +129,18 @@ fn name_of(len: u8, bytes: &[u8]) -> String {
 }
 
 #[test]
+fn control_characters_are_dropped_from_names() {
+    assert_eq!(name_of(8, b"MX\0 Ke\x07y"), "MX Key");
+    assert_eq!(
+        pairing::decode(&long(0x4F, 0x02, &[1, 1, 4, b'K', 0, b'e', b'\n'])),
+        Some(Notice::Name {
+            counter: 0x0102,
+            name: "Ke".into()
+        })
+    );
+}
+
+#[test]
 fn a_long_name_is_cut_to_what_fits_and_bad_bytes_are_replaced() {
     assert_eq!(name_of(14, &[b'A'; 13]), "A".repeat(13));
     assert_eq!(name_of(0xFF, &[b'B'; 13]), "B".repeat(13));
@@ -217,12 +229,6 @@ fn start_discovery_does_not_rewrite_flags_already_set() {
     pairing::start_discovery(&channel(t), 5).unwrap();
 }
 
-#[test]
-fn cancel_discovery_frame() {
-    let t = "> 10 FF 80 C0 1E 02 00\n< 10 FF 80 C0 00 00 00\n";
-    pairing::cancel_discovery(&channel(t)).unwrap();
-}
-
 fn found(kind: Kind) -> Found {
     Found {
         address: [1, 2, 3, 4, 5, 6],
@@ -244,11 +250,14 @@ fn pair_uses_a_long_write_with_the_entropy_of_the_kind() {
     }
 }
 
-#[test]
-fn cancel_pairing_frame() {
-    let t =
-        format!("> 11 FF 82 C1 02 00 {ZERO6} 00 14 00 00 00 00 00 00\n< 10 FF 82 C1 00 00 00\n");
-    pairing::cancel_pairing(&channel(&t)).unwrap();
+/// With no deadline worth speaking of.
+fn unpair(ch: &Channel, slot: u8, unit_id: &str) -> hidpp::Result<()> {
+    pairing::unpair_before(
+        ch,
+        slot,
+        unit_id,
+        Instant::now() + Duration::from_secs(3600),
+    )
 }
 
 #[test]
@@ -256,7 +265,7 @@ fn unpair_reads_again_then_writes_slot_only() {
     let t = format!(
         "{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n< 10 FF 82 C1 00 00 00\n"
     );
-    pairing::unpair(&channel(&t), 1, "12345678").unwrap();
+    unpair(&channel(&t), 1, "12345678").unwrap();
 }
 
 #[test]
@@ -285,11 +294,11 @@ fn unpair_after_its_deadline_writes_nothing() {
 #[test]
 fn unpair_refuses_a_changed_or_empty_slot_and_writes_nothing() {
     // The script has no write step: one would panic the mock.
-    let err = pairing::unpair(&channel(INFO_1), 1, "AABBCCDD").unwrap_err();
+    let err = unpair(&channel(INFO_1), 1, "AABBCCDD").unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err:?}");
-    let err = pairing::unpair(&channel(&empty(2)), 2, "12345678").unwrap_err();
+    let err = unpair(&channel(&empty(2)), 2, "12345678").unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err:?}");
-    let err = pairing::unpair(&channel(""), 9, "12345678").unwrap_err();
+    let err = unpair(&channel(""), 9, "12345678").unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err:?}");
 }
 
@@ -301,7 +310,7 @@ fn unpair_write_is_not_retried() {
         "{INFO_1}> 11 FF 82 C1 03 01 {ZERO6} 00 00 00 00 00 00 00 00\n< 10 FF 8F 82 C1 07 00\n\
          > 10 FF 81 00 00 00 00\n"
     );
-    let err = pairing::unpair(&channel(&t), 1, "12345678").unwrap_err();
+    let err = unpair(&channel(&t), 1, "12345678").unwrap_err();
     assert!(matches!(err, Error::Register { code: 0x07 }), "{err:?}");
 }
 

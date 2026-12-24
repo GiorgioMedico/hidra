@@ -496,9 +496,20 @@ fn start_with(
     hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
     tweak: impl FnOnce(&mut Mouse),
 ) -> Rig {
+    start_as(test, at, hook, tweak, true)
+}
+
+/// Like `start_with`; `known` false: the config has not got the mouse, which is a new device.
+fn start_as(
+    test: &str,
+    at: usize,
+    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+    tweak: impl FnOnce(&mut Mouse),
+    known: bool,
+) -> Rig {
     let dir = std::env::temp_dir().join(format!("hidra-sim-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut rig = rig(dir.join("config.toml"), at, hook, tweak);
+    let mut rig = rig(dir.join("config.toml"), at, hook, tweak, known);
     rig.tmp = Some(TempDir(dir));
     rig
 }
@@ -538,13 +549,17 @@ fn rig(
     at: usize,
     hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
     tweak: impl FnOnce(&mut Mouse),
+    known: bool,
 ) -> Rig {
     let text = [
         include_str!("../../../../tests/fixtures/example-config.toml"),
         APPS,
     ]
     .concat();
-    let config: Config = toml::from_str(&text).unwrap();
+    let mut config: Config = toml::from_str(&text).unwrap();
+    if !known {
+        config.devices.remove(ID);
+    }
     let keys = Keys::default();
     let changes = Arc::new(AtomicUsize::new(0));
     let count = changes.clone();

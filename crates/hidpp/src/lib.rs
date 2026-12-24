@@ -16,3 +16,8 @@ pub use error::{Error, Result};
 pub use report::Report;
 #[cfg(any(test, feature = "mock"))]
 pub use trace::MockLink;
+
+/// A name read from a device, without control characters (a NUL breaks the app's labels).
+pub(crate) fn printable(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect()
+}

@@ -405,6 +405,7 @@ impl State {
             && std::mem::take(&mut device.removed)
         {
             self.save_logged();
+            self.changed(id);
         }
     }
 
@@ -681,6 +682,25 @@ mod tests {
             assert!(!state.config.devices[ID].removed, "online {online}");
             assert!(!on_disk_removed(&f.path), "online {online}");
         }
+    }
+
+    #[test]
+    fn a_device_that_is_back_tells_the_clients_once() {
+        let f = fixture("removed_back_signal", false, false);
+        let mut state = crate::worker::lock(&f.api.state);
+        list(&mut state, "r", &[]);
+        state.unpaired_here("r", ID, true);
+        let before = f.changes.load(std::sync::atomic::Ordering::SeqCst);
+        state.device_is_back(ID);
+        assert_eq!(
+            f.changes.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        state.device_is_back(ID);
+        assert_eq!(
+            f.changes.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
     }
 
     #[test]

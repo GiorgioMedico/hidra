@@ -291,43 +291,22 @@ fn hosts_current() {
 }
 
 #[test]
-fn host_names() {
+fn host_names_in_a_recording() {
     // Recording order: CHANGE HOST fn0, then HOSTS INFO fn0, fn1 and fn3 per host.
     // All three hosts are paired; host 0's name is a placeholder, hosts 1 and 2
     // carry the generic name the receiver reports (22 chars = two fn3 chunks).
     let d = dev("recorded/hosts.trace");
     host::current(&d).unwrap();
     let receiver = || Some("Logitech Bolt receiver".to_string());
+    let names: Vec<_> = host::channels(&d)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
     assert_eq!(
-        host::names(&d).unwrap(),
+        names,
         vec![Some("host".to_string()), receiver(), receiver()]
     );
-}
-
-#[test]
-fn host_names_unpaired_and_unnamed_are_none() {
-    // Hand-written: host 0 "hi"; host 1 unpaired (status 0, no fn3 read);
-    // host 2 paired with name_len 0.
-    let info =
-        |h: u8, status: u8, len: u8| exchange(IDX_HOSTS_INFO, 1, &[h], &[h, status, 5, 1, len, 24]);
-    let d = dev_with(&[
-        exchange(IDX_HOSTS_INFO, 0, &[], &[0x13, 0x08, 3, 0]),
-        info(0, 1, 2),
-        info(1, 0, 0),
-        info(2, 1, 0),
-        exchange(IDX_HOSTS_INFO, 3, &[0, 0], &[0, 0, b'h', b'i']),
-    ]);
-    assert_eq!(
-        host::names(&d).unwrap(),
-        vec![Some("hi".to_string()), None, None]
-    );
-}
-
-#[test]
-fn host_names_need_the_capability_flag() {
-    // Solaar reads names only when capability bit 0x01 is set: no further reads.
-    let d = dev_with(&[exchange(IDX_HOSTS_INFO, 0, &[], &[0x00, 0x00, 3, 0])]);
-    assert_eq!(host::names(&d).unwrap(), vec![None, None, None]);
 }
 
 #[test]
@@ -348,6 +327,21 @@ fn host_channels_tell_paired_from_unnamed() {
         .map(|c| (c.paired, c.name.as_deref()))
         .collect();
     assert_eq!(seen, [(true, Some("hi")), (false, None), (true, None)]);
+}
+
+#[test]
+fn control_characters_are_dropped_from_host_names() {
+    let d = dev_with(&[
+        exchange(IDX_HOSTS_INFO, 0, &[], &[0x01, 0x08, 1, 0]),
+        exchange(IDX_HOSTS_INFO, 1, &[0], &[0, 1, 5, 1, 4, 24]),
+        exchange(IDX_HOSTS_INFO, 3, &[0, 0], &[0, 0, b'h', 0, b'i', 0x1B]),
+    ]);
+    let names: Vec<_> = host::channels(&d)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, [Some("hi".to_string())]);
 }
 
 #[test]

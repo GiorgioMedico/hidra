@@ -591,6 +591,53 @@ fn unpairing_at_every_request_of_a_setup() {
     panic!("the setup never ended");
 }
 
+/// A device Hidra has never seen, unpaired in Hidra while it is first being set up: it leaves
+/// no card behind, whatever request of the setup the unpair came at.
+#[test]
+fn a_new_device_unpaired_during_its_first_setup_leaves_no_card() {
+    const START: usize = 18;
+    let mut cases = 0;
+    for at in START + 1..MAX_REQUESTS {
+        let hook = move |_: &Sim, state: &Arc<Mutex<State>>| {
+            let id = (state.lock().unwrap().receivers.views().first()).map(|r| r.id.clone());
+            if let Some(id) = id {
+                drop(HidraApi::new(state.clone()).unpair_start(&id, 1, ID));
+            }
+        };
+        let rig = start_as("new_unpair_at", at, hook, |_| {}, false);
+        let what = format!("unpair at request {at}");
+        rig.wait(&what, |r| {
+            r.hook_was_called()
+                || (r.online() && r.view(ID).caps.is_some_and(|c| c.channels.is_some()))
+        });
+        let called = rig.hook_was_called();
+        if called {
+            rig.wait(&what, |r| {
+                !r.online()
+                    && r.receivers()
+                        .first()
+                        .is_some_and(|rx| rx.devices.iter().all(|d| d.id != ID))
+            });
+            // The setup that was under way ends by itself, a moment after the unpair.
+            thread::sleep(Duration::from_millis(150));
+            let state = rig.state.lock().unwrap();
+            let card = state.config.devices.get(ID).is_some_and(|d| !d.removed);
+            assert!(!card, "{what}: a card is left");
+            cases += usize::from(state.config.devices.contains_key(ID));
+            drop(state);
+        }
+        rig.unplug();
+        if !called {
+            assert!(
+                cases > 0,
+                "the unpair never came before the device was recorded"
+            );
+            return;
+        }
+    }
+    panic!("the setup never ended");
+}
+
 impl Rig {
     fn first_key(&self) -> Option<u16> {
         match self.pairing() {

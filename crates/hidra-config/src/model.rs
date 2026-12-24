@@ -196,8 +196,9 @@ pub struct DeviceView {
     /// Config fields that were skipped as invalid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
-    /// Whether the receiver lists the device. `None`: not known (no receiver, its list not
-    /// read, or not a Bolt device).
+    /// `Some(true)`: a receiver lists the device. `Some(false)`: the user removed it in Hidra
+    /// and no list has it. `None`: neither, which says nothing (no receiver, its list not read,
+    /// another receiver, or paired outside Hidra).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired: Option<bool>,
 }

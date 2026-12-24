@@ -15,5 +15,7 @@ pub fn get(dev: &Device) -> Result<String> {
         let take = (len - name.len()).min(reply.len());
         name.extend_from_slice(&reply[..take]);
     }
-    String::from_utf8(name).map_err(|e| Error::Malformed(format!("device name: {e}")))
+    String::from_utf8(name)
+        .map(|n| crate::printable(&n))
+        .map_err(|e| Error::Malformed(format!("device name: {e}")))
 }

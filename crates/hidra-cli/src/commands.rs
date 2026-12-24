@@ -171,9 +171,9 @@ fn wheel_line(dev: &Device) -> Result<String> {
 
 fn hosts_line(dev: &Device) -> Result<String> {
     let (count, current) = host::current(dev)?;
-    let names = match host::names(dev) {
+    let names: Vec<_> = match host::channels(dev) {
         Err(Error::Unsupported(_)) => Vec::new(),
-        other => other?,
+        other => other?.into_iter().map(|c| c.name).collect(),
     };
     let mut text = format!("{count}, current {}", u16::from(current) + 1);
     for (i, name) in names.iter().enumerate() {

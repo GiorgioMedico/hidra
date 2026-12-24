@@ -122,6 +122,10 @@ pub struct Session {
     phase: Phase,
     /// The list when the session began.
     before: Option<Vec<Paired>>,
+    /// The discovery was started and the receiver has not said it closed.
+    discovery_open: bool,
+    /// Slots that linked up since the pair was sent.
+    linked: Vec<u8>,
 }
 
 pub fn kind_name(kind: Kind) -> &'static str {
@@ -141,6 +145,8 @@ impl Default for Session {
             epoch: 0,
             phase: Phase::Idle,
             before: None,
+            discovery_open: false,
+            linked: Vec::new(),
         }
     }
 }
@@ -154,9 +160,11 @@ impl Session {
         self.view().active()
     }
 
-    /// `known` is the last list read. Fails only when a session is under way.
+    /// `known` is the last list read; without it the list is read first.
     pub fn start(&mut self, known: Option<Vec<Paired>>, now: Instant) -> Vec<Command> {
         self.epoch += 1;
+        self.discovery_open = true;
+        self.linked.clear();
         let read = known.is_none().then_some(Command::ReadList);
         self.before = known;
         self.phase = Phase::Searching {
@@ -362,6 +370,9 @@ fn click_name(click: &Click) -> String {
 
 impl Session {
     pub fn notice(&mut self, notice: Notice, now: Instant) -> Vec<Command> {
+        if matches!(notice, Notice::Discovery { open: false, .. }) {
+            self.discovery_open = false;
+        }
         match &self.phase {
             Phase::Searching { .. } => self.searching_notice(notice),
             Phase::Connecting { .. } | Phase::Passkey { .. } => self.pairing_notice(notice, now),
@@ -492,7 +503,15 @@ impl Session {
     }
 
     /// A device went on or off line at `slot`.
-    pub fn link(&mut self, slot: u8, online: bool, _now: Instant) -> Vec<Command> {
+    pub fn link(&mut self, slot: u8, online: bool) -> Vec<Command> {
+        if online
+            && matches!(
+                self.phase,
+                Phase::Connecting { .. } | Phase::Passkey { .. } | Phase::Verifying(_)
+            )
+        {
+            self.linked.push(slot);
+        }
         let new_slot = self
             .before
             .as_ref()
@@ -506,7 +525,7 @@ impl Session {
         }
     }
 
-    pub fn started(&mut self, epoch: u64, outcome: Outcome, _now: Instant) -> Vec<Command> {
+    pub fn started(&mut self, epoch: u64, outcome: Outcome) -> Vec<Command> {
         let Phase::Searching { started, .. } = &mut self.phase else {
             return Vec::new();
         };
@@ -588,16 +607,23 @@ impl Session {
             id: device.unit_id.clone(),
             name: name.unwrap_or(found_name),
         };
-        Vec::new()
+        // As Solaar closes what is left open once it is done.
+        let cancel = std::mem::take(&mut self.discovery_open);
+        cancel
+            .then_some(Command::Cancel { pairing: false })
+            .into_iter()
+            .collect()
     }
 
-    /// The first device of `list` that the list at the start did not have.
+    /// The first device of `list` that the list at the start did not have, or that linked up
+    /// in its slot since the pair was sent (the same one, paired again where it was).
     fn new_device<'a>(&self, list: &'a [Paired]) -> Option<&'a Paired> {
         let before = self.before.as_ref()?;
         let known = |p: &Paired| {
-            before
-                .iter()
-                .any(|b| b.slot == p.slot && b.unit_id == p.unit_id)
+            !self.linked.contains(&p.slot)
+                && before
+                    .iter()
+                    .any(|b| b.slot == p.slot && b.unit_id == p.unit_id)
         };
         list.iter().find(|p| !known(p))
     }
@@ -736,7 +762,7 @@ mod tests {
         let mut s = Session::default();
         s.start(Some(known), at(0));
         let epoch = s.epoch();
-        s.started(epoch, Outcome::Ok, at(10));
+        s.started(epoch, Outcome::Ok);
         s.notice(address(7, 0xA1, Kind::Mouse, 0), at(20));
         s.notice(named(7, "Mouse"), at(30));
         s
@@ -866,7 +892,7 @@ mod tests {
         };
         assert!(s.notice(close, at(1)).is_empty());
         assert!(s.active());
-        s.started(s.epoch(), Outcome::Ok, at(2));
+        s.started(s.epoch(), Outcome::Ok);
         let close = Notice::Discovery {
             open: false,
             error: Some(Failure::Timeout),
@@ -907,7 +933,7 @@ mod tests {
         ] {
             let mut s = Session::default();
             s.start(Some(vec![]), at(0));
-            s.started(s.epoch(), outcome, at(1));
+            s.started(s.epoch(), outcome);
             assert_eq!(s.view(), failed(reason), "{outcome:?}");
         }
     }
@@ -1048,13 +1074,13 @@ mod tests {
     fn a_link_up_of_a_new_slot_ends_the_wait() {
         let mut s = connecting(vec![device(1, "AAAA", "Old")]);
         s.notice(closed(None, None), at(200));
-        assert!(
-            s.link(1, true, at(300)).is_empty(),
-            "a known slot is no news"
-        );
-        assert_eq!(s.link(2, true, at(400)), [Command::ReadList]);
+        assert_eq!(s.link(2, true), [Command::ReadList]);
         s.list(s.epoch(), Ok(&[device(1, "AAAA", "Old")]), at(500));
         assert_eq!(s.view(), failed(FAIL_FAILED), "nothing new after all");
+        // The wait goes on after a known slot linked up: its own evidence is read with the list.
+        let mut s = connecting(vec![device(1, "AAAA", "Old")]);
+        s.notice(closed(None, None), at(200));
+        assert!(s.link(1, true).is_empty(), "a known slot is no news");
     }
 
     #[test]
@@ -1144,6 +1170,68 @@ mod tests {
         }
     }
 
+    /// The same mouse paired again into the slot it had: the receiver closes without a slot,
+    /// and the list is as it was. A link-up of that slot since the pair was sent says the
+    /// mouse is there; the old slot in the list alone does not.
+    #[test]
+    fn a_device_back_in_its_old_slot_is_done_when_the_slot_linked_up_meanwhile() {
+        let old = [device(1, "AAAA", "Mouse")];
+        let done = PairingView::Done {
+            id: "AAAA".into(),
+            name: "Mouse".into(),
+        };
+        let mut s = connecting(old.to_vec());
+        s.notice(closed(None, None), at(200));
+        s.link(1, true);
+        s.tick(at(200 + 1_200));
+        s.list(s.epoch(), Ok(&old), at(1_500));
+        assert_eq!(s.view(), done);
+        // A link-up before the pair was sent is no proof, nor is one of another slot, nor a
+        // link-down.
+        for (during_search, slot, online) in [(true, 1, true), (false, 2, true), (false, 1, false)]
+        {
+            let mut s = Session::default();
+            s.start(Some(old.to_vec()), at(0));
+            s.started(s.epoch(), Outcome::Ok);
+            s.notice(address(7, 0xA1, Kind::Mouse, 0), at(20));
+            if during_search {
+                s.link(slot, online);
+            }
+            s.choose(1, at(100)).unwrap();
+            if !during_search {
+                s.link(slot, online);
+            }
+            s.notice(closed(None, None), at(200));
+            s.tick(at(200 + 1_200));
+            s.list(s.epoch(), Ok(&old), at(1_500));
+            assert_eq!(s.view(), failed(FAIL_FAILED), "{slot} {online}");
+        }
+    }
+
+    /// Solaar closes what is still open when the pairing is over (`pair_window._finish`).
+    #[test]
+    fn a_discovery_the_receiver_did_not_close_is_cancelled_after_a_success() {
+        let list = [device(2, "BBBB", "Mouse")];
+        let cancel = [Command::Cancel { pairing: false }];
+        let mut s = connecting(vec![]);
+        s.notice(closed(Some(2), None), at(200));
+        assert_eq!(s.list(s.epoch(), Ok(&list), at(300)), cancel);
+        assert!(matches!(s.view(), PairingView::Done { .. }));
+        // It said the discovery closed: nothing to cancel.
+        let mut s = connecting(vec![]);
+        let closed_discovery = Notice::Discovery {
+            open: false,
+            error: None,
+        };
+        s.notice(closed_discovery, at(150));
+        s.notice(closed(Some(2), None), at(200));
+        assert_eq!(s.list(s.epoch(), Ok(&list), at(300)), []);
+        // A failure is not a success: its own commands only.
+        let mut s = connecting(vec![]);
+        s.notice(closed(Some(2), None), at(200));
+        assert_eq!(s.list(s.epoch(), Ok(&[]), at(300)), []);
+    }
+
     #[test]
     fn an_unknown_pair_write_is_ignored_once_the_passkey_came() {
         let mut s = connecting(vec![]);
@@ -1180,7 +1268,7 @@ mod tests {
         let old = s.epoch();
         s.cancel();
         s.start(Some(vec![]), at(1_000));
-        s.started(old, Outcome::Gone, at(1_001));
+        s.started(old, Outcome::Gone);
         assert!(s.active(), "the result of the earlier session");
         let before = s.view();
         // Notices that only a pairing can raise.
@@ -1268,7 +1356,7 @@ mod tests {
         let mut s = Session::default();
         s.start(None, at(0));
         s.list(s.epoch(), Ok(&[device(1, "AAAA", "Old")]), at(5));
-        s.started(s.epoch(), Outcome::Ok, at(6));
+        s.started(s.epoch(), Outcome::Ok);
         s.notice(address(1, 0xB1, Kind::Mouse, 0), at(7));
         s.choose(1, at(8)).unwrap();
         s.notice(closed(None, Some(Failure::Timeout)), at(9));

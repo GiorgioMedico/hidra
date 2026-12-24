@@ -30,10 +30,10 @@ mod receiver_side;
 pub const REAPPLY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// A setup that failed, or left a setting unapplied, is tried again this
 /// many times, this long apart (the device is often busy with another program).
-/// The id of the next worker: `Live::handle` tells the workers of two receivers apart by it.
-static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The id of the next worker: `Live::handle` tells the workers of two receivers apart by it.
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 /// What failed, in the errors of a device whose setup was given up; the app looks for it.
 const SETUP_STEP: &str = "setup";
 /// Handling one input event takes longer than this: it is logged.
@@ -148,6 +148,8 @@ struct Running {
     waiting: Vec<Event>,
     /// The device left its slot meanwhile: the setup ends without recording it.
     gone: bool,
+    /// The slot was emptied by an unpair done here, of this unit id.
+    unpaired: Option<String>,
 }
 
 /// A setup waiting for its next attempt.
@@ -406,6 +408,7 @@ impl Worker {
             thread: setup.spawn(),
             waiting: Vec::new(),
             gone: false,
+            unpaired: None,
         });
     }
 
@@ -485,6 +488,11 @@ impl Worker {
             self.known.remove(&index);
             if let Some(id) = &outcome.id {
                 lock(&self.state).set_offline(id, (self.id, index));
+            }
+            // A device new to Hidra was added by this setup: with no list having it, the user
+            // removed it, and no card may stay.
+            if let Some(unit_id) = &setup.unpaired {
+                self.unpaired_setup(unit_id);
             }
             for event in &setup.waiting {
                 self.handle_event(event);
@@ -824,7 +832,7 @@ impl Worker {
             k.written = None;
             let id = k.id.clone();
             lock(&self.state).set_offline(&id, (self.id, index));
-            self.note_offline(&id);
+            self.note_device(&id);
         }
     }
 
@@ -998,6 +1006,7 @@ mod tests {
                 online: true,
             }],
             gone: false,
+            unpaired: None,
         });
         worker.drop_slot(1);
         assert!(!worker.retries.contains_key(&1) && worker.retries.contains_key(&2));

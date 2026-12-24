@@ -256,7 +256,7 @@ impl Worker {
                 }
                 commands
             }
-            What::Started(outcome) => self.pair.session.started(epoch, outcome, now),
+            What::Started(outcome) => self.pair.session.started(epoch, outcome),
             What::Paired(outcome) => self.pair.session.paired(epoch, outcome, now),
             What::Unpaired {
                 slot,
@@ -310,12 +310,23 @@ impl Worker {
             .as_ref()
             .is_ok_and(|l| l.iter().all(|p| p.slot != slot))
         {
+            if let Some(r) = self.running.as_mut().filter(|r| r.index == slot) {
+                r.unpaired = removed.map(str::to_string);
+            }
             self.drop_slot(slot);
         }
         let sure = list.is_ok();
         self.refreshed(None, list);
         if let (Some(unit_id), Some(receiver)) = (removed, &self.pair.id) {
             lock(&self.state).unpaired_here(receiver, unit_id, sure);
+        }
+    }
+
+    /// The setup of a device that an unpair done here emptied the slot of has ended: the device
+    /// may be new to Hidra, and then nobody else will mark it removed.
+    pub(super) fn unpaired_setup(&self, unit_id: &str) {
+        if let Some(receiver) = &self.pair.id {
+            lock(&self.state).unpaired_here(receiver, unit_id, true);
         }
     }
 
@@ -375,7 +386,7 @@ impl Worker {
             self.pair.resetup.remove(&index);
         }
         self.pair.links.insert(index, online);
-        let commands = self.pair.session.link(index, online, Instant::now());
+        let commands = self.pair.session.link(index, online);
         self.run_commands(commands);
         if let Some(id) = self.pair.id.clone() {
             lock(&self.state).receiver_online(&id, index, online);
@@ -525,16 +536,9 @@ impl Worker {
         }
     }
 
-    /// After a setup that ended well: a device that came through no receiver is no receiver's,
-    /// and one the list does not have means the list is out of date.
+    /// A device was set up or went offline: a device that came through no receiver is no
+    /// receiver's, and one the list does not have means the list is out of date.
     pub(super) fn note_device(&mut self, id: &str) {
-        if self.pair.bolt {
-            self.read_if_unlisted(id);
-        }
-    }
-
-    /// A device went offline: if the list does not have it, it may be out of date.
-    pub(super) fn note_offline(&mut self, id: &str) {
         if self.pair.bolt {
             self.read_if_unlisted(id);
         }
