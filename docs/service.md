@@ -259,7 +259,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 
 - A device that stops answering while it is being set up can use up the 3 s that a stop has, so the diversion is not undone everywhere. The next start of `hidrad` clears it.
 - While a device does not answer (2 s for each request), changes and DPI, SmartShift and host actions for the other devices on the same receiver wait. Keys and scrolling do not.
-- Profiles per application follow the focus only on GNOME Shell with the extension enabled (tried on 50 only); elsewhere, and on the lock screen, the default profile applies.
+- Profiles per application are experimental: the switching has not been tried in daily use yet. They follow the focus only on GNOME Shell with the extension enabled (tried on 50 only); elsewhere, and on the lock screen, the default profile applies.
 - A few applications have a window that does not match their `.desktop` file; a profile added from the list of installed applications never applies to them. Use the application, go back to Hidra and add it from `Last used`.
 - A profile switch waits for every button of the mouse to be up, however long that takes, and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
