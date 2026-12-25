@@ -44,14 +44,18 @@ pub struct Row {
     pub state: State,
 }
 
-/// What the device stored for channel `number` (from 1), if it stored a name.
+/// What a Bolt receiver is called when no program gave the channel a computer's name: it is the
+/// same for all of them, so it does not tell one computer from another.
+const RECEIVER_NAME: &str = "Logitech Bolt receiver";
+
+/// What the device stored for channel `number` (from 1), if it stored a computer's name.
 fn stored_name(c: &ChannelsView, number: u8) -> Option<&str> {
     usize::from(number)
         .checked_sub(1)
         .and_then(|i| c.channels.get(i))
         .and_then(|ch| ch.name.as_deref())
         .map(str::trim)
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.is_empty() && *n != RECEIVER_NAME)
 }
 
 /// The name of channel `number` (from 1): what the device stored, else "This computer" for the
@@ -450,6 +454,16 @@ mod tests {
         assert!(!seems_here(&c, 1), "the channel in use is not another one");
         let unnamed = view(1, &[(None, true), (None, true)]);
         assert!(!seems_here(&unnamed, 2), "no name says nothing");
+        let receivers = view(
+            1,
+            &[
+                (Some("Logitech Bolt receiver"), true),
+                (Some("Logitech Bolt receiver"), true),
+            ],
+        );
+        assert!(!seems_here(&receivers, 2), "every receiver has this name");
+        assert_eq!(rows(&receivers, true)[0].name, "This computer");
+        assert_eq!(rows(&receivers, true)[1].name, "Computer 2");
         let (_, body) = question("M", "Desk", 1, true);
         assert!(body.starts_with("This channel seems to be this computer too."));
         assert!(!body.contains("will leave this computer"));

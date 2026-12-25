@@ -323,6 +323,9 @@ impl Worker {
                 r.unpaired = removed.map(str::to_string);
             }
             self.drop_slot(slot);
+            if removed.is_some() {
+                eprintln!("hidrad: the device in slot {slot} was removed from the receiver");
+            }
         }
         let sure = list.is_ok();
         self.refreshed(None, list);
