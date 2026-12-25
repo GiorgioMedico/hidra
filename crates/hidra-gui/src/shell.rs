@@ -13,7 +13,7 @@ use zbus::zvariant::OwnedValue;
 use zbus::{Connection, Proxy, fdo};
 
 /// The uuid of `gnome-extension/`.
-pub const UUID: &str = "hidra@giorgiomedico.github.io";
+pub const UUID: &str = "hidra@hidra-project";
 const SHELL: &str = "org.gnome.Shell";
 // The interface is served on the shell's own object, not under `/org/gnome/Shell/Extensions`.
 const PATH: &str = "/org/gnome/Shell";

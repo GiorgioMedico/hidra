@@ -45,7 +45,7 @@ package() {
     install -Dm644 -t "$share/metainfo" "data/$id.metainfo.xml"
     install -Dm644 -t "$share/icons/hicolor/scalable/apps" "data/icons/$id.svg"
     install -Dm644 -t "$share/icons/hicolor/symbolic/apps" "data/icons/$id-symbolic.svg"
-    install -Dm644 -t "$share/gnome-shell/extensions/hidra@giorgiomedico.github.io" gnome-extension/hidra@giorgiomedico.github.io/{metadata.json,extension.js}
+    install -Dm644 -t "$share/gnome-shell/extensions/hidra@hidra-project" gnome-extension/hidra@hidra-project/{metadata.json,extension.js}
     install -Dm644 -t "$share/licenses/$pkgname" LICENSE target/release/THIRD-PARTY-NOTICES
     install -d "$share/hidra"
     cp -r --no-preserve=ownership devices "$share/hidra/"
