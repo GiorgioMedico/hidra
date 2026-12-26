@@ -20,7 +20,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 - **Battery:** the level in the app and in the top bar, and a notification when it is low.
 - **Add and remove devices:** pair a mouse or keyboard with the Logi Bolt receiver and remove one you no longer use, from the app. Not tried against a real receiver yet.
 - **Easy-Switch:** see the computers a mouse is connected to and send it to another one.
-- **Settings file:** export all settings to a file and import them on this or another computer, merged or replacing; commands in a file are shown before anything is saved.
+- **Settings file:** export all settings to a file and import them on this or another computer, merged or replacing; commands in a file are shown before anything is saved. The settings of logiops (`logid.cfg`) can be imported too.
 - **Languages:** English, German, Spanish, French and Italian. Native speakers: corrections are welcome.
 
 <p align="center">
@@ -55,6 +55,8 @@ The MX Master 3S on a Logi Bolt receiver, developed and tested on Ubuntu with GN
 ## Good to know
 
 Hidra replaces logiops (`logid`) and Solaar for the mouse it manages. Do not run them together: they write the same settings, and the mouse ends up with whatever was written last.
+
+Coming from logiops? While `/etc/logid.cfg` is there, the main menu has **Import from logiops**. It brings over what Hidra can do the same way and lists the rest before anything is saved.
 
 Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
 

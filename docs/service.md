@@ -132,6 +132,20 @@ The copied file is the logo; to run from the source tree without it, set `HIDRA_
 
 The app, the top bar icon and the low-battery notification follow the session's language, or the one chosen in the app's main menu (saved in `~/.config/hidra/language`); without a translation they are in English. To add a language, copy `crates/hidra-config/lang/it.toml` to `lang/<code>.toml`, translate the right-hand side, and add its line to `CATALOGUES` in `crates/hidra-config/src/lang.rs`; the tests name every text that is missing.
 
+## Importing from logiops
+
+The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists, or a `*.cfg` picked with "Import settings…") into a settings file for the devices here, matched by name, and sends it through `ImportSettings`; the service knows nothing of logiops. With profiles, the one named by `default_profile` is taken. What has no place below is listed before anything is saved.
+
+| `logid.cfg` | in Hidra |
+|---|---|
+| `dpi` | the DPI (the first of a list), the nearest the mouse has |
+| `smartshift` | on, with its threshold. `on: false` (free spin in logiops) is left out |
+| `hiresscroll` | the wheel's high resolution and direction |
+| `thumbwheel` | its direction; with `divert: true`, the sides that act `OnInterval` or `OnFewPixels` |
+| `Keypress`, `CycleDPI`, `ToggleSmartShift`, `ChangeHost` with a number | the same actions |
+| `Gestures` with `OnRelease` or `OnThreshold` | the gesture button's directions |
+| gesture `threshold` | the gesture distance, when all of them are the same |
+
 ## Buttons and gestures
 
 hidrad can bind actions to the mouse buttons, the gesture button and the thumb wheel. This replaces logid; stop logid and quit Solaar first, or both programs act on the same press (hidrad warns at start if it sees them running).

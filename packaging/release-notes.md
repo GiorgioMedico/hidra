@@ -1,5 +1,7 @@
 First public version of Hidra, an app to set up Logitech mice on Linux by clicking on a picture of the mouse. No configuration files, no commands.
 
+**Coming from logiops?** The menu's Import from logiops brings your settings over and lists what it cannot.
+
 **This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S on a Logi Bolt receiver.
 
 **Profiles per application are experimental:** they work on GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
