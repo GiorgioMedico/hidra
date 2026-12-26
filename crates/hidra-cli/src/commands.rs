@@ -14,7 +14,7 @@ use hidpp::features::{
 use hidpp::receiver::{self, BOLT_PRODUCT_ID, PING_TIMEOUT, Slot};
 use hidpp::{Channel, Error, Report, Result};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -35,6 +35,48 @@ pub fn default_index(channel: &Channel, product: Option<u16>) -> Result<u8> {
             Slot::Offline { .. } | Slot::Silent { .. } => None,
         })
         .ok_or_else(|| Error::Invalid("no online device on receiver".into()))
+}
+
+/// A node a command may talk to, and its product id if it is a known one.
+pub type Node = (PathBuf, Option<u16>);
+
+/// The first of `nodes` where a device answers: a receiver with nothing online leaves its turn
+/// to the next one. What was passed over is told on `err`; when none answers, the error is the
+/// first one's. The reports are subscribed to before the device is opened, so none is lost.
+pub fn first_answering(
+    nodes: &[Node],
+    index: Option<u8>,
+    mut open: impl FnMut(&Path) -> Result<Arc<Channel>>,
+    err: &mut impl Write,
+) -> Result<(PathBuf, Device, Receiver<Report>)> {
+    let mut passed = Vec::new();
+    for (path, product) in nodes {
+        match open(path).and_then(|channel| answering(channel, *product, index)) {
+            Ok((dev, events)) => {
+                for (other, e) in passed {
+                    writeln!(err, "hidractl: passed over {other}: {e}")?;
+                }
+                return Ok((path.clone(), dev, events));
+            }
+            Err(e) => passed.push((path.display(), e)),
+        }
+    }
+    let none = || Error::Invalid("no HID++ hidraw node found".into());
+    Err(passed.into_iter().next().map_or_else(none, |(_, e)| e))
+}
+
+/// The device of a node, at `index` or at the default one.
+fn answering(
+    channel: Arc<Channel>,
+    product: Option<u16>,
+    index: Option<u8>,
+) -> Result<(Device, Receiver<Report>)> {
+    let events = channel.subscribe();
+    let index = match index {
+        Some(i) => i,
+        None => default_index(&channel, product)?,
+    };
+    Ok((Device::open(channel, index)?, events))
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -3,7 +3,7 @@ use hidpp::device::Device;
 use hidpp::features::smartshift::WheelMode;
 use hidpp::trace::TraceWriter;
 use hidpp::{Channel, Error, Result, discover};
-use hidra_cli::commands;
+use hidra_cli::commands::{self, Node};
 use std::fs::File;
 use std::io::{stderr, stdout};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,8 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(name = "hidractl", version)]
 struct Cli {
-    /// hidraw node to use (default: the first Bolt receiver, else the first HID++ node)
+    /// hidraw node to use (default: the first HID++ node where a device answers, Bolt
+    /// receivers first)
     #[arg(long)]
     node: Option<PathBuf>,
     /// Device index on the receiver, decimal or 0x-hex (default: the first online
@@ -114,26 +115,34 @@ fn parse_u16_hex(s: &str) -> std::result::Result<u16, String> {
     u16::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|e| e.to_string())
 }
 
-/// The channel, its node path and the product id of the node, if it is a known one.
-fn open_channel(cli: &Cli) -> Result<(Arc<Channel>, PathBuf, Option<u16>)> {
-    let nodes = commands::sorted_nodes()?;
-    let (path, product) = match &cli.node {
-        Some(p) => (
-            p.clone(),
-            nodes.iter().find(|n| &n.path == p).map(|n| n.product),
-        ),
-        None => nodes
-            .first()
-            .map(|n| (n.path.clone(), Some(n.product)))
-            .ok_or_else(|| Error::Invalid("no HID++ hidraw node found".into()))?,
+/// The nodes a command may talk to, in order. `--node` names the one, and an `--index` is
+/// that of the first.
+fn candidates(cli: &Cli) -> Result<Vec<Node>> {
+    let found = commands::sorted_nodes()?;
+    let mut nodes: Vec<Node> = match &cli.node {
+        Some(p) => {
+            let product = found.iter().find(|n| &n.path == p).map(|n| n.product);
+            vec![(p.clone(), product)]
+        }
+        None => found
+            .into_iter()
+            .map(|n| (n.path, Some(n.product)))
+            .collect(),
     };
-    let trace = cli
-        .trace
-        .as_ref()
-        .map(|p| File::create(p).map(TraceWriter::new))
-        .transpose()?;
-    let channel = Arc::new(discover::open_path(&path, trace)?);
-    Ok((channel, path, product))
+    if cli.index.is_some() {
+        nodes.truncate(1);
+    }
+    if nodes.is_empty() {
+        return Err(Error::Invalid("no HID++ hidraw node found".into()));
+    }
+    Ok(nodes)
+}
+
+/// The channel of a node; every one records into the same `trace`.
+fn open_channel(path: &Path, trace: Option<&File>) -> Result<Arc<Channel>> {
+    let trace = trace.map(File::try_clone).transpose()?;
+    let channel = discover::open_path(path, trace.map(TraceWriter::new))?;
+    Ok(Arc::new(channel))
 }
 
 /// Run the command; the number of lines that failed on the way (exit code 1 if any).
@@ -145,18 +154,14 @@ fn run(cli: &Cli) -> Result<usize> {
         }
         return commands::list(out);
     }
-    let (channel, node, product) = open_channel(cli)?;
+    let nodes = candidates(cli)?;
+    let trace = cli.trace.as_ref().map(File::create).transpose()?;
+    let open = |path: &Path| open_channel(path, trace.as_ref());
     if let Cmd::PingSlots = cli.command {
-        commands::ping_slots(&channel, out)?;
+        commands::ping_slots(&*open(&nodes[0].0)?, out)?;
         return Ok(0);
     }
-    // Before the device is opened, so no early notification is lost.
-    let events = channel.subscribe();
-    let index = match cli.index {
-        Some(i) => i,
-        None => commands::default_index(&channel, product)?,
-    };
-    let dev = Device::open(channel, index)?;
+    let (node, dev, events) = commands::first_answering(&nodes, cli.index, open, &mut stderr())?;
     match &cli.command {
         Cmd::Get => return commands::get(&dev, out),
         Cmd::Features => commands::print_features(&dev, out)?,

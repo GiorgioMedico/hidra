@@ -265,6 +265,50 @@ fn default_index_is_0xff_for_other_nodes() {
     assert_eq!(commands::default_index(&ch, None).unwrap(), DIRECT_INDEX);
 }
 
+const RECEIVER: &str = "/dev/receiver";
+const MOUSE: &str = "/dev/mouse";
+
+/// A receiver with nothing online, then a node of the mouse (`None`: it cannot be opened): what
+/// `first_answering` opens.
+fn answering(mouse: Option<&str>) -> (hidpp::Result<(String, u8)>, String) {
+    let nodes = [
+        (RECEIVER.into(), Some(0xC548)),
+        (MOUSE.into(), Some(0xB034)),
+    ];
+    let open = |path: &Path| {
+        let text = match path == Path::new(RECEIVER) {
+            true => Some(pings(Some(0x04))),
+            false => mouse.map(str::to_string),
+        };
+        let text = text.ok_or_else(|| Error::Invalid("cannot open".into()))?;
+        Ok(Arc::new(channel(&text)))
+    };
+    let mut err = Vec::new();
+    let found = commands::first_answering(&nodes, None, open, &mut err)
+        .map(|(path, dev, _events)| (path.display().to_string(), dev.index()));
+    (found, String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn a_receiver_with_nothing_online_leaves_its_turn_to_the_next_node() {
+    // The recorded open, as a node with no receiver answers it.
+    let direct = read("mx3s_open.trace").replace("> 11 01", "> 11 FF");
+    let (found, err) = answering(Some(&direct.replace("< 11 01", "< 11 FF")));
+    assert_eq!(found.unwrap(), (MOUSE.to_string(), DIRECT_INDEX));
+    assert!(
+        err.contains(RECEIVER) && err.contains("no online device"),
+        "{err}"
+    );
+}
+
+#[test]
+fn when_no_node_answers_the_error_is_the_first_ones() {
+    let (found, err) = answering(None);
+    let found = found.unwrap_err().to_string();
+    assert!(found.contains("no online device on receiver"), "{found}");
+    assert!(err.is_empty(), "{err}");
+}
+
 #[test]
 fn ping_slots_lists_online_and_offline_slots() {
     let mut out = Vec::new();
