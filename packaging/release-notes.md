@@ -13,6 +13,10 @@ Hidra is an app to set up Logitech mice on Linux by clicking on a picture of the
 
 If you use profiles per application, or remove a device with Hidra, and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
 
+**Updating from 0.1.0?** Your settings stay. Close and reopen Hidra after the update.
+
+**Importing a settings file:** connect the mouse to this computer once before you import. The settings you had are kept beside the new ones, in `~/.config/hidra/config.toml.before-import-*`.
+
 ## Which file
 
 | your system | file |
@@ -25,6 +29,6 @@ Open the file with your software centre, then open Hidra from the menu. On Arch,
 
 Close Solaar or logid first if you use them: they control the same mouse. If you installed Hidra from source, [remove that version first](https://github.com/GiorgioMedico/hidra/blob/main/docs/service.md#what-the-packages-install).
 
-Hidra lets the programs you run read the devices on your Logi Bolt receiver and an MX Master 3S connected by Bluetooth, and send keys and clicks: remapping buttons needs both.
+Hidra lets the programs you run read the devices on your Logi Bolt receiver (also what you type on a keyboard paired with it) and an MX Master 3S connected by Bluetooth, and send keys and clicks: remapping buttons needs both.
 
 `SHA256SUMS` lists the checksums of the files. Hidra is not affiliated with Logitech.

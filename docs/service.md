@@ -315,6 +315,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - Profiles per application are experimental: the switching has not been tried in daily use yet. They follow the focus only on GNOME Shell with the extension enabled (tried on 50 only); elsewhere, and on the lock screen, the default profile applies.
 - A few applications have a window that does not match their `.desktop` file; a profile added from the list of installed applications never applies to them. Use the application, go back to Hidra and add it from `Last used`.
 - A profile switch waits for every button of the mouse to be up, however long that takes, and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
+- If the mouse changes connection (receiver to Bluetooth, or back) while an application with a profile is in front, a value that only the profile sets, such as the DPI, can stay after you leave the application.
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
 - Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers. Removing and pairing an MX Master 3S has been tried on one real receiver; a keyboard, with its passkey, has not.

@@ -129,21 +129,23 @@ impl Config {
 
     /// The local id a file device is applied under. Another mouse of the same model: an id
     /// unknown here, whose name is that of exactly one local device the file does not mention,
-    /// and the only such file device with that name.
+    /// and the only such file device with that name. A device removed here counts as unknown, or
+    /// the settings of a replaced mouse would go to the old one.
     fn local_id(&self, file: &Config, file_id: &str, theirs: &DeviceConfig) -> String {
-        if self.devices.contains_key(file_id) {
+        let here = |id: &str| self.devices.get(id).is_some_and(|d| !d.removed);
+        if here(file_id) {
             return file_id.to_string();
         }
         let named = |name: &str| theirs.name == name;
         let local: Vec<_> = self
             .devices
             .iter()
-            .filter(|(id, d)| !file.devices.contains_key(*id) && named(&d.name))
+            .filter(|(id, d)| here(id) && !file.devices.contains_key(*id) && named(&d.name))
             .collect();
         let same_name_in_file = file
             .devices
             .iter()
-            .filter(|(id, d)| !self.devices.contains_key(*id) && named(&d.name))
+            .filter(|(id, d)| !here(id) && named(&d.name))
             .count();
         match local.as_slice() {
             [(id, _)] if same_name_in_file == 1 => (*id).clone(),
@@ -378,6 +380,29 @@ mod tests {
         assert_eq!(changed, ["A"]);
         assert_eq!(out.devices.len(), 1);
         assert_eq!(out.devices["A"].default.dpi, Some(1600));
+    }
+
+    #[test]
+    fn the_settings_of_a_removed_mouse_go_to_the_one_that_replaced_it() {
+        let mut old = device(MX, dpi(1000));
+        old.removed = true;
+        let local = config(&[("A", old.clone()), ("B", device(MX, dpi(400)))]);
+        // From this computer, and from another one.
+        for id in ["A", "Z"] {
+            for replace in [false, true] {
+                let file = config(&[(id, device(MX, dpi(1600)))]);
+                let (out, changed) = local.imported(&file, replace);
+                assert_eq!(changed, ["B"], "{id} replace={replace}");
+                assert_eq!(out.devices["B"].default.dpi, Some(1600));
+                assert_eq!(out.devices["A"], old);
+                assert_eq!(out.devices.len(), 2);
+            }
+        }
+        // With no other one it waits for the old one to come back.
+        let alone = config(&[("A", old)]);
+        let (out, _) = alone.imported(&config(&[("A", device(MX, dpi(1600)))]), true);
+        assert_eq!(out.devices["A"].default.dpi, Some(1600));
+        assert!(out.devices["A"].removed);
     }
 
     #[test]

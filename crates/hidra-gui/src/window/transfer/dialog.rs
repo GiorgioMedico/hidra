@@ -19,7 +19,9 @@ pub fn question(summary: &Summary) -> adw::AlertDialog {
     let body = format!(
         "{}\n\n{}",
         trf("Settings for: {devices}", &[("devices", &summary.devices)]),
-        tr("Merge keeps the buttons and settings that are not in the file.")
+        tr(
+            "Merge keeps the buttons, settings and application profiles that are not in the file. Replace removes them."
+        )
     );
     let dialog = adw::AlertDialog::builder()
         .heading(tr("Import these settings?"))

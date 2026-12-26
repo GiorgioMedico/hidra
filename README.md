@@ -60,7 +60,7 @@ Coming from logiops? While `/etc/logid.cfg` is there, the main menu has **Import
 
 By Bluetooth the system takes care of the high resolution of the wheel, so it cannot be turned off there.
 
-Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver and an MX Master 3S connected by Bluetooth, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
+Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver (also what you type on a keyboard paired with it) and an MX Master 3S connected by Bluetooth, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
 
 ## For developers
 
