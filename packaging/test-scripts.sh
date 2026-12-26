@@ -26,10 +26,11 @@ trap 'rm -rf "$tmp"' EXIT
 python3 -Bm doctest third-party.py
 arch_install | diff - hidra.install || { echo "run packaging/test-scripts.sh --write"; exit 1; }
 
-# A /sys with one Bolt receiver, one Unifying receiver and a device of another maker.
+# A /sys with one Bolt receiver, one Unifying receiver, a device of another maker and the
+# MX Master 3S by Bluetooth.
 mkdir -p "$tmp/tools" "$tmp/stubs" "$tmp/broken" "$tmp/sys/class/misc/uinput"
-for id in 0:06CB:C548 1:046D:C548 2:046D:C52B; do
-    device=$tmp/sys/devices/0003:${id#*:}.000${id%%:*}
+for id in 0:0003:06CB:C548 1:0003:046D:C548 2:0003:046D:C52B 3:0005:046D:B034; do
+    device=$tmp/sys/devices/${id#*:}.000${id%%:*}
     mkdir -p "$device" "$tmp/sys/class/hidraw/hidraw${id%%:*}"
     ln -s "$device" "$tmp/sys/class/hidraw/hidraw${id%%:*}/device"
 done
@@ -76,6 +77,7 @@ check() {
 installed="udevadm control --reload
 modprobe uinput
 udevadm trigger $tmp/sys/class/hidraw/hidraw1
+udevadm trigger $tmp/sys/class/hidraw/hidraw3
 udevadm trigger $tmp/sys/class/misc/uinput
 systemctl --user -M 1000@ daemon-reload
 systemctl --user -M 1000@ try-restart hidrad.service hidra-tray.service

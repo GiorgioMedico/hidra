@@ -1,2 +1,3 @@
 KERNEL=="hidraw*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c548", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
 KERNEL=="uinput", TAG+="uaccess", OPTIONS+="static_node=uinput"

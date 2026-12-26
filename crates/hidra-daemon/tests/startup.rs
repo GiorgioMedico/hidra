@@ -131,6 +131,40 @@ fn receiver_problem_lasts_while_a_node_is_denied() {
     assert!(problems(&state, &proc).is_empty());
 }
 
+fn bluetooth_node(n: u32, product: u16) -> HidNode {
+    HidNode {
+        bus: 5,
+        ..node(n, product)
+    }
+}
+
+/// The rights of a Bluetooth node arrive a moment after it: one refusal is not news yet.
+#[test]
+fn a_bluetooth_mouse_counts_as_denied_from_the_second_refusal_in_a_row() {
+    let proc = temp_dir("bluetooth");
+    let mouse = bluetooth_node(3, 0xB034);
+    let state = no_state();
+    let open = |opened: &hidpp::Result<()>| {
+        state.lock().unwrap().note_open(&mouse, opened);
+        problems(&state, &proc)
+    };
+    assert!(open(&denied(&mouse)).is_empty());
+    assert_eq!(open(&denied(&mouse)), ["receiver-no-access"]);
+    assert_eq!(open(&denied(&mouse)), ["receiver-no-access"]);
+    assert!(open(&Ok(())).is_empty());
+    // The count starts again, also after the node went.
+    assert!(open(&denied(&mouse)).is_empty());
+    state.lock().unwrap().forget_nodes(&[]);
+    assert!(open(&denied(&mouse)).is_empty());
+    // A Bluetooth device the udev rule does not cover is never counted.
+    let other = bluetooth_node(4, 0xB35B);
+    for _ in 0..3 {
+        state.lock().unwrap().note_open(&other, &denied(&other));
+    }
+    state.lock().unwrap().forget_nodes(&[other.path]);
+    assert!(problems(&state, &proc).is_empty());
+}
+
 struct Sink;
 
 impl Output for Sink {

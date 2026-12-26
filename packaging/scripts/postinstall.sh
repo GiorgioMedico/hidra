@@ -7,13 +7,13 @@
 
 export SYSTEMD_BUS_TIMEOUT=15s
 
-# The Bolt receivers and uinput that are already there get the rights at once, with no replug.
+# The receivers, a Bluetooth mouse and uinput already there get the rights at once, no replug.
 if udevadm control --reload 2>/dev/null; then
     # A module that is not loaded has no device to trigger.
     modprobe uinput 2>/dev/null
     for node in /sys/class/hidraw/*; do
         case $(readlink -f "$node/device") in
-            *:046D:C548.*) udevadm trigger "$node" ;;
+            *:046D:C548.* | */0005:046D:B034.*) udevadm trigger "$node" ;;
         esac
     done
     [ -e /sys/class/misc/uinput ] && udevadm trigger /sys/class/misc/uinput

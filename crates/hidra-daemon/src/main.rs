@@ -1,6 +1,7 @@
 //! hidrad: applies the saved settings to every Logitech device and keeps them applied.
 
 use hidpp::discover;
+use hidpp::receiver::BOLT_PRODUCT_ID;
 use hidra_config::BUS_NAME;
 use hidra_daemon::active_app;
 use hidra_daemon::battery::notify_low;
@@ -24,7 +25,8 @@ use std::time::Duration;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// A Bluetooth mouse is a new node at each wake-up: it has to be found soon.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Room for every device's undo writes; systemd waits 90 s by default.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -52,8 +54,10 @@ fn main() {
     )));
     lock(&state).config_set_aside = file == ConfigFile::SetAside;
     // The app asks for problems as soon as the name appears, before the first poll is over.
-    // A scan that fails is logged by that poll.
-    for node in discover::scan().unwrap_or_default() {
+    // A scan that fails is logged by that poll. Receivers only: a Bluetooth node counts from
+    // its second refusal, which is for the polls to see.
+    let receivers = discover::scan().unwrap_or_default().into_iter();
+    for node in receivers.filter(|n| n.product == BOLT_PRODUCT_ID) {
         lock(&state).note_open(&node, &discover::check_access(&node));
     }
     // After the name is ours: a second hidrad must not make an input device at every restart.
