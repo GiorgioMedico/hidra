@@ -1,12 +1,15 @@
-First public version of Hidra, an app to set up Logitech mice on Linux by clicking on a picture of the mouse. No configuration files, no commands.
+Hidra is an app to set up Logitech mice on Linux by clicking on a picture of the mouse. No configuration files, no commands.
 
-**Coming from logiops?** The menu's Import from logiops brings your settings over and lists what it cannot.
+## New in 0.2.0
 
-**This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S on a Logi Bolt receiver.
+- **Bluetooth:** an MX Master 3S connected by Bluetooth in the system settings works too, with the same settings. It is newer and less tried than the receiver.
+- **Add and remove devices** on the Logi Bolt receiver, from the app. Tried with a mouse; a keyboard has not been tried yet.
+- **Easy-Switch:** see the computers a mouse is connected to and send it to another one.
+- **Profiles per application (experimental):** other buttons, speed and scrolling in the applications you choose. On GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
+- **Settings file:** export all settings and import them on this or another computer.
+- **Coming from logiops?** The menu's Import from logiops brings your settings over and lists what it cannot.
 
-**Bluetooth:** an MX Master 3S connected by Bluetooth in the system settings works too, with the same settings. It is newer and less tried than the receiver.
-
-**Profiles per application are experimental:** they work on GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
+**This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S.
 
 If you use profiles per application, or remove a device with Hidra, and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
 

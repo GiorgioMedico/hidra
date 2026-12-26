@@ -812,7 +812,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hidpp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hidpp",
  "thiserror",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "hidra-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "hidpp",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "hidra-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "hidra-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "evdev",
  "hidpp",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "hidra-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "evdev",
  "futures-util",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "hidra-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-io",
  "futures-util",

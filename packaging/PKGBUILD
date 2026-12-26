@@ -2,7 +2,7 @@
 # For the AUR, together with hidra.install. After the tag exists: updpkgsums.
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164
 pkgname=hidra
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Configure Logitech mice (not affiliated with Logitech)"
 arch=(x86_64)
