@@ -101,7 +101,7 @@ fn a_file_with_the_quirks_of_the_published_example_converts() {
     assert_eq!(got.left_out, toggle);
     let device = &got.config.devices["ID1"];
     assert_eq!(device.name, MOUSE);
-    assert_eq!(device.gesture_threshold, Some(50));
+    assert_eq!(device.gesture_threshold, None);
     let settings = &device.default;
     assert_eq!(settings.dpi, Some(1200));
     assert_eq!(
@@ -715,8 +715,8 @@ fn one_gesture_distance_for_the_device() {
     let t = "threshold: 80;";
     assert_eq!(distance([t, t, "threshold: 5;"]), (Some(80), vec![]));
     assert_eq!(distance([t, t, ""]), (Some(80), vec![]));
-    // None written is logiops' 50.
-    assert_eq!(distance(["", "", t]), (Some(50), vec![]));
+    // None written at all: a merge keeps the local one.
+    assert_eq!(distance(["", "", t]), (None, vec![]));
     assert_eq!(distance(["threshold: 50;", "", ""]), (Some(50), vec![]));
     let once = left(&[(Place::Device, "threshold")]);
     for pair in [

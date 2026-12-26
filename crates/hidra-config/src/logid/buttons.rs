@@ -41,7 +41,7 @@ const GESTURE_NAMES: [&str; 7] = [
 ];
 
 impl Convert<'_> {
-    /// `distances` gets the threshold of every move brought over.
+    /// `distances` gets the threshold of every move brought over, `None` if none is written.
     pub(super) fn buttons(
         &mut self,
         value: &Value,
@@ -243,8 +243,9 @@ impl Convert<'_> {
                 continue;
             };
             if direction != Direction::None {
+                // One that is no number is out of range, like 0.
                 let threshold = find(gesture, "threshold");
-                distances.push(threshold.map_or(Some(LOGID_THRESHOLD), Value::as_int));
+                distances.push(threshold.map(|t| t.as_int().unwrap_or(0)));
             }
             *slot(&mut out, direction) = Some(Box::new(action));
         }
@@ -324,15 +325,20 @@ impl Convert<'_> {
         self.action(action, place)
     }
 
-    /// Hidra has one gesture distance for a device: the file's, if the moves brought over have one.
+    /// Hidra has one gesture distance for a device: the file's, if the moves brought over have
+    /// one. `None` in `written` is a move with none written, 50 in logiops; with none written at
+    /// all the file says nothing about it.
     pub(super) fn distance(&mut self, written: &[Option<i64>]) -> Option<u16> {
-        let first = *written.first()?;
-        let distance = first
-            .and_then(|d| u16::try_from(d).ok())
-            .filter(|d| GESTURE_THRESHOLD_RANGE.contains(d));
-        if distance.is_none() || written.iter().any(|w| *w != first) {
-            self.leave(Place::Device, "threshold");
+        if written.iter().all(Option::is_none) {
             return None;
+        }
+        let mut each = written.iter().map(|w| w.unwrap_or(LOGID_THRESHOLD));
+        let first = each.next()?;
+        let distance = u16::try_from(first)
+            .ok()
+            .filter(|d| GESTURE_THRESHOLD_RANGE.contains(d) && each.all(|w| w == first));
+        if distance.is_none() {
+            self.leave(Place::Device, "threshold");
         }
         distance
     }

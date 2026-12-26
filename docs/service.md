@@ -146,7 +146,7 @@ The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists
 | `CycleDPI` for the first sensor | the same, its values sorted and each once |
 | `ToggleSmartShift` | on the mode button (`0x00C4`), what it does by itself. Left out anywhere else: it switches ratchet and free spin, which no action here does |
 | `Gestures` with `OnRelease` or `OnThreshold` | the gesture button's directions (`OnThreshold` does nothing on `None`) |
-| gesture `threshold` | the gesture distance, when the moves brought over have the same one; none written counts as 50 |
+| gesture `threshold` | the gesture distance, when the moves brought over have the same one (one with none written counts as 50); none written at all: not changed |
 
 What a `hiresscroll` or `thumbwheel` group does not write, or what of it is left out, stays as the mouse has it. A group that sets nothing Hidra can use changes nothing.
 
