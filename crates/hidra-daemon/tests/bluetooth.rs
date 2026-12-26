@@ -329,6 +329,24 @@ fn the_same_mouse_on_the_receiver_and_by_bluetooth() {
     }
 }
 
+#[test]
+fn a_receiver_that_missed_the_link_down_does_not_get_the_sleeping_mouse_back() {
+    let receiver = start("missed", usize::MAX, |_, _| {});
+    ready_on(&receiver, "on the receiver");
+    receiver.sim.mouse().up = false;
+    let direct = plug(&receiver, |_| {});
+    direct.wait("by Bluetooth", |r| arrived(r, DIRECT));
+    let Rig { sim, worker, .. } = direct;
+    sim.mouse().wire = None;
+    worker.join().unwrap();
+    assert!(!receiver.online());
+    // Back later than a doubled notice of the receiver.
+    thread::sleep(hidra_daemon::worker::REAPPLY_DEBOUNCE);
+    receiver.sim.mouse().set_link(true);
+    receiver.wait("on the receiver again", |r| arrived(r, 1));
+    receiver.unplug();
+}
+
 /// Waits until the node gets nothing for a while.
 fn quiet(rig: &Rig) {
     let mut last = (rig.requests(), 0);

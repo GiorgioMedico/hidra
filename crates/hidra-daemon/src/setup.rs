@@ -137,6 +137,7 @@ impl Setup {
         let _ = self.tx.send(WorkerMsg::Opened(FeatureMap::of(&dev)));
         let id = fw::identity(&dev)?.unit_id;
         out.id = Some(id.clone());
+        lock(&self.state).seen_at(&id, self.worker);
         let name = name::get(&dev)?;
         let wanted = wanted(&self.state, &id);
         let caps = read_caps(&dev, wanted.dpi_range.clone(), self.system_wheel)?;

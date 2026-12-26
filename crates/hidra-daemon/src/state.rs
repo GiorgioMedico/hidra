@@ -479,6 +479,14 @@ impl State {
         self.changed(id);
     }
 
+    /// The device just said who it is to `worker`, so no other worker has it, even one that missed
+    /// that it left. One whose setup ends later records itself again.
+    pub fn seen_at(&mut self, id: &str, worker: u64) {
+        if let Some(handles) = self.handles.get_mut(id) {
+            handles.retain(|h| h.2 == worker);
+        }
+    }
+
     /// The device left `slot` of `worker` (`None`: the whole worker, which is gone). State is by
     /// unit id and a worker's devices are by worker and index: a device that came back through
     /// another slot, or another receiver, is not taken offline by the one it left. If that one
