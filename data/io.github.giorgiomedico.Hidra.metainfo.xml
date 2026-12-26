@@ -23,11 +23,11 @@
     <p xml:lang="es">Los cambios se aplican al momento y se guardan solos. No hay cuenta y no se envía nada por la red.</p>
     <p xml:lang="fr">Les changements s’appliquent aussitôt et sont enregistrés pour vous. Il n’y a pas de compte et rien n’est envoyé sur le réseau.</p>
     <p xml:lang="it">Le modifiche valgono subito e vengono salvate da sole. Non c'è nessun account e nulla viene inviato in rete.</p>
-    <p>Supported so far: MX Master 3S on a Logi Bolt receiver. Hidra is not affiliated with Logitech.</p>
-    <p xml:lang="de">Bisher unterstützt: MX Master 3S mit Logi-Bolt-Empfänger. Hidra steht in keiner Verbindung zu Logitech.</p>
-    <p xml:lang="es">Compatible por ahora: MX Master 3S con receptor Logi Bolt. Hidra no está afiliado a Logitech.</p>
-    <p xml:lang="fr">Pris en charge pour l’instant : MX Master 3S avec un récepteur Logi Bolt. Hidra n’est pas affilié à Logitech.</p>
-    <p xml:lang="it">Per ora è supportato l'MX Master 3S con ricevitore Logi Bolt. Hidra non è affiliato a Logitech.</p>
+    <p>Supported so far: MX Master 3S on a Logi Bolt receiver or by Bluetooth (not tried on a real mouse yet). Hidra is not affiliated with Logitech.</p>
+    <p xml:lang="de">Bisher unterstützt: MX Master 3S mit Logi-Bolt-Empfänger oder über Bluetooth (noch nicht mit einer echten Maus erprobt). Hidra steht in keiner Verbindung zu Logitech.</p>
+    <p xml:lang="es">Compatible por ahora: MX Master 3S con receptor Logi Bolt o por Bluetooth (todavía no probado con un ratón real). Hidra no está afiliado a Logitech.</p>
+    <p xml:lang="fr">Pris en charge pour l’instant : MX Master 3S avec un récepteur Logi Bolt ou en Bluetooth (pas encore essayé avec une vraie souris). Hidra n’est pas affilié à Logitech.</p>
+    <p xml:lang="it">Per ora è supportato l'MX Master 3S con ricevitore Logi Bolt o via Bluetooth (non ancora provato con un mouse vero). Hidra non è affiliato a Logitech.</p>
   </description>
   <launchable type="desktop-id">io.github.giorgiomedico.Hidra.desktop</launchable>
   <screenshots>

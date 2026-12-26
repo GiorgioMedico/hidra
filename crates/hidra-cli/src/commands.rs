@@ -410,8 +410,8 @@ fn hidraw_number(path: &Path) -> Option<u32> {
         .ok()
 }
 
-/// HID++ nodes in a deterministic order: Bolt receivers first, as only those are covered by
-/// the udev rule, then by hidraw number, then by path.
+/// HID++ nodes in a deterministic order: Bolt receivers first, then by hidraw number, then by
+/// path.
 pub fn sorted_nodes() -> Result<Vec<HidNode>> {
     let mut nodes = discover::scan()?;
     nodes.sort_by_key(|n| {

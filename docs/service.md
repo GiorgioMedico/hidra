@@ -11,7 +11,7 @@ For developers and for scripting. To use Hidra you do not need anything on this 
 | `/usr/bin/hidra`, `hidrad`, `hidra-tray`, `hidractl` | the app, the service, the top bar icon, the diagnostics tool |
 | `/usr/lib/systemd/user/hidrad.service`, `hidra-tray.service` | user units, from `packaging/systemd/` |
 | `/usr/share/dbus-1/services/io.github.giorgiomedico.Hidra.Daemon.service` | starts `hidrad.service` when a program calls the service |
-| `/usr/lib/udev/rules.d/70-hidra.rules` | access to the receiver and to `/dev/uinput` for the user at the computer |
+| `/usr/lib/udev/rules.d/70-hidra.rules` | access to the receiver, to an MX Master 3S connected by Bluetooth and to `/dev/uinput` for the user at the computer |
 | `/usr/share/gnome-shell/extensions/hidra@hidra-project/` | the GNOME Shell extension that tells `hidrad` which application is in front (see "The GNOME Shell extension"); the package does not enable it |
 | `/usr/share/hidra/devices/` | device descriptions and pictures |
 | `THIRD-PARTY-NOTICES`, in `/usr/share/doc/hidra/` or `/usr/share/licenses/hidra/` | licences of the libraries compiled into the programs, made by `packaging/third-party.py` |
@@ -35,15 +35,15 @@ cargo uninstall hidra-daemon hidra-tray
 
 ## Permissions
 
-`hidractl` needs read/write access to the receiver's `/dev/hidrawN`. Grant it with the udev rule in `data/udev/70-hidra.rules`, which tags the hidraw nodes of the Logi Bolt receiver (`046d:c548`) with `uaccess`. It gives access to all programs of the user at the computer: they can read what the devices paired with that receiver send, a keyboard too, and change their settings. The second line does the same for `/dev/uinput`: those programs can send keys and clicks. Solaar and similar tools need the same rights. From source, install it as `/etc/udev/rules.d/70-hidra.rules`, then reload with `sudo udevadm control --reload && sudo udevadm trigger`, and replug the receiver.
+`hidractl` needs read/write access to the receiver's `/dev/hidrawN`. Grant it with the udev rule in `data/udev/70-hidra.rules`, which tags the hidraw nodes of the Logi Bolt receiver (`046d:c548`) and of the MX Master 3S connected by Bluetooth (`0005:046D:B034`) with `uaccess`. It gives access to all programs of the user at the computer: they can read what the devices paired with that receiver send, a keyboard too, and change their settings. The last line does the same for `/dev/uinput`: those programs can send keys and clicks. Solaar and similar tools need the same rights. From source, install it as `/etc/udev/rules.d/70-hidra.rules`, then reload with `sudo udevadm control --reload && sudo udevadm trigger`, and replug the receiver (by Bluetooth, switch the mouse off and on).
 
 The rule covers no other receiver or mouse, because Hidra supports no other. `hidrad` and `hidractl` do try every Logitech device that speaks HID++, so to develop support for one, give yourself access with a rule of your own, for example `/etc/udev/rules.d/71-hidra-dev.rules`, and reload as above:
 
 ```
 # By USB, a cable or a receiver: the product id is in the output of lsusb.
 KERNEL=="hidraw*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c52b", TAG+="uaccess"
-# By Bluetooth: 0005 is the bus, B034 the product.
-KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
+# By Bluetooth: 0005 is the bus, B023 the product.
+KERNEL=="hidraw*", KERNELS=="0005:046D:B023.*", TAG+="uaccess"
 ```
 
 ## Running the service from source
@@ -78,7 +78,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
 
 `ListDevices` and `GetDevice` return one JSON `DeviceView` per device: `id`, `name`, `online`, `battery`, `settings`, `errors`, and two fields for apps:
 
-- `caps`: what the device can do, read when `hidrad` last brought it up, or `null` if it has not been seen since `hidrad` started (then do not send settings the daemon would reject). It has `dpi` (`{"min","max","step"}` or `{"list":[...]}`, `null` if unreadable), `controls` (a list of `{"cid","divertable","raw_xy","virtual"}`), `thumb_wheel` and `hosts` (`null` if unknown).
+- `caps`: what the device can do, read when `hidrad` last brought it up, or `null` if it has not been seen since `hidrad` started (then do not send settings the daemon would reject). It has `dpi` (`{"min","max","step"}` or `{"list":[...]}`, `null` if unreadable), `controls` (a list of `{"cid","divertable","raw_xy","virtual"}`), `thumb_wheel`, `hosts` (`null` if unknown) and `wheel_by_system` (`true` when the system drives the wheel's resolution, as by Bluetooth: it stays on whatever `wheel.high_res` says; otherwise left out).
 - `gesture_threshold`: the effective gesture distance in raw movement units (50 when not set in the config).
 - `apps`: the profiles per application, `{"<app id>": {"name", "settings"}}`, only what differs from `settings` (the default profile); left out when the device has none. See "Profiles per application".
 
@@ -94,7 +94,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", TAG+="uaccess"
 
 | code | meaning |
 |---|---|
-| `receiver-no-access` | a Logi Bolt receiver is there, but hidrad has no permission to open it |
+| `receiver-no-access` | a Logi Bolt receiver, or an MX Master 3S connected by Bluetooth, is there, but hidrad has no permission to open it (by Bluetooth, from the second attempt in a row) |
 | `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every 3 s, and the buttons work as soon as it has access |
 | `config-set-aside` | the config file was not valid, so hidrad moved it to `config.toml.bad-<time>` beside it and started with new settings; gone after the next change or start |
 | `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |
@@ -259,7 +259,7 @@ A bad binding (unknown key name, a control that cannot be diverted, gestures on 
 
 ### Receivers, pairing and Easy-Switch over D-Bus
 
-Logi Bolt receivers only. Every JSON below is snake_case; a program that knows only the older fields still works, because the new fields are left out when they have no value.
+`ListReceivers`, pairing and unpairing are for Logi Bolt receivers only; `SwitchChannel` works for a mouse connected by Bluetooth too. Every JSON below is snake_case; a program that knows only the older fields still works, because the new fields are left out when they have no value.
 
 | call | what it does |
 |---|---|
@@ -288,7 +288,7 @@ A `done` or `failed` stays until the next `StartPairing` or `CancelPairing`. The
 
 Errors are the usual ones. `Invalid("busy")`: a session is under way, anywhere in the service, so `StartPairing` and `Unpair` wait for it to end. `Invalid("full")`: the receiver lists 6 devices. `UnknownDevice`: no such receiver or device. `Invalid`: a slot outside 1 to 6, something that is not a unit id, a slot that holds another device or none (nothing is written), or a channel that is out of range, empty or the current one. `Io`: the receiver or the device did not answer in time.
 
-`Unpair` and `SwitchChannel` answer when the write was done or refused, after 5 s at most, and do not hold up other calls meanwhile. They never write twice, and not at all once the caller has stopped waiting (the answer is then `Io`). `Unpair` answers after the list it read is in the service: `ListReceivers` right after it shows the result. A refusal (the slot is empty or holds another device) also reads the list again, because the list the caller saw was old. If `Unpair` ends in `Io`, it is not known whether the device is gone: read `ListReceivers`, the list is what tells. `Unpair` releases the buttons of that device, forgets what was queued for it and marks it offline; its saved settings stay. `SwitchChannel` only sends the request: it answers `Ok` before the device has left, so `ListDevices` right after may still show it online until the receiver reports the link down. A device that is not behind a Bolt receiver shows no Easy-Switch channels.
+`Unpair` and `SwitchChannel` answer when the write was done or refused, after 5 s at most, and do not hold up other calls meanwhile. They never write twice, and not at all once the caller has stopped waiting (the answer is then `Io`). `Unpair` answers after the list it read is in the service: `ListReceivers` right after it shows the result. A refusal (the slot is empty or holds another device) also reads the list again, because the list the caller saw was old. If `Unpair` ends in `Io`, it is not known whether the device is gone: read `ListReceivers`, the list is what tells. `Unpair` releases the buttons of that device, forgets what was queued for it and marks it offline; its saved settings stay. `SwitchChannel` only sends the request: it answers `Ok` before the device has left, so `ListDevices` right after may still show it online until the receiver reports the link down. A mouse connected by Bluetooth has its channels too: its node goes away as it leaves, which is no error.
 
 `DeviceView.paired` is `true` when a receiver's list has the device, in any slot; `false` only when the user removed the device in Hidra (an `Unpair` through the service that left no slot with its id on any receiver present) and no list has it; otherwise it is left out. So a device whose receiver is not plugged in, that was paired outside Hidra or that came through no receiver is not `false`. The removal is kept in the config (`removed = true` under the device, written only when set, and not carried by an export or an import) so it survives a restart; it ends when a list has the device or the device comes online, and with a read-only config it lasts until the service stops. An `Unpair` that ended in `Io` counts as a removal if the next list read of that receiver lacks the device. `removed` is not part of the settings: `UndoImport` keeps the device's current value. `caps.channels` is `{current, channels: [{name, paired}]}`, numbered from 1 like the `host` action, and is left out when the mouse has no Easy-Switch or could not be read.
 
@@ -325,5 +325,8 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - A mouse that moves to a second receiver while the first is still setting it up can show offline until it reconnects.
 - If the receiver lists another unit id for a device than the device gives, the device is set up once more, then left working and online; one line is logged.
 - A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
-- A receiver plugged in is found within 3 s, by polling.
+- A receiver plugged in, or a mouse that connects by Bluetooth, is found within 1 s, by polling.
+- Bluetooth has passed the automatic tests but has not been tried on a real mouse yet. Only the MX Master 3S is covered by the udev rule.
+- By Bluetooth the kernel's Logitech driver turns the wheel's high resolution on at each connection and divides what the wheel sends, so `hidrad` always writes it on there. The driver also writes the normal scroll direction: if it does so after `hidrad`, an inverted direction is lost until the next setup.
+- By Bluetooth `hidrad` takes a mouse as connected as long as its node is there: it counts on the system removing the node when the mouse disconnects.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.

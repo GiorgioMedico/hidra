@@ -50,7 +50,7 @@ Next: more devices (MX Keys S first).
 
 ## Supported devices
 
-The MX Master 3S on a Logi Bolt receiver, developed and tested on Ubuntu with GNOME on Wayland. Other devices are welcome: the picture and the button positions live in a small folder under `devices/`, and the features are read from the mouse itself.
+The MX Master 3S, on a Logi Bolt receiver or connected by Bluetooth in the system settings. Developed and tested on Ubuntu with GNOME on Wayland, with the receiver: Bluetooth has not been tried on a real mouse yet. Other devices are welcome: the picture and the button positions live in a small folder under `devices/`, and the features are read from the mouse itself.
 
 ## Good to know
 
@@ -58,7 +58,9 @@ Hidra replaces logiops (`logid`) and Solaar for the mouse it manages. Do not run
 
 Coming from logiops? While `/etc/logid.cfg` is there, the main menu has **Import from logiops**. It brings over what Hidra can do the same way and lists the rest before anything is saved.
 
-Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
+By Bluetooth the system takes care of the high resolution of the wheel, so it cannot be turned off there.
+
+Installing Hidra lets the programs you run read the devices on your Logi Bolt receiver and an MX Master 3S connected by Bluetooth, and send keys and clicks. Remapping buttons needs both. Other tools of this kind do the same.
 
 ## For developers
 
