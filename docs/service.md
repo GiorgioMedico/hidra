@@ -95,7 +95,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B023.*", TAG+="uaccess"
 | code | meaning |
 |---|---|
 | `receiver-no-access` | a Logi Bolt receiver, or an MX Master 3S connected by Bluetooth, is there, but hidrad has no permission to open it (by Bluetooth, from the second attempt in a row) |
-| `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every 3 s, and the buttons work as soon as it has access |
+| `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every second, and the buttons work as soon as it has access |
 | `config-set-aside` | the config file was not valid, so hidrad moved it to `config.toml.bad-<time>` beside it and started with new settings; gone after the next change or start |
 | `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |
 
@@ -300,7 +300,7 @@ Errors are the usual ones. `Invalid("busy")`: a session is under way, anywhere i
 - Setting a device up (at start, at a reconnect, after a change) does not hold up the buttons, not even those of the device itself: the old bindings work until all of the new ones take over.
 - Held keys are released on button release, when the link drops, on shutdown and if the worker panics.
 - `kill -9` cannot be handled: bound buttons stay dead (the mouse still moves and clicks left and right) until hidrad starts again, which systemd does within about 2 s. A power cycle of the mouse also clears diversion.
-- Without access to `/dev/uinput`, hidrad logs one line naming it and diverts nothing, so every button keeps its factory behaviour until the access is there (it tries again every 3 s). The second line of `data/udev/70-hidra.rules` (`KERNEL=="uinput"`) grants that access, also while the kernel module is not loaded yet (`static_node`); hidrad creates a virtual device named `Hidra virtual input`.
+- Without access to `/dev/uinput`, hidrad logs one line naming it and diverts nothing, so every button keeps its factory behaviour until the access is there (it tries again every second). The second line of `data/udev/70-hidra.rules` (`KERNEL=="uinput"`) grants that access, also while the kernel module is not loaded yet (`static_node`); hidrad creates a virtual device named `Hidra virtual input`.
 
 ### Debugging input
 

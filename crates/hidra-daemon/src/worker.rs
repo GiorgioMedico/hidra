@@ -536,11 +536,6 @@ impl Worker {
             Err(e) => {
                 eprintln!("hidrad: device {index}: setup failed: {e}");
                 if self.schedule_retry(index, setup.left) {
-                    // A feature it lacks, or a HID++ 1.0 device.
-                    self.hopeless = matches!(
-                        e,
-                        hidpp::Error::Unsupported(_) | hidpp::Error::Register { .. }
-                    );
                     self.report_failure(index, outcome.id, &e);
                 }
             }
@@ -552,7 +547,12 @@ impl Worker {
     }
 
     /// The last attempt failed: the user finds it in the errors of the device.
-    fn report_failure(&self, index: u8, id: Option<String>, e: &hidpp::Error) {
+    fn report_failure(&mut self, index: u8, id: Option<String>, e: &hidpp::Error) {
+        // A feature it lacks, or a HID++ 1.0 device: a direct one is not asked again.
+        self.hopeless = matches!(
+            e,
+            hidpp::Error::Unsupported(_) | hidpp::Error::Register { .. }
+        );
         // Without the node there is no device to complain about.
         if matches!(e, hidpp::Error::Disconnected) {
             return;
