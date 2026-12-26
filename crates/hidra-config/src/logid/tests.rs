@@ -266,7 +266,7 @@ fn smartshift_off_is_not_turned_into_always_ratchet() {
     for text in ["{ on: false; }", "{ on: FALSE; threshold: 30; }"] {
         let (settings, left_out) = one(&format!("smartshift: {text};"));
         assert_eq!(settings.smartshift, None, "{text}");
-        assert_eq!(left_out, left(&[(Place::SmartShift, "on: false")]));
+        assert_eq!(left_out, left(&[(Place::SmartShift, "on = false")]));
     }
 }
 

@@ -271,7 +271,7 @@ impl<'a> Convert<'a> {
             self.leave(place, "torque");
         }
         if self.take(group, "on", place, Value::as_bool) == Some(false) {
-            self.leave(place, "on: false");
+            self.leave(place, "on = false");
             return None;
         }
         let written = self.take(group, "threshold", place, |v| {

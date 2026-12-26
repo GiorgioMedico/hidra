@@ -10,7 +10,7 @@ use std::rc::Rc;
 mod language;
 mod transfer;
 
-pub use transfer::Pick;
+pub use transfer::{Pick, logid_path};
 
 const POPOVER_WIDTH: i32 = 340;
 const MARGIN: i32 = 6;

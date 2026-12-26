@@ -3,8 +3,9 @@
 use crate::summary::is_sign_key;
 use gtk::gdk;
 use gtk::prelude::DisplayExtManual;
-use hidra_config::DpiView;
 use hidra_config::lang::{tr, trf};
+use hidra_config::{DpiView, KeyRef};
+use std::str::FromStr;
 
 /// GTK hardware keycodes are evdev codes plus the X11 offset.
 pub const X11_KEYCODE_OFFSET: u32 = 8;
@@ -32,6 +33,20 @@ pub fn evdev_name(keycode: u32) -> Option<String> {
     }
     let name = format!("{:?}", evdev::KeyCode::new(code));
     name.starts_with("KEY_").then_some(name)
+}
+
+/// The evdev name of a key or button another program's file names or numbers; `None` if
+/// there is none.
+pub fn file_key(key: KeyRef) -> Option<String> {
+    let code = match key {
+        KeyRef::Name(name) => evdev::KeyCode::from_str(name).ok()?.code(),
+        KeyRef::Code(code) => u16::try_from(code).ok()?,
+    };
+    if code == 0 {
+        return None; // KEY_RESERVED is a name but not a key
+    }
+    let name = format!("{:?}", evdev::KeyCode::new(code));
+    (name.starts_with("KEY_") || name.starts_with("BTN_")).then_some(name)
 }
 
 /// The key that types the letter of `us` (`KEY_A`) in the user's layout: an evdev name is a
@@ -198,6 +213,20 @@ mod tests {
         max: 8000,
         step: 50,
     };
+
+    #[test]
+    fn a_key_of_another_program_is_named_or_numbered() {
+        let name = |n| file_key(KeyRef::Name(n));
+        let code = |c| file_key(KeyRef::Code(c));
+        assert_eq!(name("KEY_A").as_deref(), Some("KEY_A"));
+        assert_eq!(name("BTN_SIDE").as_deref(), Some("BTN_SIDE"));
+        assert_eq!(code(30).as_deref(), Some("KEY_A"));
+        for nothing in [name("KEY_RESERVED"), name("key_a"), name("A"), code(0)] {
+            assert_eq!(nothing, None);
+        }
+        assert_eq!(code(65_536 + 30), None);
+        assert_eq!(code(u32::from(u16::MAX)), None);
+    }
 
     #[test]
     fn evdev_names() {

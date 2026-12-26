@@ -26,6 +26,8 @@ pub struct Summary {
     pub commands: Vec<String>,
     /// A sequence presses keys by itself.
     pub key_sequences: bool,
+    /// What another program's file has and is not brought over, a line each.
+    pub left_out: Vec<String>,
 }
 
 /// `known` are the ids and names of the devices here: the file's device with such an id is
@@ -53,6 +55,7 @@ pub fn summarize(file: &Config, known: &BTreeMap<String, String>) -> Summary {
         devices: names.join(", "),
         commands: file.commands().into_iter().map(String::from).collect(),
         key_sequences: file.has_key_sequences(),
+        left_out: Vec::new(),
     }
 }
 

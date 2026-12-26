@@ -5,7 +5,7 @@ use adw::prelude::*;
 use gtk::pango;
 use hidra_config::lang::{tr, trf};
 
-const COMMANDS_MAX_HEIGHT: i32 = 200;
+const LIST_MAX_HEIGHT: i32 = 200;
 const COMMAND_WIDTH_CHARS: i32 = 40;
 const SPACING: i32 = 6;
 
@@ -35,9 +35,10 @@ pub fn question(summary: &Summary) -> adw::AlertDialog {
         (REPLACE, tr("Replace")),
     ]);
     dialog.set_response_appearance(REPLACE, adw::ResponseAppearance::Destructive);
-    if risky {
-        dialog.set_extra_child(Some(&warnings(summary)));
-    } else {
+    if risky || !summary.left_out.is_empty() {
+        dialog.set_extra_child(Some(&details(summary)));
+    }
+    if !risky {
         dialog.set_response_appearance(MERGE, adw::ResponseAppearance::Suggested);
     }
     dialog
@@ -52,8 +53,9 @@ fn warning(text: &str) -> gtk::Label {
         .build()
 }
 
-/// What the file would do by itself: the commands, and a note about key sequences.
-fn warnings(summary: &Summary) -> gtk::Box {
+/// What the file would do by itself (the commands, and a note about key sequences), and what
+/// of it is not brought over.
+fn details(summary: &Summary) -> gtk::Box {
     let view = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(SPACING)
@@ -69,7 +71,51 @@ fn warnings(summary: &Summary) -> gtk::Box {
             "This file has sequences that press keys by themselves. Import them only if you trust the file.",
         )));
     }
+    if !summary.left_out.is_empty() {
+        view.append(&warning(tr("Not brought over:")));
+        view.append(&left_out_list(&summary.left_out));
+    }
     view
+}
+
+/// A line each, as plain text.
+fn left_out_list(lines: &[String]) -> gtk::ScrolledWindow {
+    let list = column();
+    for line in lines {
+        let item = gtk::Label::builder()
+            .label(line)
+            .use_markup(false)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .max_width_chars(COMMAND_WIDTH_CHARS)
+            .xalign(0.0)
+            .build();
+        list.append(&item);
+    }
+    scrolling(&list)
+}
+
+fn column() -> gtk::Box {
+    gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(SPACING)
+        .margin_top(SPACING)
+        .margin_bottom(SPACING)
+        .margin_start(SPACING)
+        .margin_end(SPACING)
+        .build()
+}
+
+/// A box that scrolls and always shows its scrollbar.
+fn scrolling(list: &gtk::Box) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .child(list)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .overlay_scrolling(false)
+        .max_content_height(LIST_MAX_HEIGHT)
+        .propagate_natural_height(true)
+        .css_classes(["card"])
+        .build()
 }
 
 /// One run of a command as selectable plain text; a cut mark stands out.
@@ -92,16 +138,9 @@ fn label(text: &str, cut: bool) -> gtk::Label {
         .build()
 }
 
-/// Every command, numbered, in a box that scrolls and always shows its scrollbar.
+/// Every command, numbered.
 fn commands_list(commands: &[String]) -> gtk::ScrolledWindow {
-    let list = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(SPACING)
-        .margin_top(SPACING)
-        .margin_bottom(SPACING)
-        .margin_start(SPACING)
-        .margin_end(SPACING)
-        .build();
+    let list = column();
     for line in listing(commands) {
         match line {
             Line::Command(text) => pieces(&text)
@@ -110,12 +149,5 @@ fn commands_list(commands: &[String]) -> gtk::ScrolledWindow {
             Line::Cut(text) => list.append(&label(&text, true)),
         }
     }
-    gtk::ScrolledWindow::builder()
-        .child(&list)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .overlay_scrolling(false)
-        .max_content_height(COMMANDS_MAX_HEIGHT)
-        .propagate_natural_height(true)
-        .css_classes(["card"])
-        .build()
+    scrolling(&list)
 }

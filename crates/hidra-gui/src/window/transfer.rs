@@ -1,11 +1,11 @@
-//! The settings file: export to a file the user picks, and import from one after asking what
-//! to do with it. The file is someone else's text: names and commands in it are only ever shown
-//! as plain text, and it is read within a size limit.
+//! The settings file: export to a file the user picks, and import from one, or from logiops',
+//! after asking what to do with it. The file is someone else's text: names and commands in it
+//! are only ever shown as plain text, and it is read within a size limit.
 
 use super::Ui;
 use super::edits::Job;
 use super::shared::Shared;
-use crate::menu::Pick;
+use crate::menu::{Pick, logid_path};
 use crate::messages::{NOT_SETTINGS, import_refusal};
 use crate::panel::Notice;
 use adw::prelude::*;
@@ -16,13 +16,17 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 mod dialog;
+mod logid;
 mod shown;
 
 use dialog::{MERGE, REPLACE, question};
+use logid::{NOT_LOGID, converted};
 use shown::{Summary, summarize};
 
 const FILE_NAME: &str = "hidra-settings.toml";
 const FILE_PATTERN: &str = "*.toml";
+const LOGID_EXTENSION: &str = "cfg";
+const LOGID_PATTERN: &str = "*.cfg";
 const READ_CHUNK: usize = 64 * 1024;
 
 const EXPORTED: Text = txt("Settings exported");
@@ -133,7 +137,7 @@ impl Shared {
         if self.devices.borrow().is_empty() {
             return self.toast(NO_SETTINGS.tr());
         }
-        let dialog = file_dialog(tr("Export settings"), Some(FILE_NAME));
+        let dialog = file_dialog(tr("Export settings"), Some(FILE_NAME), None);
         let file = match dialog.save_future(parent).await {
             Ok(file) => file,
             Err(e) => return self.dialog_failed(&e, NOT_WRITTEN),
@@ -159,13 +163,29 @@ impl Shared {
     }
 
     async fn import_file(self: &Rc<Self>, parent: Option<&gtk::Window>) {
-        let dialog = file_dialog(tr("Import settings"), None);
+        let logid = Some((tr("logiops settings"), LOGID_PATTERN));
+        let dialog = file_dialog(tr("Import settings"), None, logid);
         let file = match dialog.open_future(parent).await {
             Ok(file) => file,
             Err(e) => return self.dialog_failed(&e, NOT_READ),
         };
-        let known = self.known_devices();
-        let (text, summary) = match load(&file, &known).await {
+        let name = file.basename().unwrap_or_default();
+        let logid = name
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(LOGID_EXTENSION));
+        self.import_from(&file, logid).await;
+    }
+
+    /// Reads `file`, a `logid.cfg` or a Hidra settings file, asks what to do with it and
+    /// queues the import.
+    async fn import_from(self: &Rc<Self>, file: &gio::File, logid: bool) {
+        let refused = if logid { NOT_LOGID } else { NOT_SETTINGS };
+        let loaded = match read_text(file, refused).await {
+            Ok(text) if logid => converted(&text, &self.devices.borrow()),
+            Ok(text) => hidra_settings(text, &self.known_devices()),
+            Err(why) => Err(why),
+        };
+        let (text, summary) = match loaded {
             Ok(loaded) => loaded,
             Err(why) => return self.toast(why.tr()),
         };
@@ -212,6 +232,10 @@ impl Ui {
             match pick {
                 Pick::Export => shared.export_file(parent.as_ref()).await,
                 Pick::Import => shared.import_file(parent.as_ref()).await,
+                Pick::Logiops => {
+                    let file = gio::File::for_path(logid_path());
+                    shared.import_from(&file, true).await;
+                }
             }
         });
     }
@@ -224,12 +248,20 @@ impl Ui {
     }
 }
 
-fn file_dialog(title: &str, name: Option<&str>) -> gtk::FileDialog {
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some(tr("Hidra settings")));
-    filter.add_pattern(FILE_PATTERN);
+/// `other` is the name and pattern of a second kind of file that can be picked.
+fn file_dialog(title: &str, name: Option<&str>, other: Option<(&str, &str)>) -> gtk::FileDialog {
+    let kind = |name: &str, pattern: &str| {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(name));
+        filter.add_pattern(pattern);
+        filter
+    };
+    let filter = kind(tr("Hidra settings"), FILE_PATTERN);
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
+    if let Some((name, pattern)) = other {
+        filters.append(&kind(name, pattern));
+    }
     let dialog = gtk::FileDialog::builder()
         .title(title)
         .modal(true)
@@ -242,12 +274,10 @@ fn file_dialog(title: &str, name: Option<&str>) -> gtk::FileDialog {
     dialog
 }
 
-/// The text of the file and what is in it, or what to tell the user. Nothing is loaded from a
-/// file that says it is over the limit, and no more than the limit from one that does not.
-async fn load(
-    file: &gio::File,
-    known: &BTreeMap<String, String>,
-) -> Result<(String, Summary), Text> {
+/// The text of the file, or what to tell the user: `refused` for a file that cannot be of
+/// the kind asked for. Nothing is loaded from a file that says it is over the limit, and no
+/// more than the limit from one that does not.
+async fn read_text(file: &gio::File, refused: Text) -> Result<String, Text> {
     let unreadable = |e: glib::Error| {
         eprintln!("hidra: cannot read the settings file: {e}");
         NOT_READ
@@ -262,7 +292,7 @@ async fn load(
         .await
         .map_err(unreadable)?;
     if usize::try_from(info.size()).is_ok_and(|n| n > IMPORT_MAX_BYTES) {
-        return Err(NOT_SETTINGS);
+        return Err(refused);
     }
     let stream = file
         .read_future(glib::Priority::DEFAULT)
@@ -271,7 +301,14 @@ async fn load(
     let bytes = read_bounded(stream.upcast_ref(), IMPORT_MAX_BYTES)
         .await
         .map_err(unreadable)?;
-    let text = String::from_utf8(bytes.ok_or(NOT_SETTINGS)?).map_err(|_| NOT_SETTINGS)?;
+    String::from_utf8(bytes.ok_or(refused)?).map_err(|_| refused)
+}
+
+/// A Hidra settings file and what is in it.
+fn hidra_settings(
+    text: String,
+    known: &BTreeMap<String, String>,
+) -> Result<(String, Summary), Text> {
     let config = parse_import(&text).map_err(|e| {
         eprintln!("hidra: not a settings file: {e:?}");
         import_refusal(&e)
