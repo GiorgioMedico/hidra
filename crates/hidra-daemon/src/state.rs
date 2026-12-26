@@ -85,9 +85,9 @@ pub struct State {
     pub config_set_aside: bool,
     /// Key: unit id, as in `config.devices`.
     pub live: BTreeMap<String, Live>,
-    /// The direct node that has a device, by unit id, for as long as it is there: it goes when
-    /// the mouse disconnects, so while it stays the mouse is connected through it.
-    direct: BTreeMap<String, DeviceHandle>,
+    /// Every worker that has a device, by unit id, one handle each, the last to set it up
+    /// last. A worker's goes when the device leaves it, whoever owns it then.
+    handles: BTreeMap<String, Vec<DeviceHandle>>,
     /// The application in front, `None` for no application or one the daemon was not told of.
     pub active_app: Option<String>,
     /// The last application that was in front, other than Hidra and none; for `LastApp`.
@@ -131,7 +131,7 @@ impl State {
             read_only,
             config_set_aside: false,
             live: BTreeMap::new(),
-            direct: BTreeMap::new(),
+            handles: BTreeMap::new(),
             active_app: None,
             last_app: None,
             low_battery: BTreeMap::new(),
@@ -220,7 +220,7 @@ impl State {
         for id in ids {
             let listed = self.receivers.listed(id);
             let from = list_read.is_some_and(|rx| self.unsure.get(id).is_some_and(|u| u == rx));
-            let unsure = from && self.unsure.remove(id).is_some();
+            let unsure = from && self.unsure.remove(id).is_some() && !self.on_direct_node(id);
             let Some(device) = self.config.devices.get_mut(id) else {
                 continue;
             };
@@ -255,12 +255,23 @@ impl State {
             }
             return;
         }
+        if self.on_direct_node(&id) {
+            return;
+        }
         if let Some(device) = self.config.devices.get_mut(&id)
             && !std::mem::replace(&mut device.removed, true)
         {
             self.save_logged();
             self.changed(&id);
         }
+    }
+
+    /// Whether the device is online through a node of its own: it is here, whatever a receiver
+    /// says.
+    fn on_direct_node(&self, id: &str) -> bool {
+        let live = self.live.get(id).filter(|l| l.online);
+        live.and_then(|l| l.handle.as_ref())
+            .is_some_and(|h| h.1 == DIRECT_INDEX)
     }
 
     /// A read of a receiver's list; a receiver is known from its first.
@@ -404,8 +415,10 @@ impl State {
             );
             self.save_logged();
         }
-        if let Some(node) = live.handle.as_ref().filter(|h| h.1 == DIRECT_INDEX) {
-            self.direct.insert(id.to_string(), node.clone());
+        if let Some(handle) = &live.handle {
+            let handles = self.handles.entry(id.to_string()).or_default();
+            handles.retain(|h| h.2 != handle.2);
+            handles.push(handle.clone());
         }
         let mut live = live;
         // What the last setup read stays until a read says otherwise.
@@ -466,44 +479,31 @@ impl State {
         self.changed(id);
     }
 
-    /// The device is offline for the worker that knows it at `index`. State is by unit id and a
-    /// worker's devices are by worker and index: a device that came back through another slot,
-    /// or another receiver, is not taken offline by the one it left. A direct node that still
-    /// has the device gets it back: a setup of the one it left may have ended after its own.
-    pub fn set_offline(&mut self, id: &str, owner: (u64, u8)) {
-        let node = self.direct.get(id).filter(|n| n.2 != owner.0).cloned();
+    /// The device left `slot` of `worker` (`None`: the whole worker, which is gone). State is by
+    /// unit id and a worker's devices are by worker and index: a device that came back through
+    /// another slot, or another receiver, is not taken offline by the one it left. If that one
+    /// owned it, the last other that has it gets it back: a setup of the one it left may have
+    /// ended after its own.
+    pub fn set_offline(&mut self, id: &str, worker: u64, slot: Option<u8>) {
+        let left = |h: &DeviceHandle| h.2 == worker && slot.is_none_or(|i| h.1 == i);
+        let handles = self.handles.entry(id.to_string()).or_default();
+        handles.retain(|h| !left(h));
         let Some(live) = self.live.get_mut(id) else {
             return;
         };
-        if !live.owned_by(owner.0, owner.1) {
+        if !live.online || !live.handle.as_ref().is_none_or(left) {
             return;
         }
-        match node {
-            Some(node) if live.online => {
-                // What the other setup recorded is not this node's. Fails only for a worker
-                // that already ended.
-                let _ = node.0.send(WorkerMsg::Apply { index: node.1 });
-                live.handle = Some(node);
-                self.changed(id);
-            }
-            _ => self.take_offline(id, owner.0),
-        }
-    }
-
-    /// The device is offline, whatever slot of `worker` it is at: that receiver is gone. Not if
-    /// it works through another worker.
-    pub fn take_offline(&mut self, id: &str, worker: u64) {
-        if self.direct.get(id).is_some_and(|node| node.2 == worker) {
-            self.direct.remove(id);
-        }
-        if let Some(live) = self.live.get_mut(id)
-            && live.online
-            && live.handle.as_ref().is_none_or(|h| h.2 == worker)
+        // What the other setup recorded is not this worker's, so it sets the device up again.
+        // The send fails only for a worker that ended without saying so: it has nothing.
+        while let Some(next) = handles.last()
+            && next.0.send(WorkerMsg::Apply { index: next.1 }).is_err()
         {
-            live.online = false;
-            live.handle = None;
-            self.changed(id);
+            handles.pop();
         }
+        live.handle = handles.last().cloned();
+        live.online = live.handle.is_some();
+        self.changed(id);
     }
 
     pub fn set_battery(&mut self, id: &str, battery: Battery) {
@@ -746,5 +746,50 @@ mod tests {
         state.unpaired_here("r", ID, true);
         assert_eq!(state.paired(ID), Some(false));
         assert_eq!(std::fs::read_to_string(&f.path).unwrap(), before);
+    }
+
+    /// The worker `worker` records the device as online at `index`.
+    fn up(state: &mut State, index: u8, worker: u64) -> mpsc::Receiver<WorkerMsg> {
+        let (tx, rx) = mpsc::channel();
+        let live = Live {
+            name: "Mouse".into(),
+            online: true,
+            battery: None,
+            caps: None,
+            errors: Vec::new(),
+            handle: Some((tx, index, worker)),
+            channels: None,
+        };
+        state.device_up(ID, live, None);
+        rx
+    }
+
+    #[test]
+    fn a_device_online_by_a_node_of_its_own_is_not_removed_with_its_receiver_slot() {
+        for sure in [true, false] {
+            let f = fixture("removed_direct", false, false);
+            let mut state = crate::worker::lock(&f.api.state);
+            list(&mut state, "r", &[ID]);
+            let _node = up(&mut state, DIRECT_INDEX, 1);
+            if sure {
+                list(&mut state, "r", &[]);
+                state.unpaired_here("r", ID, true);
+            } else {
+                state.unpaired_here("r", ID, false);
+                list(&mut state, "r", &[]);
+            }
+            assert_eq!(state.paired(ID), None, "sure {sure}");
+            assert!(!on_disk_removed(&f.path), "sure {sure}");
+        }
+    }
+
+    #[test]
+    fn a_device_is_not_given_to_a_worker_that_ended() {
+        let f = fixture("dead_worker", false, false);
+        let mut state = crate::worker::lock(&f.api.state);
+        drop(up(&mut state, DIRECT_INDEX, 1));
+        let _receiver = up(&mut state, 1, 2);
+        state.set_offline(ID, 2, Some(1));
+        assert!(!state.live[ID].online);
     }
 }

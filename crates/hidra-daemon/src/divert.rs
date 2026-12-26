@@ -67,7 +67,8 @@ pub fn write(
         }
     }
     if last.is_none() && dev.has(HIRES_WHEEL) {
-        note("main wheel".into(), clear_wheel_diversion(dev));
+        let cleared = clear_wheel_diversion(dev, caps.system_wheel);
+        note("main wheel".into(), cleared);
     }
     (done, errors)
 }
@@ -113,8 +114,9 @@ fn write_thumb(
     Ok((diverted, inverted))
 }
 
-/// The main wheel is never diverted by `hidrad`: clear what another program left.
-fn clear_wheel_diversion(dev: &Device) -> hidpp::Result<()> {
+/// The main wheel is never diverted by `hidrad`: clear what another program left. Under the
+/// system's driver (`system_wheel`) high resolution is written on, as everywhere.
+fn clear_wheel_diversion(dev: &Device, system_wheel: bool) -> hidpp::Result<()> {
     let current = hires::get(dev)?;
     if !current.diverted {
         return Ok(());
@@ -123,6 +125,7 @@ fn clear_wheel_diversion(dev: &Device) -> hidpp::Result<()> {
         dev,
         WheelFlags {
             diverted: false,
+            high_res: current.high_res || system_wheel,
             ..current
         },
     )

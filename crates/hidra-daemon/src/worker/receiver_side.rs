@@ -247,7 +247,7 @@ impl Worker {
         let id = self.known.get(&index).map(|k| k.id.clone());
         self.forget_index(index);
         if let Some(id) = id {
-            lock(&self.state).set_offline(&id, (self.id, index));
+            lock(&self.state).set_offline(&id, self.id, Some(index));
         }
     }
 

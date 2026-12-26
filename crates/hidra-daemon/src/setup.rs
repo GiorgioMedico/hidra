@@ -12,6 +12,7 @@ use crate::validate::Caps;
 use crate::worker::{Known, WorkerMsg, check_low_battery, lock};
 use hidpp::Channel;
 use hidpp::device::Device;
+use hidpp::events::FeatureMap;
 use hidpp::features::battery::{self, Battery};
 use hidpp::features::dpi::{self, DpiRange};
 use hidpp::features::{CHANGE_HOST, HOSTS_INFO, THUMB_WHEEL, fw, host, name, reprog};
@@ -131,6 +132,9 @@ impl Setup {
             Some(dev) => dev,
             None => Arc::new(Device::open(self.channel, self.index)?),
         };
+        // Before the first write: a device that loses what is written says so, and that is
+        // read with these.
+        let _ = self.tx.send(WorkerMsg::Opened(FeatureMap::of(&dev)));
         let id = fw::identity(&dev)?.unit_id;
         out.id = Some(id.clone());
         let name = name::get(&dev)?;

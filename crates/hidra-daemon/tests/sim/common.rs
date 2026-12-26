@@ -156,6 +156,8 @@ struct Mouse {
     lacks: Vec<u16>,
     /// Every request to the mouse ends in an error.
     broken: bool,
+    /// The mouse resets itself when these many requests have come.
+    resets_at: BTreeSet<usize>,
 }
 
 #[derive(Clone)]
@@ -397,6 +399,16 @@ impl Mouse {
         self.send(long(&frame));
     }
 
+    /// As after a reset of its own: what was written is lost, and it says so (WIRELESS DEVICE
+    /// STATUS, feature index 4 in the recorded mouse: reconfiguration needed).
+    fn reset(&mut self) {
+        self.diverted.clear();
+        self.thumb = false;
+        self.dpi = None;
+        let index = self.direct.unwrap_or(self.slot);
+        self.send(long(&[0x11, index, 0x04, 0x00, 0x00, 0x01]));
+    }
+
     fn set_link(&mut self, up: bool) {
         self.up = up;
         if !up {
@@ -437,6 +449,9 @@ impl Write for Sim {
             let mut mouse = self.mouse();
             mouse.requests += 1;
             let n = mouse.requests;
+            if mouse.resets_at.contains(&n) {
+                mouse.reset();
+            }
             let latency = if request[1] == RECEIVER {
                 Duration::ZERO
             } else {
@@ -582,6 +597,7 @@ fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
         direct: None,
         lacks: Vec::new(),
         broken: false,
+        resets_at: BTreeSet::new(),
     })))
 }
 
@@ -725,7 +741,8 @@ fn ask_stop(state: &Mutex<State>, done: &Sender<()>) {
     state.stopping = true;
     for worker in &state.workers {
         let done = done.clone();
-        worker.send(WorkerMsg::Shutdown { done }).unwrap();
+        // As `startup::shutdown`: a send fails only for a worker that already ended.
+        let _ = worker.send(WorkerMsg::Shutdown { done });
     }
 }
 

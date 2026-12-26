@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 mod receiver_side;
 
-/// A reconnect often emits both the 0x41 link-up and the 0x1D4B reconfigure
-/// notification: set the device up once for both.
+/// A reconnect through a receiver often emits both the 0x41 link-up and the 0x1D4B
+/// reconfigure notification: set the device up once for both.
 pub const REAPPLY_DEBOUNCE: Duration = Duration::from_millis(500);
 /// A setup that failed, or left a setting unapplied, is tried again this
 /// many times, this long apart (the device is often busy with another program).
@@ -72,6 +72,9 @@ pub enum WorkerMsg {
     Switch { index: u8 },
     /// The virtual input device, for a worker that started without it.
     Output(Executor),
+    /// The setup under way has the device open and has written nothing yet: where its notices
+    /// are.
+    Opened(FeatureMap),
     /// The setup under way is about to write what the buttons report: this is the device now.
     Bind(Box<Known>),
     /// The setup under way is over.
@@ -150,6 +153,9 @@ struct Running {
     /// A switch, not a full setup.
     switch: bool,
     thread: JoinHandle<Outcome>,
+    /// Those of its device once it is open: before `Bind` a first setup has nothing else to
+    /// read a notice with.
+    features: Option<FeatureMap>,
     /// Link and battery events of this device, handled when the setup is over.
     waiting: Vec<Event>,
     /// The device left its slot meanwhile: the setup ends without recording it.
@@ -307,6 +313,7 @@ pub fn run_node(channel: Arc<Channel>, product: u16, system_wheel: bool, state: 
                 release.0 = Some(exec.clone());
                 worker.output_ready(exec);
             }
+            Ok(WorkerMsg::Opened(features)) => worker.opened(features),
             Ok(WorkerMsg::Bind(known)) => worker.bind(*known),
             Ok(WorkerMsg::SetupEnded) => worker.setup_ended(),
             Ok(WorkerMsg::Shutdown { done }) => worker.shutdown(done),
@@ -424,6 +431,7 @@ impl Worker {
             left,
             switch: setup.switch.is_some(),
             thread: setup.spawn(),
+            features: None,
             waiting: Vec::new(),
             gone: false,
             unpaired: None,
@@ -447,6 +455,12 @@ impl Worker {
         self.running.as_ref().is_some_and(|r| r.index == index)
     }
 
+    fn opened(&mut self, features: FeatureMap) {
+        if let Some(running) = &mut self.running {
+            running.features = Some(features);
+        }
+    }
+
     /// The bindings and the capabilities change in one step. Until this message those of the
     /// last setup are good, also for the undo at the stop.
     fn bind(&mut self, mut known: Known) {
@@ -457,7 +471,7 @@ impl Worker {
         let switching = self.running.as_ref().is_some_and(|r| r.switch);
         // Another device in the slot: the old one is no longer there.
         if let Some(old) = self.known.get(&index).filter(|old| old.id != known.id) {
-            lock(&self.state).set_offline(&old.id, (self.id, index));
+            lock(&self.state).set_offline(&old.id, self.id, Some(index));
         }
         // The same device through another slot (a mouse on two channels): the old slot has
         // nothing of it any more.
@@ -505,7 +519,7 @@ impl Worker {
             // Its device is not there: nothing is recorded, retried or reported.
             self.known.remove(&index);
             if let Some(id) = &outcome.id {
-                lock(&self.state).set_offline(id, (self.id, index));
+                lock(&self.state).set_offline(id, self.id, Some(index));
             }
             // A device new to Hidra was added by this setup: with no list having it, the user
             // removed it, and no card may stay.
@@ -728,8 +742,7 @@ impl Worker {
     }
 
     /// A direct device whose setup was given up says something: it is there and answers, so it
-    /// is set up again. A setup under way, queued or waiting for a retry is the attempt, which
-    /// keeps them apart by more than `REAPPLY_DEBOUNCE`.
+    /// is set up again. A setup under way, queued or waiting for a retry is the attempt.
     fn set_up_given_up(&mut self, report: &Report) {
         let notice = report.device == DIRECT_INDEX
             && report.address & SW_ID_MASK == 0
@@ -752,8 +765,12 @@ impl Worker {
             return;
         }
         self.set_up_given_up(report);
-        let known = &self.known;
-        let Some(event) = events::decode(report, |i| known.get(&i).map(|k| k.features)) else {
+        let (known, running) = (&self.known, &self.running);
+        let features_of = |i| {
+            let opening = || running.as_ref().filter(|r| r.index == i)?.features;
+            known.get(&i).map(|k| k.features).or_else(opening)
+        };
+        let Some(event) = events::decode(report, features_of) else {
             return;
         };
         match event {
@@ -864,8 +881,11 @@ impl Worker {
     }
 
     fn reapply(&mut self, index: u8) {
+        // Only a receiver says one reconnect twice. A node of its own says it once, also when
+        // that waited for the end of a setup.
+        let twice = self.pair.is_bolt();
         if let Some(k) = self.known.get_mut(&index) {
-            if k.set_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
+            if twice && k.set_up.is_some_and(|t| t.elapsed() < REAPPLY_DEBOUNCE) {
                 return;
             }
             // Perhaps another device by now: its features are read again.
@@ -883,7 +903,7 @@ impl Worker {
             k.set_up = None;
             k.written = None;
             let id = k.id.clone();
-            lock(&self.state).set_offline(&id, (self.id, index));
+            lock(&self.state).set_offline(&id, self.id, Some(index));
             self.note_device(&id);
         }
     }
@@ -898,7 +918,7 @@ impl Worker {
         let mut state = lock(&self.state);
         let known = self.known.values().map(|k| &k.id);
         for id in known.chain(outcome.iter().filter_map(|o| o.id.as_ref())) {
-            state.take_offline(id, self.id);
+            state.set_offline(id, self.id, None);
         }
     }
 }
@@ -1055,6 +1075,7 @@ mod tests {
                 written: None,
                 baseline: None,
             }),
+            features: None,
             waiting: vec![Event::Link {
                 index: 1,
                 online: true,
