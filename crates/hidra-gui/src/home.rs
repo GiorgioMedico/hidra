@@ -28,7 +28,7 @@ const CARD_MARGIN_SIDE: i32 = 14;
 const ICON_SIZE: i32 = 56;
 const ADD_DEVICE: Text = txt("Add device");
 const NOTHING_NOTE: Text = txt(
-    "Connect a supported Logitech mouse through a Logi Bolt receiver. Bluetooth and Unifying receivers are not supported yet.",
+    "Connect a supported Logitech mouse through a Logi Bolt receiver, or by Bluetooth in the system settings. Unifying receivers are not supported yet.",
 );
 
 /// What a card shows; the cards are rebuilt only when one of these changes.

@@ -158,7 +158,7 @@ fn problem(code: &str) -> Option<String> {
     }
     let text = match code {
         PROBLEM_RECEIVER => tr(
-            "Hidra is not allowed to use the receiver. Reinstall Hidra and restart the computer.",
+            "Hidra is not allowed to use the receiver or the Bluetooth mouse. Reinstall Hidra and restart the computer.",
         ),
         PROBLEM_INPUT => tr(
             "Hidra cannot send keys and scrolling, so the button actions do not work. Reinstall Hidra and restart the computer.",
@@ -360,7 +360,8 @@ mod tests {
         assert_eq!(say(&[]), "");
         assert_eq!(
             say(&["receiver-no-access"]),
-            "Hidra is not allowed to use the receiver. Reinstall Hidra and restart the computer."
+            "Hidra is not allowed to use the receiver or the Bluetooth mouse. Reinstall Hidra and \
+             restart the computer."
         );
         assert_eq!(
             say(&["input-no-access"]),
@@ -380,8 +381,8 @@ mod tests {
         with_language("it", || {
             assert_eq!(
                 say(&["receiver-no-access"]),
-                "Hidra non ha il permesso di usare il ricevitore. Reinstalla Hidra e riavvia il \
-                 computer."
+                "Hidra non ha il permesso di usare il ricevitore o il mouse Bluetooth. Reinstalla \
+                 Hidra e riavvia il computer."
             );
             assert_eq!(
                 say(&["input-no-access"]),
