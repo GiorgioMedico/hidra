@@ -170,6 +170,8 @@ struct Worker {
     state: Arc<Mutex<State>>,
     /// Without it (no uinput) nothing is diverted.
     exec: Option<Executor>,
+    /// See `HidNode::system_wheel`.
+    system_wheel: bool,
     /// Handed out in `Live::handle` so D-Bus can reach this worker.
     tx: mpsc::Sender<WorkerMsg>,
     /// Tells this worker's devices from those of another receiver's (`Live::handle`).
@@ -231,6 +233,11 @@ pub fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 /// Returns when the channel disconnects, after marking its devices offline.
 pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
+    run_node(channel, product, false, state);
+}
+
+/// `run` for a node found by the scan; `system_wheel`: see `HidNode`.
+pub fn run_node(channel: Arc<Channel>, product: u16, system_wheel: bool, state: Arc<Mutex<State>>) {
     // Subscribe before any I/O so no notification is lost.
     let reports = channel.subscribe();
     let (tx, msgs) = mpsc::channel();
@@ -259,6 +266,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         channel,
         state,
         exec: exec.clone(),
+        system_wheel,
         tx,
         id: NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed),
         known: HashMap::new(),
@@ -407,6 +415,7 @@ impl Worker {
             index,
             open,
             has_output: self.exec.is_some(),
+            system_wheel: self.system_wheel,
             switch: from,
             baselines: self.baselines.clone(),
         };
@@ -956,6 +965,7 @@ mod tests {
             channel,
             state: Arc::new(Mutex::new(state)),
             exec: Some(exec),
+            system_wheel: false,
             tx: mpsc::channel().0,
             id: 0,
             known: HashMap::from([(1, known)]),

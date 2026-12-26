@@ -10,7 +10,7 @@ use crate::validate::{Caps, sanitize};
 use crate::worker::lock;
 use hidpp::device::Device;
 use hidpp::features::{dpi, thumb};
-use hidra_config::{APPS_MAX, DeviceConfig, Settings, check_app};
+use hidra_config::{APPS_MAX, DeviceConfig, Settings, WheelCfg, check_app};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -99,13 +99,24 @@ pub struct Clean {
     pub default: Settings,
     pub effective: Settings,
     pub skipped: Vec<String>,
+    /// See `keep_high_res`.
+    pub system_wheel: bool,
+}
+
+/// Under the system's Logitech driver, as by Bluetooth, the wheel's high resolution was turned
+/// on by the kernel, which divides what the wheel sends: off, scrolling would be many times
+/// slower. It is written on whatever is saved; the saved value is for the receiver.
+fn keep_high_res(wheel: &mut Option<WheelCfg>, system_wheel: bool) {
+    if let Some(w) = wheel {
+        w.high_res |= system_wheel;
+    }
 }
 
 /// An invalid field of an application profile falls back to the default profile's value:
 /// each is cleaned alone, then laid over the other.
 pub fn clean(default: &Settings, app: Option<(&str, &Settings)>, caps: &Caps) -> Clean {
-    let (default, mut skipped) = sanitize(default, caps);
-    let effective = match app {
+    let (mut default, mut skipped) = sanitize(default, caps);
+    let mut effective = match app {
         Some((id, settings)) => {
             let (mine, msgs) = sanitize(settings, caps);
             skipped.extend(
@@ -116,10 +127,13 @@ pub fn clean(default: &Settings, app: Option<(&str, &Settings)>, caps: &Caps) ->
         }
         None => default.clone(),
     };
+    keep_high_res(&mut default.wheel, caps.system_wheel);
+    keep_high_res(&mut effective.wheel, caps.system_wheel);
     Clean {
         default,
         effective,
         skipped,
+        system_wheel: caps.system_wheel,
     }
 }
 
@@ -193,6 +207,13 @@ impl<T: Clone + PartialEq> Field<'_, T> {
     }
 }
 
+/// The wheel to go back to once a profile is left.
+fn read_baseline_wheel(dev: &Device, system_wheel: bool) -> hidpp::Result<Option<WheelCfg>> {
+    let mut wheel = read_wheel(dev)?;
+    keep_high_res(&mut wheel, system_wheel);
+    Ok(wheel)
+}
+
 /// Moves the mouse from what `last` wrote to the profile `to`, writing only what differs.
 /// Every failure is returned with a name; what failed is not in the result.
 pub fn switch(
@@ -243,7 +264,7 @@ pub fn switch(
             &mut base.wheel,
             &mut base.unrestored,
             &mut errors,
-            || read_wheel(dev),
+            || read_baseline_wheel(dev, to.system_wheel),
             |v| apply_wheel(dev, v),
         ),
         ..Settings::default()
@@ -335,7 +356,7 @@ pub fn capture(
     let ok = field(
         WHEEL,
         wanted.wheel.is_some() && own.wheel.is_none() && base.wheel.is_none(),
-        &mut || read_wheel(dev).map(|v| base.wheel = v),
+        &mut || read_baseline_wheel(dev, to.system_wheel).map(|v| base.wheel = v),
     );
     writes.wheel = writes.wheel.take().filter(|_| ok);
     errors
@@ -1038,6 +1059,7 @@ mod tests {
             ..Settings::default()
         };
         Clean {
+            system_wheel: false,
             default: Settings::default(),
             effective: settings,
             skipped: Vec::new(),

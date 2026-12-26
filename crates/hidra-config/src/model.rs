@@ -212,6 +212,9 @@ pub struct CapsView {
     pub thumb_wheel: bool,
     /// Host slots; `None` when unknown.
     pub hosts: Option<u8>,
+    /// The system drives the wheel's resolution, as by Bluetooth: it stays on whatever is saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wheel_by_system: bool,
     /// The Easy-Switch channels; `None` when the device has none or they could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<ChannelsView>,

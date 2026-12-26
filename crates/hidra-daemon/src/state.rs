@@ -552,6 +552,7 @@ fn caps_view(caps: &Caps, channels: Option<ChannelsView>) -> CapsView {
             .collect(),
         thumb_wheel: caps.thumb_wheel,
         hosts: caps.hosts,
+        wheel_by_system: caps.system_wheel,
         channels,
     }
 }

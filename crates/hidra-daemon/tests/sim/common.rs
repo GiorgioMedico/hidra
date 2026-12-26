@@ -6,7 +6,7 @@ use hidra_daemon::dbus::HidraApi;
 use hidra_daemon::exec::Executor;
 use hidra_daemon::output::Output;
 use hidra_daemon::state::State;
-use hidra_daemon::worker::{WorkerMsg, run};
+use hidra_daemon::worker::{WorkerMsg, run_node};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ const DIVERT: u8 = 1;
 const DIRECT: u8 = 0xFF;
 /// FEATURE SET fn1 (feature index 1 in the recorded mouse): the id of one feature.
 const GET_FEATURE_ID: [u8; 2] = [0x01, 0x1B];
+/// The read of the main wheel's mode.
+const GET_WHEEL: [u8; 2] = [0x0F, 0x1B];
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -135,6 +137,8 @@ struct Mouse {
     unit: Option<[u8; 4]>,
     /// The hosts info feature (what the channels are read from) gets no answer.
     silent_hosts: bool,
+    /// The flags the main wheel is read with, instead of the recorded ones.
+    wheel_reads: Option<u8>,
     /// How long each request to the mouse takes to be answered.
     latency: Duration,
     /// The mouse answers while its slot is empty in the receiver's list: the list is late.
@@ -373,6 +377,9 @@ impl Mouse {
             if let (Some(unit), [0x02, 0x0B]) = (self.unit, what) {
                 reply[5..9].copy_from_slice(&unit);
             }
+            if let (Some(flags), GET_WHEEL) = (self.wheel_reads, what) {
+                reply[4] = flags;
+            }
             let id = u16::from_be_bytes([reply[4], reply[5]]);
             if what == GET_FEATURE_ID && self.lacks.contains(&id) {
                 reply[4..6].copy_from_slice(&[0xFF, 0xFF]);
@@ -566,6 +573,7 @@ fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
         switched: Vec::new(),
         unit: None,
         silent_hosts: false,
+        wheel_reads: None,
         latency: Duration::ZERO,
         answers_unlisted: false,
         away_asked: 0,
@@ -598,14 +606,17 @@ fn new_state(path: PathBuf, known: bool, keys: &Keys, changes: &Arc<AtomicUsize>
     Arc::new(Mutex::new(state))
 }
 
-/// A simulated node, changed by `tweak`, with its worker on `state`.
+/// A simulated node, changed by `tweak`, with its worker on `state`. A node that is not the
+/// receiver's is driven by the system's Logitech driver, as by Bluetooth.
 fn node(state: &Arc<Mutex<State>>, product: u16, tweak: impl FnOnce(&Sim)) -> (Sim, JoinHandle<()>) {
     let (wire, to_host) = mpsc::channel();
     let sim = new_sim(wire);
     tweak(&sim);
     let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
     let st = state.clone();
-    (sim, thread::spawn(move || run(channel, product, st)))
+    let system_wheel = product != BOLT_PRODUCT_ID;
+    let worker = thread::spawn(move || run_node(channel, product, system_wheel, st));
+    (sim, worker)
 }
 
 fn rig(

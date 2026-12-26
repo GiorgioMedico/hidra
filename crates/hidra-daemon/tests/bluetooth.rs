@@ -368,3 +368,118 @@ fn stop_at_every_request_of_a_move_to_bluetooth() {
         }
     }
 }
+
+/// The write of the main wheel's mode, and its flags.
+const SET_WHEEL: [u8; 2] = CONFIRMED[2];
+const HIGH_RES: u8 = 0x02;
+const INVERTED: u8 = 0x04;
+
+/// The flags of every write to the main wheel, in order, and forgotten.
+fn wheel_writes(rig: &Rig) -> Vec<u8> {
+    let writes = std::mem::take(&mut rig.sim.mouse().writes);
+    let wheel = writes.iter().filter(|w| [w[2], w[3]] == SET_WHEEL);
+    wheel.map(|w| w[4]).collect()
+}
+
+fn wheel(high_res: bool, inverted: bool) -> Option<hidra_config::WheelCfg> {
+    Some(hidra_config::WheelCfg { high_res, inverted })
+}
+
+/// The wheel in the default profile and in that of `TERM`.
+fn set_wheels(
+    rig: &Rig,
+    default: Option<hidra_config::WheelCfg>,
+    app: Option<hidra_config::WheelCfg>,
+) {
+    let mut state = rig.state.lock().unwrap();
+    let device = state.config.devices.get_mut(ID).unwrap();
+    device.default.wheel = default;
+    device.apps.get_mut(TERM).unwrap().settings.wheel = app;
+}
+
+/// `app` comes in front and the node has what it asks for.
+fn to_app(rig: &Rig, app: Option<&str>) {
+    let app = app.map(str::to_string);
+    rig.state.lock().unwrap().set_active_app(app);
+    // A switch starts when the focus has settled.
+    thread::sleep(Duration::from_millis(250));
+    rig.wait("switched", |r| r.as_configured());
+    quiet(rig);
+}
+
+#[test]
+fn high_resolution_stays_on_by_bluetooth_and_as_saved_on_the_receiver() {
+    let change = r#"{"wheel":{"high_res":false,"inverted":true}}"#;
+    let receiver = start("wheel_receiver", usize::MAX, |_, _| {});
+    ready_on(&receiver, "on the receiver");
+    let direct = bluetooth("wheel_direct", true, |_| {});
+    ready_on(&direct, "by Bluetooth");
+    for (rig, written, by_system) in [
+        (receiver, INVERTED, false),
+        (direct, INVERTED | HIGH_RES, true),
+    ] {
+        wheel_writes(&rig);
+        rig.api.set_settings(ID, change).unwrap();
+        rig.wait("applied", |r| !r.sim.mouse().writes.is_empty());
+        quiet(&rig);
+        assert_eq!(wheel_writes(&rig), [written], "by system {by_system}");
+        let view = rig.state.lock().unwrap().view(ID).unwrap();
+        assert_eq!(view.settings.wheel, wheel(false, true), "the saved value");
+        assert_eq!(view.caps.unwrap().wheel_by_system, by_system);
+        rig.unplug();
+    }
+}
+
+#[test]
+fn an_app_that_changes_the_resolution_writes_nothing_by_bluetooth() {
+    let rig = bluetooth("wheel_app", true, |_| {});
+    ready_on(&rig, "first setup");
+    for default in [false, true] {
+        set_wheels(&rig, wheel(default, false), wheel(!default, false));
+        rig.api.set_settings(ID, "{}").unwrap();
+        quiet(&rig);
+        wheel_writes(&rig);
+        to_app(&rig, Some(TERM));
+        to_app(&rig, None);
+        assert_eq!(wheel_writes(&rig), [] as [u8; 0], "default {default}");
+    }
+    rig.unplug();
+}
+
+/// The wheel only an app manages goes back to what it was, with the resolution on: also when
+/// the mouse had it off, and when the app was in front as the mouse connected.
+#[test]
+fn a_restore_by_bluetooth_leaves_high_resolution_on() {
+    for app_first in [false, true] {
+        let rig = bluetooth("wheel_restore", true, |_| {});
+        ready_on(&rig, "first setup");
+        set_wheels(&rig, None, wheel(false, true));
+        let rig = if app_first {
+            rig.state.lock().unwrap().set_active_app(Some(TERM.into()));
+            rig.sim.mouse().wire = None;
+            rig.wait("asleep", |r| !r.online());
+            let woken = plug(&rig, |_| {});
+            ready_on(&woken, "after waking");
+            assert_eq!(wheel_writes(&woken), [HIGH_RES | INVERTED]);
+            woken
+        } else {
+            wheel_writes(&rig);
+            to_app(&rig, Some(TERM));
+            assert_eq!(wheel_writes(&rig), [HIGH_RES | INVERTED]);
+            rig
+        };
+        to_app(&rig, None);
+        assert_eq!(wheel_writes(&rig), [HIGH_RES], "app first {app_first}");
+        rig.unplug();
+    }
+}
+
+/// The resolution the system turned on is not the user's: saved, it would reach the receiver.
+#[test]
+fn a_mouse_first_seen_by_bluetooth_is_not_saved_with_high_resolution() {
+    let rig = bluetooth("wheel_new", false, |m| m.wheel_reads = Some(HIGH_RES));
+    rig.wait("setup", |r| r.online());
+    let view = rig.state.lock().unwrap().view(ID).unwrap();
+    assert_eq!(view.settings.wheel, wheel(false, false));
+    rig.unplug();
+}

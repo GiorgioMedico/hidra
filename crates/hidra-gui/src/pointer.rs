@@ -40,6 +40,7 @@ const INTERVAL_MIN: f64 = 1.0;
 const INTERVAL_MAX: f64 = 10.0;
 const INVERT_NOTE: Text = txt("Natural scrolling");
 const HIRES_NOTE: Text = txt("Smoother scrolling in the apps that support it");
+const HIRES_SYSTEM_NOTE: Text = txt("By Bluetooth the system takes care of this");
 const SMARTSHIFT_NOTE: Text = txt("Switches to free spin by itself when you turn the wheel fast");
 const THRESHOLD_NOTE: Text = txt("Lower = switches to free spin sooner");
 
@@ -89,6 +90,15 @@ pub fn dpi_overlay(dpi: u16) -> Value {
 
 pub fn wheel_overlay(inverted: bool, high_res: bool) -> Value {
     json!({"wheel": {"inverted": inverted, "high_res": high_res}})
+}
+
+/// Whether the resolution can be chosen, and the line under it. When the system drives it, it
+/// is not: the switch keeps showing the saved value, the one a receiver gets.
+fn hires_row(by_system: bool, unmanaged: bool) -> (bool, String) {
+    match by_system {
+        true => (false, HIRES_SYSTEM_NOTE.tr().to_string()),
+        false => (true, mark_default(HIRES_NOTE.tr(), unmanaged)),
+    }
 }
 
 pub fn smartshift_overlay(enabled: bool, threshold: u8) -> Value {
@@ -583,8 +593,10 @@ impl PointerPage {
         self.invert
             .set_subtitle(&mark_default(INVERT_NOTE.tr(), flag));
         self.hires.set_active(wheel.high_res);
-        self.hires
-            .set_subtitle(&mark_default(HIRES_NOTE.tr(), flag));
+        let by_system = view.caps.as_ref().is_some_and(|c| c.wheel_by_system);
+        let (choosable, note) = hires_row(by_system, flag);
+        self.hires.set_sensitive(choosable);
+        self.hires.set_subtitle(&note);
         let ss = unmanaged::smartshift(view.settings.smartshift.as_ref(), d);
         let flag = view.settings.smartshift.is_none();
         self.smart.set_active(ss.enabled);
@@ -712,6 +724,13 @@ mod tests {
         assert_eq!(snap_dpi(100.0, 200, 8000, 50), 200);
         assert_eq!(snap_dpi(9000.0, 200, 8000, 50), 8000);
         assert_eq!(snap_dpi(333.0, 200, 8000, 0), 333);
+    }
+
+    #[test]
+    fn the_resolution_the_system_drives_cannot_be_chosen() {
+        let note = "By Bluetooth the system takes care of this";
+        assert_eq!(hires_row(true, true), (false, note.to_string()));
+        assert_eq!(hires_row(false, false), (true, HIRES_NOTE.tr().to_string()));
     }
 
     #[test]

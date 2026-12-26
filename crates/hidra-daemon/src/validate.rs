@@ -24,6 +24,8 @@ pub struct Caps {
     pub thumb_wheel: bool,
     /// `None` when unknown.
     pub hosts: Option<u8>,
+    /// The system drives the wheel's resolution (`HidNode::system_wheel`).
+    pub system_wheel: bool,
 }
 
 /// A copy of `s` with each bad field removed, and one `"<path>: <reason>"` per removal.
@@ -255,6 +257,7 @@ pub fn mx3s_caps() -> Caps {
         ],
         thumb_wheel: true,
         hosts: Some(3),
+        system_wheel: false,
     }
 }
 

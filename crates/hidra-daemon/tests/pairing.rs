@@ -9,6 +9,7 @@ include!("sim/common.rs");
 
 use hidra_config::{PairingView, ReceiverView};
 use hidra_daemon::dbus::ApiError;
+use hidra_daemon::worker::run;
 
 const NEW_UNIT: [u8; 4] = [0xB0, 0, 0, 5];
 const NEW_ID: &str = "B0000005";

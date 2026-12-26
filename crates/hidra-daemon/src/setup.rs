@@ -32,6 +32,8 @@ pub(crate) struct Setup {
     pub open: Option<Arc<Device>>,
     /// There is a virtual input device. Without it nothing is diverted.
     pub has_output: bool,
+    /// See `HidNode::system_wheel`.
+    pub system_wheel: bool,
     /// Set: not a full setup but a switch from what that device has.
     pub switch: Option<SwitchFrom>,
     /// What the devices of the worker had before a profile changed them, by device id.
@@ -133,7 +135,7 @@ impl Setup {
         out.id = Some(id.clone());
         let name = name::get(&dev)?;
         let wanted = wanted(&self.state, &id);
-        let caps = read_caps(&dev, wanted.dpi_range.clone())?;
+        let caps = read_caps(&dev, wanted.dpi_range.clone(), self.system_wheel)?;
         let mut progress = Progress {
             complete: true,
             errors: Vec::new(),
@@ -334,7 +336,7 @@ fn wanted(state: &Mutex<State>, id: &str) -> Wanted {
 
 /// Controls, thumb wheel, hosts and DPI range, in that order of device reads. A control
 /// table that cannot be read is an error, not an empty table: that would skip the undo.
-fn read_caps(dev: &Device, old_range: Option<DpiRange>) -> hidpp::Result<Caps> {
+fn read_caps(dev: &Device, old_range: Option<DpiRange>, system_wheel: bool) -> hidpp::Result<Caps> {
     let controls = match reprog::controls(dev) {
         Err(hidpp::Error::Unsupported(_)) => Vec::new(),
         r => r?,
@@ -347,6 +349,7 @@ fn read_caps(dev: &Device, old_range: Option<DpiRange>) -> hidpp::Result<Caps> {
         controls,
         thumb_wheel: dev.has(THUMB_WHEEL),
         hosts,
+        system_wheel,
     })
 }
 
@@ -381,6 +384,16 @@ fn cleaned(wanted: &Wanted, caps: &Caps) -> Option<profiles::Clean> {
     Some(profiles::clean(default, app, caps))
 }
 
+/// The settings a new device has. A high resolution the system turned on is not the user's:
+/// saved, it would reach the receiver, where nothing divides what the wheel sends.
+fn first_seen(dev: &Device, caps: &Caps) -> hidpp::Result<Settings> {
+    let mut seen = snapshot(dev)?;
+    if let Some(wheel) = &mut seen.wheel {
+        wheel.high_res &= !caps.system_wheel;
+    }
+    Ok(seen)
+}
+
 /// Applies the sanitized settings of a known device, or snapshots a new one. Returns
 /// the clean settings (known device) or the snapshot (new device), and what was written.
 fn settings_phase(
@@ -392,7 +405,7 @@ fn settings_phase(
     baseline: &mut Baseline,
 ) -> hidpp::Result<(Option<Settings>, Settings, Option<Settings>)> {
     let Some(clean) = cleaned(wanted, caps) else {
-        return Ok((None, Settings::default(), Some(snapshot(dev)?)));
+        return Ok((None, Settings::default(), Some(first_seen(dev, caps)?)));
     };
     for msg in &clean.skipped {
         eprintln!("hidrad: {id}: skipped {msg}");

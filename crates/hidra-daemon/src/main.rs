@@ -188,8 +188,11 @@ impl Poller {
             Ok(channel) => {
                 self.open_failed.remove(&node.path);
                 eprintln!("hidrad: opened {} ({})", node.path.display(), node.name);
-                let (channel, state, product) = (Arc::new(channel), state.clone(), node.product);
-                let worker = thread::spawn(move || worker::run(channel, product, state));
+                let (channel, state) = (Arc::new(channel), state.clone());
+                let (product, system_wheel) = (node.product, node.system_wheel);
+                let worker = thread::spawn(move || {
+                    worker::run_node(channel, product, system_wheel, state);
+                });
                 self.workers.insert(node.path, worker);
             }
             Err(e) => {
