@@ -80,7 +80,11 @@ pub fn is_hidpp_descriptor(mut desc: &[u8]) -> bool {
             _ => {}
         }
     }
-    vendor && bits.iter().zip(HIDPP_REPORTS).any(|(n, (_, want))| *n == want)
+    vendor
+        && bits
+            .iter()
+            .zip(HIDPP_REPORTS)
+            .any(|(n, (_, want))| *n == want)
 }
 
 fn uevent_value<'a>(uevent: &'a str, key: &str) -> Option<&'a str> {

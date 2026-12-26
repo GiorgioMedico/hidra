@@ -6,7 +6,7 @@ use crate::exec::Executor;
 use crate::profiles::APP_ERROR_PREFIX;
 use crate::receivers::Receivers;
 use crate::validate::Caps;
-use crate::worker::WorkerMsg;
+use crate::worker::{DIRECT_INDEX, WorkerMsg};
 use hidpp::discover::HidNode;
 use hidpp::features::battery::Battery;
 use hidpp::features::dpi::DpiRange;
@@ -81,6 +81,9 @@ pub struct State {
     pub config_set_aside: bool,
     /// Key: unit id, as in `config.devices`.
     pub live: BTreeMap<String, Live>,
+    /// The direct node that has a device, by unit id, for as long as it is there: it goes when
+    /// the mouse disconnects, so while it stays the mouse is connected through it.
+    direct: BTreeMap<String, DeviceHandle>,
     /// The application in front, `None` for no application or one the daemon was not told of.
     pub active_app: Option<String>,
     /// The last application that was in front, other than Hidra and none; for `LastApp`.
@@ -122,6 +125,7 @@ impl State {
             read_only,
             config_set_aside: false,
             live: BTreeMap::new(),
+            direct: BTreeMap::new(),
             active_app: None,
             last_app: None,
             low_battery: BTreeMap::new(),
@@ -388,6 +392,9 @@ impl State {
             );
             self.save_logged();
         }
+        if let Some(node) = live.handle.as_ref().filter(|h| h.1 == DIRECT_INDEX) {
+            self.direct.insert(id.to_string(), node.clone());
+        }
         let mut live = live;
         // What the last setup read stays until a read says otherwise.
         live.channels = live
@@ -449,20 +456,34 @@ impl State {
 
     /// The device is offline for the worker that knows it at `index`. State is by unit id and a
     /// worker's devices are by worker and index: a device that came back through another slot,
-    /// or another receiver, is not taken offline by the one it left.
+    /// or another receiver, is not taken offline by the one it left. A direct node that still
+    /// has the device gets it back: a setup of the one it left may have ended after its own.
     pub fn set_offline(&mut self, id: &str, owner: (u64, u8)) {
-        if self
-            .live
-            .get(id)
-            .is_some_and(|l| l.owned_by(owner.0, owner.1))
-        {
-            self.take_offline(id, owner.0);
+        let node = self.direct.get(id).filter(|n| n.2 != owner.0).cloned();
+        let Some(live) = self.live.get_mut(id) else {
+            return;
+        };
+        if !live.owned_by(owner.0, owner.1) {
+            return;
+        }
+        match node {
+            Some(node) if live.online => {
+                // What the other setup recorded is not this node's. Fails only for a worker
+                // that already ended.
+                let _ = node.0.send(WorkerMsg::Apply { index: node.1 });
+                live.handle = Some(node);
+                self.changed(id);
+            }
+            _ => self.take_offline(id, owner.0),
         }
     }
 
     /// The device is offline, whatever slot of `worker` it is at: that receiver is gone. Not if
     /// it works through another worker.
     pub fn take_offline(&mut self, id: &str, worker: u64) {
+        if self.direct.get(id).is_some_and(|node| node.2 == worker) {
+            self.direct.remove(id);
+        }
         if let Some(live) = self.live.get_mut(id)
             && live.online
             && live.handle.as_ref().is_none_or(|h| h.2 == worker)

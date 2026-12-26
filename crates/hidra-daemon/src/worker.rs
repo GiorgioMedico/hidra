@@ -54,6 +54,12 @@ fn trace_input() -> bool {
 const THUMB_KEY: u16 = 0;
 /// Device index of a directly connected (USB/Bluetooth) device.
 pub(crate) const DIRECT_INDEX: u8 = 0xFF;
+/// Index a Bluetooth direct device may put in its notices instead (Solaar `base.py`).
+const BT_NOTICE_INDEX: u8 = 0x00;
+/// Sub ids of an error reply, HID++ 2.0 and 1.0: they name a request, they are no notice.
+const ERROR_SUB_IDS: [u8; 2] = [0xFF, 0x8F];
+/// Low nibble of the address: the software id of a request, 0 in a notice.
+const SW_ID_MASK: u8 = 0x0F;
 
 /// Everything a worker thread reacts to.
 pub enum WorkerMsg {
@@ -181,6 +187,8 @@ struct Worker {
     running: Option<Running>,
     /// Controls already reported as diverted by another program.
     foreign: HashSet<u16>,
+    /// The setup of a direct device was given up for what no other attempt changes.
+    hopeless: bool,
     /// Set by `Shutdown`: nothing is set up (or diverted) again.
     stopping: bool,
     /// Answers the `Shutdown` that waits for the setup under way.
@@ -260,6 +268,7 @@ pub fn run(channel: Arc<Channel>, product: u16, state: Arc<Mutex<State>>) {
         baselines: HashMap::new(),
         running: None,
         foreign: HashSet::new(),
+        hopeless: false,
         stopping: false,
         stop_done: None,
         pair: receiver_side::Side::none(),
@@ -518,6 +527,11 @@ impl Worker {
             Err(e) => {
                 eprintln!("hidrad: device {index}: setup failed: {e}");
                 if self.schedule_retry(index, setup.left) {
+                    // A feature it lacks, or a HID++ 1.0 device.
+                    self.hopeless = matches!(
+                        e,
+                        hidpp::Error::Unsupported(_) | hidpp::Error::Register { .. }
+                    );
                     self.report_failure(index, outcome.id, &e);
                 }
             }
@@ -696,10 +710,39 @@ impl Worker {
         let _ = done.send(());
     }
 
+    /// The report as from 0xFF when it is from a direct device that says 0x00.
+    fn addressed(&self, mut report: Report) -> Report {
+        if !self.pair.is_bolt() && report.device == BT_NOTICE_INDEX {
+            report.device = DIRECT_INDEX;
+        }
+        report
+    }
+
+    /// A direct device whose setup was given up says something: it is there and answers, so it
+    /// is set up again. A setup under way, queued or waiting for a retry is the attempt, which
+    /// keeps them apart by more than `REAPPLY_DEBOUNCE`.
+    fn set_up_given_up(&mut self, report: &Report) {
+        let notice = report.device == DIRECT_INDEX
+            && report.address & SW_ID_MASK == 0
+            && !ERROR_SUB_IDS.contains(&report.sub_id);
+        if self.pair.is_bolt() || self.hopeless || !notice {
+            return;
+        }
+        let asked = self.known.contains_key(&DIRECT_INDEX)
+            || self.is_running(DIRECT_INDEX)
+            || self.retries.contains_key(&DIRECT_INDEX)
+            || self.queue.iter().any(|(i, ..)| *i == DIRECT_INDEX);
+        if !asked {
+            self.set_up(DIRECT_INDEX, MAX_RETRIES);
+        }
+    }
+
     fn handle(&mut self, report: &Report) {
+        let report = &self.addressed(*report);
         if self.pairing_notice(report) {
             return;
         }
+        self.set_up_given_up(report);
         let known = &self.known;
         let Some(event) = events::decode(report, |i| known.get(&i).map(|k| k.features)) else {
             return;
@@ -922,6 +965,7 @@ mod tests {
             baselines: HashMap::new(),
             running: None,
             foreign: HashSet::new(),
+            hopeless: false,
             stopping: false,
             stop_done: None,
             pair: receiver_side::Side::none(),

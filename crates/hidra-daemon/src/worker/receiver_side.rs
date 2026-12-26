@@ -1,6 +1,7 @@
 //! The part of a Bolt worker that deals with the receiver itself: its list of devices, the
 //! pairing session and what a device leaving a slot means for what the worker knows. The
 //! requests run on the receiver thread (`receiver_ops`); this side only decides and records.
+//! The worker of a direct node has that thread too, for its Easy-Switch alone.
 
 use super::{MAX_RETRIES, Worker, lock};
 use crate::pairing::{Command, Session};
@@ -73,6 +74,11 @@ impl Side {
         !self.refreshing
     }
 
+    /// Whether the node is a Bolt receiver; told at `receiver_start`.
+    pub(super) fn is_bolt(&self) -> bool {
+        self.bolt
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let retry = self.first_read.map(|(_, due)| due);
         [self.session.deadline(), retry].into_iter().flatten().min()
@@ -140,6 +146,8 @@ impl Worker {
     pub(super) fn receiver_start(&mut self, product: u16) {
         self.pair.bolt = product == BOLT_PRODUCT_ID;
         if !self.pair.bolt {
+            let (channel, tx) = (self.channel.clone(), self.tx.clone());
+            self.pair.ops = Some(Ops::spawn(channel, tx, Cooldown::default()));
             return;
         }
         let mut cooldown = Cooldown::default();

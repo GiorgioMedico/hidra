@@ -38,6 +38,10 @@ const SWITCH_HOST: [u8; 2] = [0x0A, 0x1B];
 /// Device index of the receiver itself.
 const RECEIVER: u8 = 0xFF;
 const DIVERT: u8 = 1;
+/// Device index of a mouse on a node of its own, as by Bluetooth.
+const DIRECT: u8 = 0xFF;
+/// FEATURE SET fn1 (feature index 1 in the recorded mouse): the id of one feature.
+const GET_FEATURE_ID: [u8; 2] = [0x01, 0x1B];
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -142,6 +146,12 @@ struct Mouse {
     /// When the mouse is sent away by a channel switch, it comes back through this slot of the
     /// same receiver.
     returns_at: Option<u8>,
+    /// Set: a node of its own, not behind the receiver, whose notices carry this index.
+    direct: Option<u8>,
+    /// Features the device does not have.
+    lacks: Vec<u16>,
+    /// Every request to the mouse ends in an error.
+    broken: bool,
 }
 
 #[derive(Clone)]
@@ -214,6 +224,17 @@ impl Mouse {
     /// answers at the slot it is connected through, as it would at slot 1.
     fn answer(&mut self, request: &[u8]) -> Vec<u8> {
         let at = request[1];
+        if self.direct.is_some() {
+            // Long reports to the one device: a Bluetooth node has nothing else.
+            assert_eq!((request[0], at), (0x11, DIRECT), "{request:02X?}");
+            let mut at_one = request.to_vec();
+            at_one[1] = 1;
+            let mut reply = self.answer_at_one(&at_one);
+            if let Some(index) = reply.get_mut(1) {
+                *index = DIRECT;
+            }
+            return reply;
+        }
         if at == RECEIVER || self.slot == 1 {
             return self.answer_at_one(request);
         }
@@ -297,6 +318,10 @@ impl Mouse {
         if request[1] == 1 && self.silent_hosts && request[2] == 0x0B {
             return Vec::new();
         }
+        if self.broken {
+            self.pings += usize::from(what == PING);
+            return long(&[0x11, 1, 0xFF, what[0], what[1], 0x04]);
+        }
         let control = u16::from_be_bytes([request[4], request[5]]);
         let control_write = what == SET_CONTROL;
         let failing = control_write && self.fail_control == Some(control);
@@ -348,13 +373,18 @@ impl Mouse {
             if let (Some(unit), [0x02, 0x0B]) = (self.unit, what) {
                 reply[5..9].copy_from_slice(&unit);
             }
+            let id = u16::from_be_bytes([reply[4], reply[5]]);
+            if what == GET_FEATURE_ID && self.lacks.contains(&id) {
+                reply[4..6].copy_from_slice(&[0xFF, 0xFF]);
+            }
             reply
         }
     }
 
     /// The diverted controls that are down: what the mouse reports.
     fn report_buttons(&self) {
-        let mut frame = vec![0x11, self.slot, 0x09, 0];
+        let index = self.direct.unwrap_or(self.slot);
+        let mut frame = vec![0x11, index, 0x09, 0];
         let held = self.pressed.intersection(&self.diverted).take(4);
         frame.extend(held.flat_map(|cid| cid.to_be_bytes()));
         self.send(long(&frame));
@@ -541,16 +571,15 @@ fn new_sim(wire: Sender<Vec<u8>>) -> Sim {
         away_asked: 0,
         slot: 1,
         returns_at: None,
+        direct: None,
+        lacks: Vec::new(),
+        broken: false,
     })))
 }
 
-fn rig(
-    path: PathBuf,
-    at: usize,
-    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
-    tweak: impl FnOnce(&mut Mouse),
-    known: bool,
-) -> Rig {
+/// The example config with `APPS`, `keys` as the virtual input device and `changes` counting
+/// the `DeviceChanged` signals.
+fn new_state(path: PathBuf, known: bool, keys: &Keys, changes: &Arc<AtomicUsize>) -> Arc<Mutex<State>> {
     let text = [
         include_str!("../../../../tests/fixtures/example-config.toml"),
         APPS,
@@ -560,32 +589,49 @@ fn rig(
     if !known {
         config.devices.remove(ID);
     }
-    let keys = Keys::default();
-    let changes = Arc::new(AtomicUsize::new(0));
     let count = changes.clone();
     let on_change = move |_: &str| {
         count.fetch_add(1, SeqCst);
     };
     let mut state = State::new(config, path, false, Box::new(on_change));
     state.set_output(Executor::new(Box::new(keys.clone())));
-    let state = Arc::new(Mutex::new(state));
+    Arc::new(Mutex::new(state))
+}
+
+/// A simulated node, changed by `tweak`, with its worker on `state`.
+fn node(state: &Arc<Mutex<State>>, product: u16, tweak: impl FnOnce(&Sim)) -> (Sim, JoinHandle<()>) {
     let (wire, to_host) = mpsc::channel();
     let sim = new_sim(wire);
-    let (s, st) = (sim.clone(), state.clone());
-    {
+    tweak(&sim);
+    let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
+    let st = state.clone();
+    (sim, thread::spawn(move || run(channel, product, st)))
+}
+
+fn rig(
+    path: PathBuf,
+    at: usize,
+    hook: impl FnOnce(&Sim, &Arc<Mutex<State>>) + Send + 'static,
+    tweak: impl FnOnce(&mut Mouse),
+    known: bool,
+) -> Rig {
+    let keys = Keys::default();
+    let changes = Arc::new(AtomicUsize::new(0));
+    let state = new_state(path, known, &keys, &changes);
+    let st = state.clone();
+    let (sim, worker) = node(&state, BOLT_PRODUCT_ID, |sim| {
+        let s = sim.clone();
         let mut mouse = sim.mouse();
         mouse.hook = Some((at, Box::new(move || hook(&s, &st))));
         tweak(&mut mouse);
-    }
-    let channel = Arc::new(Channel::new(ToHost(to_host), sim.clone()));
-    let st = state.clone();
+    });
     Rig {
         sim,
         keys,
         changes,
         api: Arc::new(HidraApi::new(state.clone())),
         state,
-        worker: thread::spawn(move || run(channel, BOLT_PRODUCT_ID, st)),
+        worker,
         tmp: None,
     }
 }

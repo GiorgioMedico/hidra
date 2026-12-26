@@ -569,19 +569,19 @@ fn example_divert() -> String {
     )
 }
 
-/// A device that is not behind a Bolt receiver has no Easy-Switch channels read, until
-/// Bluetooth is supported: the script has none, and any read would be an unexpected write.
+/// A device that is not behind a Bolt receiver has its Easy-Switch channels read too.
 #[test]
-fn a_direct_device_reads_no_channels() {
+fn a_direct_device_reads_its_channels() {
     const OTHER_PRODUCT: u16 = 0xB034;
     let path = temp_path("direct");
-    let setup = bring_up(&apply_1600()).replace(&channel_reads(), "");
+    let setup = bring_up(&apply_1600());
     let direct = |text: &str| text.replace("11 01 ", "11 FF ").replace("10 01 ", "10 FF ");
     let script = direct(&setup) + SENTINEL;
     let h = start_product(&script, known_config(), path, false, None, OTHER_PRODUCT);
-    h.expect_changes(1);
+    // The setup, then the channels.
+    h.expect_changes(2);
     assert!(h.state().live[ID].online);
-    assert!(h.state().live[ID].channels.is_none());
+    assert!(h.state().live[ID].channels.is_some());
     h.finish();
 }
 

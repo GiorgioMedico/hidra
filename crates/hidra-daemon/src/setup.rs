@@ -9,7 +9,7 @@ use crate::input::Bindings;
 use crate::profiles::{self, Baseline, Written};
 use crate::state::{Live, State};
 use crate::validate::Caps;
-use crate::worker::{DIRECT_INDEX, Known, WorkerMsg, check_low_battery, lock};
+use crate::worker::{Known, WorkerMsg, check_low_battery, lock};
 use hidpp::Channel;
 use hidpp::device::Device;
 use hidpp::features::battery::{self, Battery};
@@ -213,9 +213,7 @@ impl Setup {
         }
         // After the device is recorded: a silent answer must not delay that. A failure is no
         // error of the setup, starts no retry and keeps the channels that were known.
-        if self.index != DIRECT_INDEX
-            && let Some(channels) = read_channels(&dev)
-        {
+        if let Some(channels) = read_channels(&dev) {
             lock(&self.state).set_channels(&id, channels);
         }
         // Saved, or another application in front, while this setup ran for a device that still
