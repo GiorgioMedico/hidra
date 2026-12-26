@@ -7,6 +7,9 @@
 // The simulated receiver and mouse, shared with `pairing.rs`.
 include!("sim/common.rs");
 
+use hidra_config::{DeviceView, KeyRef, LocalDevice, export_text, from_logid};
+use std::str::FromStr;
+
 /// The first setup, then a change of bindings with a key held: a stop at any request of the
 /// two is acknowledged and leaves nothing diverted and no key down.
 #[test]
@@ -1074,5 +1077,75 @@ fn a_reset_of_the_dpi_puts_the_baseline_back() {
         .reset_app_settings(ID, TERM, &["dpi".to_string()])
         .unwrap();
     rig.wait("the DPI is back", |r| r.sim.mouse().dpi() == Some(1500));
+    rig.unplug();
+}
+
+/// An invented `logid.cfg` with a little of everything Hidra takes.
+const LOGID_CFG: &str = r#"
+devices: ({
+    name: "MX Master 3S";
+    dpi: 1600;
+    smartshift: { on: true; threshold: 20; };
+    hiresscroll: { hires: false; invert: true; };
+    thumbwheel: {
+        divert: true;
+        left: { mode: "OnInterval"; interval: 4;
+                action: { type: "Keypress"; keys: ["KEY_VOLUMEDOWN"]; }; };
+        right: { mode: "OnInterval"; interval: 4;
+                 action: { type: "ChangeHost"; host: 2; }; };
+    };
+    buttons: (
+        { cid: 0x52; action: { type: "CycleDPI"; dpis: [800, 1600]; }; },
+        { cid: 0x53; action: { type: "Keypress"; keys: ["KEY_LEFTCTRL", "KEY_C"]; }; },
+        { cid: 0xc4; action: { type: "ToggleSmartShift"; }; },
+        { cid: 0xc3; action: { type: "Gestures"; gestures: (
+            { direction: "Up"; mode: "OnRelease"; threshold: 60;
+              action: { type: "Keypress"; keys: ["KEY_LEFTMETA"]; }; }
+        ); }; }
+    );
+});
+"#;
+
+/// What the converter makes of a logiops file is what `ImportSettings` takes, whole, and undo
+/// puts back what was there.
+#[test]
+fn a_converted_logiops_file_is_taken_whole_and_undone() {
+    let rig = ready("logid_import");
+    let view = |rig: &Rig| -> DeviceView {
+        serde_json::from_str(&rig.api.get_device(ID).unwrap()).unwrap()
+    };
+    let config = |rig: &Rig| rig.state.lock().unwrap().config.clone();
+    let mine = view(&rig);
+    let local = LocalDevice {
+        id: ID,
+        name: &mine.name,
+        dpi: mine.caps.as_ref().and_then(|c| c.dpi.as_ref()),
+        smartshift: mine.settings.smartshift.as_ref(),
+    };
+    let key = |key: KeyRef| match key {
+        KeyRef::Name(name) => evdev::KeyCode::from_str(name)
+            .ok()
+            .map(|_| name.to_string()),
+        KeyRef::Code(_) => None,
+    };
+    let converted = from_logid(LOGID_CFG, &[local], key).unwrap();
+    assert_eq!(converted.left_out, []);
+    // The example's profile with values no mouse takes would be cleaned by the undo.
+    let mut state = rig.state.lock().unwrap();
+    state.config.devices.get_mut(ID).unwrap().apps.remove(BAD);
+    drop(state);
+    let before = config(&rig);
+    let text = export_text(&converted.config).unwrap();
+    rig.api.import_settings(&text, true).unwrap();
+    let saved = config(&rig).devices[ID].clone();
+    let wanted = &converted.config.devices[ID];
+    assert_eq!(saved.default, wanted.default);
+    assert_eq!(saved.gesture_threshold, Some(60));
+    assert_eq!(view(&rig).errors, Vec::<String>::new());
+    rig.wait("the import on the mouse", |r| r.as_configured());
+    rig.api.undo_import().unwrap();
+    assert_eq!(config(&rig), before);
+    rig.wait("the undo on the mouse", |r| r.as_configured());
+    assert_eq!(view(&rig).errors, Vec::<String>::new());
     rig.unplug();
 }

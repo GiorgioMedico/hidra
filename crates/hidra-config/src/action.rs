@@ -71,7 +71,7 @@ pub struct Gestures {
     pub right: Option<Box<Action>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     None,
     Up,

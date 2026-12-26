@@ -7,6 +7,7 @@ mod action;
 mod bus;
 mod descriptor;
 pub mod lang;
+mod logid;
 mod model;
 mod receiver;
 mod store;
@@ -21,6 +22,7 @@ pub use descriptor::{
     ControlDesc, ControlRef, Defaults, Descriptor, descriptor_dirs, find_descriptor,
     parse_descriptor,
 };
+pub use logid::{FromLogid, KeyRef, LeftOut, LocalDevice, LogidError, Place, from_logid};
 pub use model::{
     APP_TEXT_MAX, APPS_MAX, AppProfile, BATTERY_LOW_PERCENT, BATTERY_REARM_PERCENT, BatteryView,
     CONFIG_VERSION, CapsView, Config, ControlView, DeviceConfig, DeviceView, DpiRangeView, DpiView,
