@@ -279,13 +279,18 @@ impl<'a> Convert<'a> {
         if find(group, "torque").is_some() {
             self.leave(place, "torque");
         }
-        if self.take(group, "on", place, Value::as_bool) == Some(false) {
+        let on = self.take(group, "on", place, Value::as_bool);
+        if on == Some(false) {
             self.leave(place, "on = false");
             return None;
         }
         let written = self.take(group, "threshold", place, |v| {
             v.as_int().filter(|n| *n >= 0)
         });
+        // Nothing of Hidra's written: what the mouse has stays.
+        if on.is_none() && written.is_none() {
+            return None;
+        }
         let threshold = written
             .or_else(|| local.map(|l| i64::from(l.threshold)))
             .unwrap_or(SMARTSHIFT_THRESHOLD_DEFAULT);

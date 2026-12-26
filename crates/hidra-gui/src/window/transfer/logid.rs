@@ -1,6 +1,7 @@
 //! A `logid.cfg` as an import: converted for the devices here, and what is left out said in
 //! the words of the pages. Its words are someone else's text.
 
+use super::Texts;
 use super::shown::{Summary, shown, summarize};
 use crate::buttons::descriptor_for;
 use crate::gestures::TILES;
@@ -8,8 +9,8 @@ use crate::keys::file_key;
 use crate::rows::format_cid;
 use hidra_config::lang::{Text, tr, tr_device, trf, txt};
 use hidra_config::{
-    ControlRef, Descriptor, DeviceConfig, DeviceView, Direction, LeftOut, LocalDevice, LogidError,
-    Place, export_text, from_logid,
+    Config, ControlRef, Descriptor, DeviceConfig, DeviceView, Direction, FromLogid, LeftOut,
+    LocalDevice, LogidError, Place, export_text, from_logid,
 };
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -21,21 +22,23 @@ pub const NOT_LOGID: Text = txt("This is not a logiops settings file.");
 const NOTHING_HERE: Text = txt("There are no settings for your devices in this file.");
 const FILE: Text = txt("File");
 
-/// The settings file text to import and what the question says of it, or what to tell the
+/// The settings file texts to import and what the question says of them, or what to tell the
 /// user.
-pub fn converted(text: &str, devices: &[DeviceView]) -> Result<(String, Summary), Text> {
+pub fn converted(text: &str, devices: &[DeviceView]) -> Result<(Texts, Summary), Text> {
     let local: Vec<_> = devices.iter().map(local_device).collect();
-    let got = from_logid(text, &local, file_key).map_err(|e| {
-        eprintln!("hidra: cannot import the logiops settings: {e:?}");
-        match e {
-            LogidError::Syntax { .. } => NOT_LOGID,
-            LogidError::NoDeviceHere => NOTHING_HERE,
-        }
-    })?;
-    let settings = export_text(&got.config).map_err(|e| {
-        eprintln!("hidra: cannot write the converted settings: {e}");
-        NOT_LOGID
-    })?;
+    let got = convert(text, &local)?;
+    // A half written wheel is completed from the mouse's own for a merge only.
+    let bare = local.iter().map(|d| LocalDevice {
+        wheel: None,
+        thumbwheel: None,
+        ..*d
+    });
+    let texts = Texts {
+        merge: settings_file(&got.config)?,
+        replace: Some(settings_file(
+            &convert(text, &bare.collect::<Vec<_>>())?.config,
+        )?),
+    };
     let known = local.iter().map(|d| (d.id.to_string(), d.name.to_string()));
     let mut summary = summarize(&got.config, &known.collect());
     let descriptors: Vec<_> = devices
@@ -44,7 +47,24 @@ pub fn converted(text: &str, devices: &[DeviceView]) -> Result<(String, Summary)
         .filter_map(|d| descriptor_for(&d.name))
         .collect();
     summary.left_out = lines(&got.left_out, &descriptors, &got.config.devices);
-    Ok((settings, summary))
+    Ok((texts, summary))
+}
+
+fn convert(text: &str, local: &[LocalDevice]) -> Result<FromLogid, Text> {
+    from_logid(text, local, file_key).map_err(|e| {
+        eprintln!("hidra: cannot import the logiops settings: {e:?}");
+        match e {
+            LogidError::Syntax { .. } => NOT_LOGID,
+            LogidError::NoDeviceHere => NOTHING_HERE,
+        }
+    })
+}
+
+fn settings_file(config: &Config) -> Result<String, Text> {
+    export_text(config).map_err(|e| {
+        eprintln!("hidra: cannot write the converted settings: {e}");
+        NOT_LOGID
+    })
 }
 
 fn local_device(view: &DeviceView) -> LocalDevice<'_> {
@@ -159,7 +179,7 @@ mod tests {
         let cfg = "devices: ({ name: \"MX Master 3S\"; dpi: 1225; smartshift: { on: false; }; \
                    buttons: ({ cid: 0x53; action: { type: \"Keypress\"; keys: [\"KEY_A\"]; }; }); });";
         let (text, summary) = converted(cfg, &[device()]).unwrap();
-        let config = parse_import(&text).unwrap();
+        let config = parse_import(&text.merge).unwrap();
         let settings = &config.devices["TEST0001"].default;
         assert_eq!(settings.dpi, Some(1250));
         assert_eq!(settings.smartshift, None);
@@ -225,7 +245,7 @@ mod tests {
         let cfg = "devices: ({ name: \"MX Master 3S\"; hiresscroll: true; \
                    thumbwheel: { invert: false; }; });";
         let (text, _) = converted(cfg, &[mine.clone()]).unwrap();
-        let got = parse_import(&text).unwrap().devices["TEST0001"]
+        let got = parse_import(&text.merge).unwrap().devices["TEST0001"]
             .default
             .clone();
         assert_eq!(
@@ -238,6 +258,11 @@ mod tests {
         let thumb = got.thumbwheel.unwrap();
         assert_eq!((thumb.inverted, thumb.interval), (false, 7));
         assert_eq!(thumb.left, Some(Action::Pan));
+        // Replacing takes the file alone.
+        let replaced = parse_import(&text.replace.unwrap()).unwrap();
+        let got = &replaced.devices["TEST0001"].default;
+        assert!(!got.wheel.as_ref().unwrap().inverted);
+        assert_eq!(got.thumbwheel.as_ref().unwrap().left, None);
     }
 
     #[test]

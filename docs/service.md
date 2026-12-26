@@ -139,7 +139,7 @@ The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists
 | `logid.cfg` | in Hidra |
 |---|---|
 | `dpi` | the DPI, the nearest the mouse has; of a list only the first, and the list is said |
-| `smartshift` | on, with its threshold. `on: false` (free spin in logiops) is left out |
+| `smartshift` | on, with its threshold; nothing if neither is written. `on: false` (free spin in logiops) is left out |
 | `hiresscroll` | `true` or `false`: the wheel's high resolution; a group: that and its direction |
 | `thumbwheel` | its direction; with `divert: true`, the sides that act `OnInterval` or `OnFewPixels` |
 | `Keypress`, `ChangeHost` with a number | the same actions |
@@ -148,7 +148,7 @@ The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists
 | `Gestures` with `OnRelease` or `OnThreshold` | the gesture button's directions (`OnThreshold` does nothing on `None`) |
 | gesture `threshold` | the gesture distance, when the moves brought over have the same one (one with none written counts as 50); none written at all: not changed |
 
-What a `hiresscroll` or `thumbwheel` group does not write, or what of it is left out, stays as the mouse has it. A group that sets nothing Hidra can use changes nothing.
+What a `hiresscroll` or `thumbwheel` group does not write, or what of it is left out, stays as the mouse has it when merging; replacing takes the file alone. A group that sets nothing Hidra can use changes nothing.
 
 ## Buttons and gestures
 

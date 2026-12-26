@@ -43,6 +43,14 @@ pub struct Import {
     pub replace: bool,
 }
 
+/// What a file would send to the service.
+#[derive(Debug, PartialEq)]
+struct Texts {
+    merge: String,
+    /// `None`: the same.
+    replace: Option<String>,
+}
+
 /// Everything `stream` holds, or `None` if that is more than `max` bytes: the size a file
 /// reports may be wrong, or absent.
 async fn read_bounded(
@@ -188,7 +196,7 @@ impl Shared {
             Ok(text) => hidra_settings(text, &self.known_devices()),
             Err(why) => Err(why),
         };
-        let (text, summary) = match loaded {
+        let (texts, summary) = match loaded {
             Ok(loaded) => loaded,
             Err(why) => return self.toast(why.tr()),
         };
@@ -203,6 +211,8 @@ impl Shared {
         if let Some(ui) = self.current() {
             ui.settle_pending();
         }
+        let other = texts.replace.filter(|_| replace);
+        let text = other.unwrap_or(texts.merge);
         self.push(Job::Import(Import { text, replace }));
     }
 
@@ -310,12 +320,16 @@ async fn read_text(file: &gio::File, refused: Text) -> Result<String, Text> {
 fn hidra_settings(
     text: String,
     known: &BTreeMap<String, String>,
-) -> Result<(String, Summary), Text> {
+) -> Result<(Texts, Summary), Text> {
     let config = parse_import(&text).map_err(|e| {
         eprintln!("hidra: not a settings file: {e:?}");
         import_refusal(&e)
     })?;
-    Ok((text, summarize(&config, known)))
+    let texts = Texts {
+        merge: text,
+        replace: None,
+    };
+    Ok((texts, summarize(&config, known)))
 }
 
 #[cfg(test)]

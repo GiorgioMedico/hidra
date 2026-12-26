@@ -303,21 +303,32 @@ fn smartshift_on_takes_a_threshold_hidra_accepts() {
         ("{ threshold: 100000; }", 254),
         // Without one, the one the mouse has.
         ("{ on: true; }", 17),
-        ("{}", 17),
     ] {
         assert_eq!(threshold(text), (want, vec![]), "{text}");
     }
-    let torque = left(&[(Place::SmartShift, "torque")]);
-    assert_eq!(threshold("{ torque: 50; }"), (17, torque));
-    let wrong = left(&[(Place::SmartShift, "on"), (Place::SmartShift, "threshold")]);
-    assert_eq!(threshold("{ on: 0; threshold: -1; }"), (17, wrong));
     let unknown = LocalDevice {
         smartshift: None,
         ..mouse("ID1", MOUSE)
     };
-    let got = from_logid(&entry("smartshift: {};"), &[unknown], key).unwrap();
+    let got = from_logid(&entry("smartshift: { on: true; };"), &[unknown], key).unwrap();
     let default = got.config.devices["ID1"].default.smartshift.clone();
     assert_eq!(default.unwrap().threshold, 10);
+}
+
+#[test]
+fn smartshift_that_says_nothing_of_hidra_sets_nothing() {
+    let smartshift = Place::SmartShift;
+    for (text, out) in [
+        ("{}", vec![]),
+        ("{ torque: 50; }", left(&[(smartshift, "torque")])),
+        (
+            "{ on: 0; threshold: -1; }",
+            left(&[(smartshift, "on"), (smartshift, "threshold")]),
+        ),
+    ] {
+        let (settings, left_out) = one(&format!("smartshift: {text};"));
+        assert_eq!((settings.smartshift, left_out), (None, out), "{text}");
+    }
 }
 
 #[test]
