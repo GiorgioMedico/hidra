@@ -3,8 +3,8 @@
 //! the caller's.
 //!
 //! Registers, frames and notification layouts follow Solaar `receiver.py`,
-//! `notifications.py` and `solaar/ui/pair_window.py` (GPL-2.0-or-later). The reads
-//! were checked on a real receiver; the writes and the notifications were not.
+//! `notifications.py` and `solaar/ui/pair_window.py` (GPL-2.0-or-later). Checked
+//! on a real receiver by removing and pairing a mouse; not with a keyboard's passkey.
 
 use crate::features::fw::hex;
 use crate::receiver::{

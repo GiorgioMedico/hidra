@@ -317,7 +317,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - A profile switch waits for every button of the mouse to be up, however long that takes, and a DPI that only a profile manages is not put back after a restart of `hidrad` (see "Profiles per application").
 - A `sequence` holds up the DPI, SmartShift, host, command and sequence actions that come after it until it ends.
 - The receiver is asked only once to report reconnects. If it does not answer then, reconnects can go unnoticed until it is plugged in again or `hidrad` restarts.
-- Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers and has not been tried against a real receiver.
+- Pairing is for Logi Bolt receivers; there is one session at a time in the whole service. It was written from the documented registers. Removing and pairing an MX Master 3S has been tried on one real receiver; a keyboard, with its passkey, has not.
 - A receiver that does not answer holds up the requests that wait behind it: a DPI, SmartShift or host action, and a device's setup, for 2 s each. Key and scroll actions do not wait.
 - Stopping the service in the middle of a pairing, or right after a cancel, closes it on the receiver too, but the undo of the diversions comes first and does not wait for it. A request to the receiver that is under way (a receiver that does not answer) holds the channel for 2 s at most, so the undo starts within 2 s of the stop whatever the receiver does; the cancel is written without waiting for an answer, and the stop waits for it only until 2.5 s are over. A receiver that was not closed closes by its own timeout.
 - A receiver that does not answer the first read at start is asked again 3 times, 2 s apart (a read that is under way does not count as one).
@@ -325,7 +325,7 @@ Measured on an MX Master 3S: the thumb wheel reports a negative rotation when tu
 - If the receiver lists another unit id for a device than the device gives, the device is set up once more, then left working and online; one line is logged.
 - A config file that is a link into a read-only place (made by home-manager, for example) cannot be saved: Hidra keeps the link and does not replace it.
 - A receiver plugged in, or a mouse that connects by Bluetooth, is found within 1 s, by polling.
-- Bluetooth has passed the automatic tests but has not been tried on a real mouse yet. Only the MX Master 3S is covered by the udev rule.
+- Bluetooth has been tried on one real MX Master 3S only (kernel 7.0, BlueZ 5.85). Only the MX Master 3S is covered by the udev rule.
 - By Bluetooth the kernel's Logitech driver turns the wheel's high resolution on at each connection and divides what the wheel sends, so `hidrad` always writes it on there. The driver also writes the normal scroll direction: if it does so after `hidrad`, an inverted direction is lost until the next setup.
 - By Bluetooth `hidrad` takes a mouse as connected as long as its node is there: it counts on the system removing the node when the mouse disconnects. BlueZ 5.73 to 5.76 keep the node while the mouse sleeps, so a held key can stay down until it wakes.
 - The packages are not signed. `SHA256SUMS` only shows that a download is complete.

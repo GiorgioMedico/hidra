@@ -4,7 +4,7 @@ First public version of Hidra, an app to set up Logitech mice on Linux by clicki
 
 **This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S on a Logi Bolt receiver.
 
-**Bluetooth:** an MX Master 3S connected by Bluetooth in the system settings works too, with the same settings. It has passed the automatic tests but has not been tried on a real mouse yet.
+**Bluetooth:** an MX Master 3S connected by Bluetooth in the system settings works too, with the same settings. It is newer and less tried than the receiver.
 
 **Profiles per application are experimental:** they work on GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
 
