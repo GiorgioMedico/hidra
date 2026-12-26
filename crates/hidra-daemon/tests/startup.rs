@@ -87,6 +87,7 @@ fn node(n: u32, product: u16) -> HidNode {
         vendor: 0x046D,
         product,
         name: String::new(),
+        system_wheel: false,
     }
 }
 
