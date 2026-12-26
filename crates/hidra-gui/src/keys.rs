@@ -35,11 +35,25 @@ pub fn evdev_name(keycode: u32) -> Option<String> {
     name.starts_with("KEY_").then_some(name)
 }
 
+/// Names libevdev has for keys that the `evdev` crate knows by another one.
+const KEY_ALIASES: [(&str, &str); 6] = [
+    ("KEY_SCREENLOCK", "KEY_COFFEE"),
+    ("KEY_HANGUEL", "KEY_HANGEUL"),
+    ("KEY_BRIGHTNESS_ZERO", "KEY_BRIGHTNESS_AUTO"),
+    ("KEY_BRIGHTNESS_TOGGLE", "KEY_DISPLAYTOGGLE"),
+    ("BTN_MOUSE", "BTN_LEFT"),
+    ("BTN_A", "BTN_SOUTH"),
+];
+
 /// The evdev name of a key or button another program's file names or numbers; `None` if
 /// there is none.
 pub fn file_key(key: KeyRef) -> Option<String> {
     let code = match key {
-        KeyRef::Name(name) => evdev::KeyCode::from_str(name).ok()?.code(),
+        KeyRef::Name(name) => {
+            let alias = KEY_ALIASES.iter().find(|(other, _)| *other == name);
+            let name = alias.map_or(name, |(_, known)| known);
+            evdev::KeyCode::from_str(name).ok()?.code()
+        }
         KeyRef::Code(code) => u16::try_from(code).ok()?,
     };
     if code == 0 {
@@ -226,6 +240,23 @@ mod tests {
         }
         assert_eq!(code(65_536 + 30), None);
         assert_eq!(code(u32::from(u16::MAX)), None);
+    }
+
+    /// The codes are those of `linux/input-event-codes.h`.
+    #[test]
+    fn a_key_libevdev_calls_otherwise_is_found() {
+        for (name, code) in [
+            ("KEY_SCREENLOCK", 152),
+            ("KEY_HANGUEL", 122),
+            ("KEY_BRIGHTNESS_ZERO", 244),
+            ("KEY_BRIGHTNESS_TOGGLE", 0x1af),
+            ("BTN_MOUSE", 0x110),
+            ("BTN_A", 0x130),
+        ] {
+            let got = file_key(KeyRef::Name(name));
+            assert!(got.is_some(), "{name}");
+            assert_eq!(got, file_key(KeyRef::Code(code)), "{name}");
+        }
     }
 
     #[test]

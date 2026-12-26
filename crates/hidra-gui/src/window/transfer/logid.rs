@@ -8,9 +8,10 @@ use crate::keys::file_key;
 use crate::rows::format_cid;
 use hidra_config::lang::{Text, tr, tr_device, trf, txt};
 use hidra_config::{
-    ControlRef, Descriptor, DeviceView, Direction, LeftOut, LocalDevice, LogidError, Place,
-    export_text, from_logid,
+    ControlRef, Descriptor, DeviceConfig, DeviceView, Direction, LeftOut, LocalDevice, LogidError,
+    Place, export_text, from_logid,
 };
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// This many lines of what is left out are shown, then how many there are more.
@@ -42,7 +43,7 @@ pub fn converted(text: &str, devices: &[DeviceView]) -> Result<(String, Summary)
         .filter(|d| got.config.devices.contains_key(&d.id))
         .filter_map(|d| descriptor_for(&d.name))
         .collect();
-    summary.left_out = lines(&got.left_out, &descriptors);
+    summary.left_out = lines(&got.left_out, &descriptors, &got.config.devices);
     Ok((settings, summary))
 }
 
@@ -52,18 +53,36 @@ fn local_device(view: &DeviceView) -> LocalDevice<'_> {
         name: &view.name,
         dpi: view.caps.as_ref().and_then(|c| c.dpi.as_ref()),
         smartshift: view.settings.smartshift.as_ref(),
+        wheel: view.settings.wheel.as_ref(),
+        thumbwheel: view.settings.thumbwheel.as_ref(),
     }
 }
 
-/// One line for each thing left out: where, in the user's words, and the word of the file.
-fn lines(left_out: &[LeftOut], descriptors: &[Rc<Descriptor>]) -> Vec<String> {
+/// One line for each thing left out: where, in the user's words, and the word of the file. If
+/// the file sets more than one device of `set`, the line says which.
+fn lines(
+    left_out: &[LeftOut],
+    descriptors: &[Rc<Descriptor>],
+    set: &BTreeMap<String, DeviceConfig>,
+) -> Vec<String> {
     let line = |item: &LeftOut| {
         let place = place_name(item.place, descriptors);
         let word = shown(&item.what);
-        trf(
+        let said = trf(
             "{control}: {action}",
             &[("control", &place), ("action", &word)],
-        )
+        );
+        let device = item.device.as_deref().filter(|_| set.len() > 1);
+        match device.and_then(|id| set.get(id)) {
+            Some(device) => {
+                let name = shown(&device.name);
+                trf(
+                    "{control}: {action}",
+                    &[("control", &name), ("action", &said)],
+                )
+            }
+            None => said,
+        }
     };
     let mut lines: Vec<_> = left_out.iter().take(LINES_MAX).map(line).collect();
     if left_out.len() > LINES_MAX {
@@ -114,7 +133,7 @@ fn button_name(cid: u16, descriptors: &[Rc<Descriptor>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hidra_config::{parse_descriptor, parse_import};
+    use hidra_config::{Action, ThumbWheelCfg, WheelCfg, parse_descriptor, parse_import};
     use std::path::Path;
 
     fn device() -> DeviceView {
@@ -128,6 +147,7 @@ mod tests {
 
     fn left(list: &[(Place, &str)]) -> Vec<LeftOut> {
         let item = |(place, what): &(Place, &str)| LeftOut {
+            device: None,
             place: *place,
             what: (*what).to_string(),
         };
@@ -147,6 +167,77 @@ mod tests {
         assert_eq!(summary.devices, "MX Master 3S");
         assert!(summary.commands.is_empty() && !summary.key_sequences);
         assert_eq!(summary.left_out, ["SmartShift: on = false"]);
+    }
+
+    /// Another mouse, beside the fixture's.
+    fn other(id: &str, name: &str) -> DeviceView {
+        DeviceView {
+            id: id.to_string(),
+            name: name.to_string(),
+            ..device()
+        }
+    }
+
+    #[test]
+    fn with_more_than_one_device_each_line_says_which() {
+        let entry = |name| format!("{{ name: \"{name}\"; smartshift: {{ on: false; }}; }}");
+        let both = [device(), other("B", "MX Anywhere 3S")];
+        let cfg = format!(
+            "ignore: 1; devices: ({}, {});",
+            entry("MX Master 3S"),
+            entry("MX Anywhere 3S")
+        );
+        let (_, summary) = converted(&cfg, &both).unwrap();
+        assert_eq!(
+            summary.left_out,
+            [
+                "File: ignore",
+                "MX Master 3S: SmartShift: on = false",
+                "MX Anywhere 3S: SmartShift: on = false",
+            ]
+        );
+        // The same mouse twice: a line for each.
+        let twins = [device(), other("B", "MX Master 3S")];
+        let cfg = format!("devices: ({});", entry("MX Master 3S"));
+        let (_, summary) = converted(&cfg, &twins).unwrap();
+        assert_eq!(
+            summary.left_out,
+            ["MX Master 3S: SmartShift: on = false"; 2]
+        );
+        // One set by the file, whatever else is connected: as for one.
+        let (_, summary) = converted(&cfg, &both).unwrap();
+        assert_eq!(summary.left_out, ["SmartShift: on = false"]);
+    }
+
+    #[test]
+    fn what_the_file_does_not_write_stays_as_on_the_mouse() {
+        let mut mine = device();
+        mine.settings.wheel = Some(WheelCfg {
+            high_res: false,
+            inverted: true,
+        });
+        mine.settings.thumbwheel = Some(ThumbWheelCfg {
+            inverted: true,
+            interval: 7,
+            left: Some(Action::Pan),
+            right: None,
+        });
+        let cfg = "devices: ({ name: \"MX Master 3S\"; hiresscroll: true; \
+                   thumbwheel: { invert: false; }; });";
+        let (text, _) = converted(cfg, &[mine.clone()]).unwrap();
+        let got = parse_import(&text).unwrap().devices["TEST0001"]
+            .default
+            .clone();
+        assert_eq!(
+            got.wheel,
+            Some(WheelCfg {
+                high_res: true,
+                inverted: true
+            })
+        );
+        let thumb = got.thumbwheel.unwrap();
+        assert_eq!((thumb.inverted, thumb.interval), (false, 7));
+        assert_eq!(thumb.left, Some(Action::Pan));
     }
 
     #[test]
@@ -180,7 +271,7 @@ mod tests {
             (button(0xFD, None), "None"),
         ]);
         assert_eq!(
-            lines(&items, &mx()),
+            lines(&items, &mx(), &BTreeMap::new()),
             [
                 "File: ignore",
                 "Device: games",
@@ -197,14 +288,17 @@ mod tests {
             ]
         );
         // A device with no description of its own.
-        assert_eq!(lines(&items[8..9], &[]), ["Button 0x0053: ChangeDPI"]);
+        assert_eq!(
+            lines(&items[8..9], &[], &BTreeMap::new()),
+            ["Button 0x0053: ChangeDPI"]
+        );
     }
 
     #[test]
     fn the_words_of_the_file_are_plain_and_the_list_is_short() {
         let long = "x".repeat(200);
         let items = left(&[(Place::Device, "a\u{202e}b\nc"), (Place::Device, &long)]);
-        let got = lines(&items, &[]);
+        let got = lines(&items, &[], &BTreeMap::new());
         assert_eq!(got[0], "Device: a b c");
         assert!(
             got[1].chars().count() < 80 && got[1].ends_with('…'),
@@ -212,7 +306,7 @@ mod tests {
             got[1]
         );
         let many = vec![items[0].clone(); LINES_MAX + 3];
-        let got = lines(&many, &[]);
+        let got = lines(&many, &[], &BTreeMap::new());
         assert_eq!(got.len(), LINES_MAX + 1);
         assert_eq!(got.last().unwrap(), "… +3");
     }

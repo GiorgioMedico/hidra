@@ -6,13 +6,14 @@ use std::collections::HashSet;
 
 use syntax::{Group, SyntaxError, Value};
 
-use crate::action::{Action, Direction, ThumbWheelCfg};
+use crate::action::{Direction, ThumbWheelCfg};
 use crate::model::{Config, DeviceConfig, DpiView, Settings, SmartShiftCfg, WheelCfg};
 
 mod buttons;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod wheels;
 
 /// What logiops' flat entry and a profile may set, and the name of either.
 const PROFILE_NAMES: [&str; 6] = [
@@ -25,8 +26,6 @@ const PROFILE_NAMES: [&str; 6] = [
 ];
 /// For a `smartshift` with no threshold on a device that has none.
 const SMARTSHIFT_THRESHOLD_DEFAULT: i64 = 10;
-/// The interval of a thumb wheel that does nothing by itself, as a settings file without one.
-const THUMB_INTERVAL_DEFAULT: u16 = 2;
 
 /// A device here, with what of it shapes what is brought over.
 pub struct LocalDevice<'a> {
@@ -34,6 +33,8 @@ pub struct LocalDevice<'a> {
     pub name: &'a str,
     pub dpi: Option<&'a DpiView>,
     pub smartshift: Option<&'a SmartShiftCfg>,
+    pub wheel: Option<&'a WheelCfg>,
+    pub thumbwheel: Option<&'a ThumbWheelCfg>,
 }
 
 /// A key as the file says it.
@@ -62,6 +63,8 @@ pub enum LogidError {
 /// One thing of the file that is not brought over.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeftOut {
+    /// The unit id of the device it is about; `None` for the file.
+    pub device: Option<String>,
     pub place: Place,
     /// The word in the file, e.g. `ChangeDPI`.
     pub what: String,
@@ -93,6 +96,7 @@ pub fn from_logid(
         .map_err(|SyntaxError { line, why }| LogidError::Syntax { line, why })?;
     let mut convert = Convert {
         key: &key,
+        device: None,
         dpi: None,
         left_out: Vec::new(),
     };
@@ -114,7 +118,7 @@ pub fn from_logid(
     if config.devices.is_empty() {
         return Err(LogidError::NoDeviceHere);
     }
-    // Two devices of one name leave out the same things.
+    // The same thing of one device is said once.
     let mut left_out = convert.left_out;
     let mut said = HashSet::new();
     left_out.retain(|item| said.insert(item.clone()));
@@ -130,7 +134,9 @@ fn find<'a>(group: &'a Group, name: &str) -> Option<&'a Value> {
 
 struct Convert<'a> {
     key: &'a dyn Fn(KeyRef) -> Option<String>,
-    /// What the device being converted can do.
+    /// The unit id of the device being converted, `None` for the file.
+    device: Option<String>,
+    /// What it can do.
     dpi: Option<&'a DpiView>,
     left_out: Vec<LeftOut>,
 }
@@ -138,6 +144,7 @@ struct Convert<'a> {
 impl<'a> Convert<'a> {
     fn leave(&mut self, place: Place, what: &str) {
         self.left_out.push(LeftOut {
+            device: self.device.clone(),
             place,
             what: what.to_string(),
         });
@@ -168,11 +175,12 @@ impl<'a> Convert<'a> {
     }
 
     fn device(&mut self, entry: &Group, local: &LocalDevice<'a>) -> DeviceConfig {
+        self.device = Some(local.id.to_string());
         self.dpi = local.dpi;
         let profile = self.profile(entry);
         let mut distances = Vec::new();
         let default = profile.map_or_else(Settings::default, |p| {
-            self.settings(p, local.smartshift, &mut distances)
+            self.settings(p, local, &mut distances)
         });
         DeviceConfig {
             name: local.name.to_string(),
@@ -213,17 +221,17 @@ impl<'a> Convert<'a> {
     fn settings(
         &mut self,
         profile: &Group,
-        smartshift: Option<&SmartShiftCfg>,
+        local: &LocalDevice,
         distances: &mut Vec<Option<i64>>,
     ) -> Settings {
         let dpi = find(profile, "dpi").and_then(|v| self.dpi_of(v));
         let smartshift = self
             .take(profile, "smartshift", Place::SmartShift, Value::as_group)
-            .and_then(|g| self.smartshift(g, smartshift));
-        let wheel = find(profile, "hiresscroll").and_then(|v| self.wheel(v));
+            .and_then(|g| self.smartshift(g, local.smartshift));
+        let wheel = find(profile, "hiresscroll").and_then(|v| self.wheel(v, local.wheel));
         let thumbwheel = self
             .take(profile, "thumbwheel", Place::ThumbWheel, Value::as_group)
-            .map(|g| self.thumbwheel(g));
+            .and_then(|g| self.thumbwheel(g, local.thumbwheel));
         let buttons = find(profile, "buttons").map(|v| self.buttons(v, distances));
         Settings {
             dpi,
@@ -243,7 +251,8 @@ impl<'a> Convert<'a> {
         let mut set = values.iter().filter(|v| **v != Value::Int(0));
         let first = set.next()?;
         if set.next().is_some() {
-            self.leave(Place::Dpi, "dpi");
+            let written: Vec<_> = values.iter().map(written).collect();
+            self.leave(Place::Dpi, &written.join(", "));
         }
         let dpi = self.round(first);
         if dpi.is_none() {
@@ -285,92 +294,15 @@ impl<'a> Convert<'a> {
             threshold: u8::try_from(threshold.clamp(1, 254)).ok()?,
         })
     }
+}
 
-    /// `hiresscroll` is a bool, or a group.
-    fn wheel(&mut self, value: &Value) -> Option<WheelCfg> {
-        let group = match value {
-            Value::Bool(high_res) => {
-                return Some(WheelCfg {
-                    high_res: *high_res,
-                    inverted: false,
-                });
-            }
-            Value::Group(group) => group,
-            _ => {
-                self.leave(Place::Wheel, "hiresscroll");
-                return None;
-            }
-        };
-        let place = Place::Wheel;
-        self.known(group, place, &["hires", "invert", "target", "up", "down"]);
-        let high_res = self.take(group, "hires", place, Value::as_bool);
-        let inverted = self.take(group, "invert", place, Value::as_bool);
-        if self.take(group, "target", place, Value::as_bool) == Some(true) {
-            self.leave(place, "target");
-        }
-        for name in ["up", "down"] {
-            if find(group, name).is_some() {
-                self.leave(place, name);
-            }
-        }
-        Some(WheelCfg {
-            high_res: high_res.unwrap_or(true),
-            inverted: inverted.unwrap_or(false),
-        })
-    }
-
-    /// Without `divert` logiops leaves the thumb wheel to scroll, whatever its sides say.
-    fn thumbwheel(&mut self, group: &Group) -> ThumbWheelCfg {
-        let place = Place::ThumbWheel;
-        let names = ["divert", "invert", "left", "right", "proxy", "touch", "tap"];
-        self.known(group, place, &names);
-        for name in ["proxy", "touch", "tap"] {
-            if find(group, name).is_some() {
-                self.leave(place, name);
-            }
-        }
-        let inverted = self.take(group, "invert", place, Value::as_bool);
-        let diverted = self.take(group, "divert", place, Value::as_bool) == Some(true);
-        let (left, right) = if diverted {
-            (
-                self.side(group, "left", Place::ThumbLeft),
-                self.side(group, "right", Place::ThumbRight),
-            )
-        } else {
-            (None, None)
-        };
-        if let (Some((_, one)), Some((_, other))) = (&left, &right)
-            && one != other
-        {
-            self.leave(Place::ThumbRight, "interval");
-        }
-        let interval = left.as_ref().or(right.as_ref()).map(|(_, i)| *i);
-        ThumbWheelCfg {
-            inverted: inverted.unwrap_or(false),
-            interval: interval.unwrap_or(THUMB_INTERVAL_DEFAULT),
-            left: left.map(|(action, _)| action),
-            right: right.map(|(action, _)| action),
-        }
-    }
-
-    /// One side of the thumb wheel: its action and how far it turns for each.
-    fn side(&mut self, wheel: &Group, name: &str, place: Place) -> Option<(Action, u16)> {
-        let gesture = self.take(wheel, name, place, Value::as_group)?;
-        let mode = self.mode(gesture, place)?;
-        if mode.eq_ignore_ascii_case("NoPress") {
-            return None;
-        }
-        let repeats = ["OnInterval", "OnFewPixels"]
-            .iter()
-            .any(|m| mode.eq_ignore_ascii_case(m));
-        let action = find(gesture, "action").and_then(Value::as_group);
-        let interval = find(gesture, "interval").and_then(Value::as_int);
-        let (true, Some(action), Some(interval)) = (repeats, action, interval) else {
-            self.leave(place, mode);
-            return None;
-        };
-        let interval = u16::try_from(interval.clamp(1, i64::from(u16::MAX))).ok()?;
-        Some((self.action(action, place)?, interval))
+/// A value in the words of the file.
+fn written(value: &Value) -> String {
+    match value {
+        Value::Int(n) => n.to_string(),
+        Value::Str(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number | Value::List(_) | Value::Group(_) => "…".to_string(),
     }
 }
 

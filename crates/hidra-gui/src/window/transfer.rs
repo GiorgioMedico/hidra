@@ -28,6 +28,8 @@ const FILE_PATTERN: &str = "*.toml";
 const LOGID_EXTENSION: &str = "cfg";
 const LOGID_PATTERN: &str = "*.cfg";
 const READ_CHUNK: usize = 64 * 1024;
+/// What the import's one filter takes: a settings file of Hidra or of logiops.
+const IMPORT_PATTERNS: [&str; 2] = [FILE_PATTERN, LOGID_PATTERN];
 
 const EXPORTED: Text = txt("Settings exported");
 const NOT_WRITTEN: Text = txt("The file could not be written.");
@@ -137,7 +139,8 @@ impl Shared {
         if self.devices.borrow().is_empty() {
             return self.toast(NO_SETTINGS.tr());
         }
-        let dialog = file_dialog(tr("Export settings"), Some(FILE_NAME), None);
+        let filter = (tr("Hidra settings"), [FILE_PATTERN].as_slice());
+        let dialog = file_dialog(tr("Export settings"), Some(FILE_NAME), filter);
         let file = match dialog.save_future(parent).await {
             Ok(file) => file,
             Err(e) => return self.dialog_failed(&e, NOT_WRITTEN),
@@ -163,8 +166,8 @@ impl Shared {
     }
 
     async fn import_file(self: &Rc<Self>, parent: Option<&gtk::Window>) {
-        let logid = Some((tr("logiops settings"), LOGID_PATTERN));
-        let dialog = file_dialog(tr("Import settings"), None, logid);
+        let filter = (tr("Settings files"), IMPORT_PATTERNS.as_slice());
+        let dialog = file_dialog(tr("Import settings"), None, filter);
         let file = match dialog.open_future(parent).await {
             Ok(file) => file,
             Err(e) => return self.dialog_failed(&e, NOT_READ),
@@ -248,20 +251,19 @@ impl Ui {
     }
 }
 
-/// `other` is the name and pattern of a second kind of file that can be picked.
-fn file_dialog(title: &str, name: Option<&str>, other: Option<(&str, &str)>) -> gtk::FileDialog {
-    let kind = |name: &str, pattern: &str| {
-        let filter = gtk::FileFilter::new();
-        filter.set_name(Some(name));
+/// A dialog with one filter: its name and the patterns of the files it shows.
+fn file_dialog(
+    title: &str,
+    name: Option<&str>,
+    (filter_name, patterns): (&str, &[&str]),
+) -> gtk::FileDialog {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(filter_name));
+    for pattern in patterns {
         filter.add_pattern(pattern);
-        filter
-    };
-    let filter = kind(tr("Hidra settings"), FILE_PATTERN);
+    }
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
-    if let Some((name, pattern)) = other {
-        filters.append(&kind(name, pattern));
-    }
     let dialog = gtk::FileDialog::builder()
         .title(title)
         .modal(true)
@@ -330,6 +332,11 @@ mod tests {
 
     fn memory(bytes: &'static [u8]) -> gio::InputStream {
         gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(bytes)).upcast()
+    }
+
+    #[test]
+    fn the_one_import_filter_takes_both_kinds_of_file() {
+        assert_eq!(IMPORT_PATTERNS, ["*.toml", "*.cfg"].as_slice());
     }
 
     #[test]

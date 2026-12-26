@@ -1,7 +1,7 @@
 //! The converter on whole files. Every file here is invented.
 
 use super::*;
-use crate::action::Gestures;
+use crate::action::{Action, Gestures};
 use crate::model::Settings;
 
 const MOUSE: &str = "MX Master 3S";
@@ -35,6 +35,8 @@ fn mouse<'a>(id: &'a str, name: &'a str) -> LocalDevice<'a> {
         name,
         dpi: Some(&STEPS),
         smartshift: Some(&SMARTSHIFT),
+        wheel: None,
+        thumbwheel: None,
     }
 }
 
@@ -91,10 +93,15 @@ const QUIRKS: &str = include_str!("../../../../tests/fixtures/logid-quirks.cfg")
 #[test]
 fn a_file_with_the_quirks_of_the_published_example_converts() {
     let got = convert(QUIRKS);
-    assert_eq!(got.left_out, []);
+    let toggle = [LeftOut {
+        device: Some("ID1".to_string()),
+        place: toward(0xC3, Direction::Right),
+        what: "ToggleSmartshift".to_string(),
+    }];
+    assert_eq!(got.left_out, toggle);
     let device = &got.config.devices["ID1"];
     assert_eq!(device.name, MOUSE);
-    assert_eq!(device.gesture_threshold, None);
+    assert_eq!(device.gesture_threshold, Some(50));
     let settings = &device.default;
     assert_eq!(settings.dpi, Some(1200));
     assert_eq!(
@@ -114,7 +121,6 @@ fn a_file_with_the_quirks_of_the_published_example_converts() {
     assert_eq!(settings.thumbwheel, None);
     let gestures = Action::Gestures(Gestures {
         up: Some(Box::new(keys(&["KEY_UP"]))),
-        right: Some(Box::new(Action::SmartshiftToggle)),
         ..Gestures::default()
     });
     assert_eq!(settings.buttons["0x00C3"], gestures);
@@ -138,12 +144,20 @@ fn only_the_devices_here_and_nothing_about_the_others() {
 }
 
 #[test]
-fn two_devices_of_the_name_both_get_it_and_it_is_said_once() {
+fn two_devices_of_the_name_both_get_it_and_each_is_told() {
     let text = entry("dpi: 800; ignored: 1;");
     let both = [mouse("A", MOUSE), mouse("B", MOUSE), mouse("C", "Other")];
     let got = from_logid(&text, &both, key).unwrap();
     assert!(got.config.devices.keys().eq(["A", "B"]));
-    assert_eq!(got.left_out.len(), 1);
+    let about: Vec<_> = got.left_out.iter().map(|l| l.device.as_deref()).collect();
+    assert_eq!(about, [Some("A"), Some("B")]);
+}
+
+#[test]
+fn what_is_about_the_file_names_no_device() {
+    let got = convert(&format!("colour: 1; {}", entry("odd: 1;")));
+    let about: Vec<_> = got.left_out.iter().map(|l| l.device.as_deref()).collect();
+    assert_eq!(about, [None, Some("ID1")]);
 }
 
 #[test]
@@ -211,7 +225,11 @@ fn dpi_is_one_number_the_device_can_do() {
     }
     assert_eq!(
         dpi("[800, 1600]"),
-        (dpi_of(Some(800)), left(&[(Place::Dpi, "dpi")]))
+        (dpi_of(Some(800)), left(&[(Place::Dpi, "800, 1600")]))
+    );
+    assert_eq!(
+        dpi("(0, 1000, 1600)"),
+        (dpi_of(Some(1000)), left(&[(Place::Dpi, "0, 1000, 1600")]))
     );
     for text in ["-400", "70000", "\"800\"", "800.0", "[\"800\"]", "{}"] {
         assert_eq!(
@@ -311,7 +329,7 @@ fn hiresscroll_is_a_bool_or_a_group() {
     };
     assert_eq!(of("true"), (wheel(true, false), vec![]));
     assert_eq!(of("false"), (wheel(false, false), vec![]));
-    assert_eq!(of("{}"), (wheel(true, false), vec![]));
+    assert_eq!(of("{ hires: true; }"), (wheel(true, false), vec![]));
     assert_eq!(
         of("{ invert: true; target: false; }"),
         (wheel(true, true), vec![])
@@ -326,6 +344,46 @@ fn hiresscroll_is_a_bool_or_a_group() {
         (wheel(false, false), want)
     );
     assert_eq!(of("1"), (None, left(&[(Place::Wheel, "hiresscroll")])));
+}
+
+/// The settings for one device that has `wheel` and `thumbwheel`, and what is left out.
+fn here(
+    wheel: Option<&WheelCfg>,
+    thumbwheel: Option<&ThumbWheelCfg>,
+    body: &str,
+) -> (Settings, Vec<(Place, String)>) {
+    let local = LocalDevice {
+        wheel,
+        thumbwheel,
+        ..mouse("ID1", MOUSE)
+    };
+    let mut got = from_logid(&entry(body), &[local], key).unwrap();
+    let device = got.config.devices.remove("ID1").unwrap();
+    let left = got.left_out.into_iter().map(|l| (l.place, l.what));
+    (device.default, left.collect())
+}
+
+#[test]
+fn what_hiresscroll_does_not_write_stays_as_the_mouse_has_it() {
+    let mine = WheelCfg {
+        high_res: false,
+        inverted: true,
+    };
+    let of = |text: &str| {
+        here(Some(&mine), None, &format!("hiresscroll: {text};"))
+            .0
+            .wheel
+    };
+    let wheel = |high_res, inverted| Some(WheelCfg { high_res, inverted });
+    // A bool is the resolution alone.
+    assert_eq!(of("true"), wheel(true, true));
+    assert_eq!(of("false"), wheel(false, true));
+    assert_eq!(of("{ hires: true; }"), wheel(true, true));
+    assert_eq!(of("{ invert: false; }"), wheel(false, false));
+    assert_eq!(of("{ invert: 1; hires: true; }"), wheel(true, true));
+    for nothing in ["{}", "{ target: true; }", "{ hires: 1; }", "{ up: {}; }"] {
+        assert_eq!(of(nothing), None, "{nothing}");
+    }
 }
 
 fn thumb(body: &str) -> (ThumbWheelCfg, Vec<(Place, String)>) {
@@ -381,10 +439,11 @@ fn one_interval_for_both_sides_of_the_thumb_wheel() {
 fn what_the_thumb_wheel_cannot_do_is_left_out() {
     let axis = "{ mode: \"Axis\"; axis: \"REL_X\"; }";
     let no_interval = side("OnInterval", "", "KEY_A");
-    let (got, left_out) = thumb(&format!(
-        "divert: true; left: {axis}; right: {no_interval}; proxy: {{}}; touch: {{}}; tap: {{}};"
+    let (got, left_out) = one(&format!(
+        "thumbwheel: {{ divert: true; left: {axis}; right: {no_interval}; proxy: {{}}; \
+         touch: {{}}; tap: {{}}; }};"
     ));
-    assert_eq!(got, wheel_cfg(false, 2, [None, None]));
+    assert_eq!(got.thumbwheel, None);
     let want = left(&[
         (Place::ThumbWheel, "proxy"),
         (Place::ThumbWheel, "touch"),
@@ -393,8 +452,63 @@ fn what_the_thumb_wheel_cannot_do_is_left_out() {
         (Place::ThumbRight, "OnInterval"),
     ]);
     assert_eq!(left_out, want);
-    let (_, left_out) = thumb("divert: true; left: { mode: \"NoPress\"; }; right: 1;");
+    let (got, left_out) =
+        one("thumbwheel: { divert: true; left: { mode: \"NoPress\"; }; right: 1; };");
+    assert_eq!(got.thumbwheel, None);
     assert_eq!(left_out, left(&[(Place::ThumbRight, "right")]));
+}
+
+/// The thumb wheel for a device that has `KEY_UP` on both sides, inverted, every 7.
+fn thumb_here(body: &str) -> (Option<ThumbWheelCfg>, Vec<(Place, String)>) {
+    let mine = wheel_cfg(true, 7, [Some("KEY_UP"), Some("KEY_UP")]);
+    let (settings, left_out) = here(None, Some(&mine), &format!("thumbwheel: {{ {body} }};"));
+    (settings.thumbwheel, left_out)
+}
+
+#[test]
+fn a_thumb_wheel_that_scrolls_keeps_the_side_actions_here() {
+    let kept = |inverted| Some(wheel_cfg(inverted, 7, [Some("KEY_UP"), Some("KEY_UP")]));
+    let side = side("OnInterval", "interval: 3;", "KEY_A");
+    for (body, want) in [
+        ("invert: false;".to_string(), kept(false)),
+        ("divert: false;".to_string(), kept(true)),
+        (
+            format!("divert: false; invert: false; left: {side};"),
+            kept(false),
+        ),
+        (format!("left: {side}; invert: true;"), kept(true)),
+        (format!("left: {side};"), None),
+        ("proxy: {};".to_string(), None),
+        (String::new(), None),
+    ] {
+        assert_eq!(thumb_here(&body).0, want, "{body}");
+    }
+}
+
+#[test]
+fn a_side_not_brought_over_keeps_the_one_here() {
+    let a = side("OnInterval", "interval: 3;", "KEY_A");
+    let of = |right: &str| thumb_here(&format!("divert: true; left: {a}; {right}")).0;
+    let kept = Some(wheel_cfg(true, 3, [Some("KEY_A"), Some("KEY_UP")]));
+    assert_eq!(of(""), kept);
+    assert_eq!(of("right: { mode: \"Axis\"; };"), kept);
+    // `NoPress` is written: that side does nothing.
+    let none = Some(wheel_cfg(true, 3, [Some("KEY_A"), None]));
+    assert_eq!(of("right: { mode: \"NoPress\"; };"), none);
+}
+
+#[test]
+fn a_diverted_thumb_wheel_with_no_side_is_said() {
+    let said = left(&[(Place::ThumbWheel, "divert")]);
+    let click = "{ mode: \"NoPress\"; }";
+    for body in [
+        "divert: true;".to_string(),
+        format!("divert: true; left: {click}; right: {click};"),
+    ] {
+        assert_eq!(thumb_here(&body), (None, said.clone()), "{body}");
+    }
+    let kept = Some(wheel_cfg(false, 7, [Some("KEY_UP"), Some("KEY_UP")]));
+    assert_eq!(thumb_here("divert: true; invert: false;"), (kept, said));
 }
 
 #[test]
@@ -427,18 +541,18 @@ fn keys_go_in_order_and_an_unknown_one_goes_alone() {
 #[test]
 fn the_other_actions() {
     let cycle = |dpis: &str| bound(&format!("{{ type: \"cycledpi\"; {dpis} }}"));
-    let values = vec![400, 1050];
+    let values = vec![400, 1050, 1600];
     assert_eq!(
-        cycle("dpis: [400, 0, 1025]; sensor: 0;"),
+        cycle("dpis: [1600, 400, 0, 1025, 1040]; sensor: 0;"),
         (Some(Action::DpiCycle { values }), vec![])
     );
     let dropped = left(&[(button(0x53), "cycledpi")]);
     assert_eq!(cycle("dpis: [];"), (None, dropped.clone()));
-    assert_eq!(cycle(""), (None, dropped));
-    assert_eq!(
-        bound("{ type: \"ToggleSmartShift\"; }"),
-        (Some(Action::SmartshiftToggle), vec![])
-    );
+    assert_eq!(cycle(""), (None, dropped.clone()));
+    for sensor in ["1", "\"0\""] {
+        let text = format!("dpis: [400, 800]; sensor: {sensor};");
+        assert_eq!(cycle(&text), (None, dropped.clone()), "{sensor}");
+    }
     let host = |host: &str| bound(&format!("{{ type: \"ChangeHost\"; host: {host}; }}"));
     // logiops counts from 1, as Hidra.
     assert_eq!(host("2"), (Some(Action::Host { host: 2 }), vec![]));
@@ -459,6 +573,30 @@ fn the_other_actions() {
 }
 
 #[test]
+fn toggle_smartshift_is_only_what_the_mode_button_does_by_itself() {
+    let toggle = "{ type: \"ToggleSmartShift\"; }";
+    let (settings, left_out) = one(&format!("buttons: ({{ cid: 0xc4; action: {toggle}; }});"));
+    assert_eq!(settings.buttons["0x00C4"], Action::Default);
+    assert_eq!(left_out, []);
+    let elsewhere = left(&[(button(0x53), "ToggleSmartShift")]);
+    assert_eq!(bound(toggle), (None, elsewhere));
+    // A move of the mode button is not the button by itself.
+    let up = format!("{{ direction: \"Up\"; mode: \"OnRelease\"; action: {toggle}; }}");
+    let body = format!(
+        "buttons: ({{ cid: 0xc4; action: {{ type: \"Gestures\"; gestures: ({up}); }}; }});\
+         thumbwheel: {{ divert: true; left: {{ mode: \"OnInterval\"; interval: 1; \
+         action: {toggle}; }}; }};"
+    );
+    let (settings, left_out) = one(&body);
+    assert_eq!((settings.buttons.len(), settings.thumbwheel), (0, None));
+    let want = left(&[
+        (Place::ThumbLeft, "ToggleSmartShift"),
+        (toward(0xC4, Direction::Up), "ToggleSmartShift"),
+    ]);
+    assert_eq!(left_out, want);
+}
+
+#[test]
 fn left_and_right_click_are_never_bound() {
     let action = "action: { type: \"ToggleSmartShift\"; };";
     let (settings, left_out) = one(&format!(
@@ -472,10 +610,11 @@ fn left_and_right_click_are_never_bound() {
     assert_eq!(left_out, want);
 }
 
-/// A gesture entry: `ToggleSmartShift` in `mode`.
+/// A gesture entry: `KEY_A` in `mode`.
 fn gesture(direction: &str, mode: &str, more: &str) -> String {
     format!(
-        "{{ direction: \"{direction}\"; mode: \"{mode}\"; {more} action: {{ type: \"ToggleSmartShift\"; }}; }}"
+        "{{ direction: \"{direction}\"; mode: \"{mode}\"; {more} \
+         action: {{ type: \"Keypress\"; keys: 30; }}; }}"
     )
 }
 
@@ -498,10 +637,10 @@ fn gestures_that_act_once_are_brought() {
         gesture("Sideways", "OnRelease", ""),
     ]);
     let (settings, left_out) = one(&body);
-    let toggle = || Some(Box::new(Action::SmartshiftToggle));
+    let a = || Some(Box::new(keys(&["KEY_A"])));
     let want = Action::Gestures(Gestures {
-        up: toggle(),
-        down: toggle(),
+        up: a(),
+        down: a(),
         ..Gestures::default()
     });
     assert_eq!(settings.buttons["0x00C3"], want);
@@ -518,6 +657,7 @@ fn gestures_that_act_once_are_brought() {
 fn a_gesture_button_with_nothing_brought_is_not_bound() {
     for list in [
         vec![gesture("None", "NoPress", "")],
+        vec![gesture("None", "OnThreshold", "")],
         vec!["{ direction: \"Up\"; mode: \"OnRelease\"; }".to_string()],
         vec![],
     ] {
@@ -525,6 +665,37 @@ fn a_gesture_button_with_nothing_brought_is_not_bound() {
         assert_eq!(settings.buttons.len(), 0, "{list:?}");
         assert_eq!(left_out, []);
     }
+}
+
+#[test]
+fn a_direction_counts_once_its_mode_is_known() {
+    let body = gestures(&[
+        "{ direction: \"Up\"; }".to_string(),
+        gesture("Up", "Fly", ""),
+        gesture("Up", "OnRelease", ""),
+        gesture("Up", "Axis", ""),
+    ]);
+    let (settings, left_out) = one(&body);
+    let want = Action::Gestures(Gestures {
+        up: Some(Box::new(keys(&["KEY_A"]))),
+        ..Gestures::default()
+    });
+    assert_eq!(settings.buttons["0x00C3"], want);
+    let up = toward(0xC3, Direction::Up);
+    assert_eq!(left_out, left(&[(up, "mode"), (up, "Fly")]));
+}
+
+#[test]
+fn only_the_distance_of_a_move_brought_over_counts() {
+    let body = gestures(&[
+        gesture("Up", "OnRelease", "threshold: 80;"),
+        gesture("Down", "OnInterval", "threshold: 90; interval: 1;"),
+        gesture("Left", "NoPress", "threshold: 100;"),
+        "{ direction: \"Right\"; mode: \"OnRelease\"; threshold: 110; }".to_string(),
+    ]);
+    let got = convert(&entry(&body));
+    assert_eq!(got.config.devices["ID1"].gesture_threshold, Some(80));
+    assert!(got.left_out.iter().all(|l| l.what != "threshold"));
 }
 
 #[test]
@@ -543,11 +714,14 @@ fn one_gesture_distance_for_the_device() {
     };
     let t = "threshold: 80;";
     assert_eq!(distance([t, t, "threshold: 5;"]), (Some(80), vec![]));
-    assert_eq!(distance([t, "", ""]), (Some(80), vec![]));
-    assert_eq!(distance(["", "", t]), (None, vec![]));
+    assert_eq!(distance([t, t, ""]), (Some(80), vec![]));
+    // None written is logiops' 50.
+    assert_eq!(distance(["", "", t]), (Some(50), vec![]));
+    assert_eq!(distance(["threshold: 50;", "", ""]), (Some(50), vec![]));
     let once = left(&[(Place::Device, "threshold")]);
     for pair in [
         [t, "threshold: 90;", ""],
+        [t, "", ""],
         ["threshold: 9;", "threshold: 9;", ""],
         ["threshold: 501;", "", ""],
         ["threshold: \"80\";", "", ""],
@@ -609,7 +783,7 @@ fn a_value_of_the_wrong_type_is_left_out_not_an_error() {
 #[test]
 fn a_button_bound_in_both_is_one_binding_after_a_merge() {
     let got = convert(&entry(
-        "buttons: ({ cid: 0xc3; action: { type: \"ToggleSmartShift\"; }; });",
+        "buttons: ({ cid: 0xc3; action: { type: \"Keypress\"; keys: 30; }; });",
     ));
     let mut mine = got.config.clone();
     let settings = &mut mine.devices.get_mut("ID1").unwrap().default;
@@ -618,7 +792,7 @@ fn a_button_bound_in_both_is_one_binding_after_a_merge() {
     assert_eq!(changed, ["ID1"]);
     let buttons = &merged.devices["ID1"].default.buttons;
     assert_eq!(buttons.len(), 1, "{buttons:?}");
-    assert_eq!(buttons["0x00C3"], Action::SmartshiftToggle);
+    assert_eq!(buttons["0x00C3"], keys(&["KEY_A"]));
 }
 
 #[test]

@@ -1106,21 +1106,15 @@ devices: ({
 });
 "#;
 
-/// What the converter makes of a logiops file is what `ImportSettings` takes, whole, and undo
-/// puts back what was there.
-#[test]
-fn a_converted_logiops_file_is_taken_whole_and_undone() {
-    let rig = ready("logid_import");
-    let view = |rig: &Rig| -> DeviceView {
-        serde_json::from_str(&rig.api.get_device(ID).unwrap()).unwrap()
-    };
-    let config = |rig: &Rig| rig.state.lock().unwrap().config.clone();
-    let mine = view(&rig);
+/// The mouse as the app gives it to the converter, and a key name as evdev has it.
+fn converted_for(mine: &DeviceView, text: &str) -> hidra_config::FromLogid {
     let local = LocalDevice {
         id: ID,
         name: &mine.name,
         dpi: mine.caps.as_ref().and_then(|c| c.dpi.as_ref()),
         smartshift: mine.settings.smartshift.as_ref(),
+        wheel: mine.settings.wheel.as_ref(),
+        thumbwheel: mine.settings.thumbwheel.as_ref(),
     };
     let key = |key: KeyRef| match key {
         KeyRef::Name(name) => evdev::KeyCode::from_str(name)
@@ -1128,7 +1122,20 @@ fn a_converted_logiops_file_is_taken_whole_and_undone() {
             .map(|_| name.to_string()),
         KeyRef::Code(_) => None,
     };
-    let converted = from_logid(LOGID_CFG, &[local], key).unwrap();
+    from_logid(text, &[local], key).unwrap()
+}
+
+fn device_view(rig: &Rig) -> DeviceView {
+    serde_json::from_str(&rig.api.get_device(ID).unwrap()).unwrap()
+}
+
+/// What the converter makes of a logiops file is what `ImportSettings` takes, whole, and undo
+/// puts back what was there.
+#[test]
+fn a_converted_logiops_file_is_taken_whole_and_undone() {
+    let rig = ready("logid_import");
+    let config = |rig: &Rig| rig.state.lock().unwrap().config.clone();
+    let converted = converted_for(&device_view(&rig), LOGID_CFG);
     assert_eq!(converted.left_out, []);
     // The example's profile with values no mouse takes would be cleaned by the undo.
     let mut state = rig.state.lock().unwrap();
@@ -1138,14 +1145,47 @@ fn a_converted_logiops_file_is_taken_whole_and_undone() {
     let text = export_text(&converted.config).unwrap();
     rig.api.import_settings(&text, true).unwrap();
     let saved = config(&rig).devices[ID].clone();
-    let wanted = &converted.config.devices[ID];
+    let mut wanted = converted.config.devices[ID].clone();
+    let toggle = wanted.default.buttons.remove("0x00C4");
+    assert_eq!(toggle, Some(Action::Default));
     assert_eq!(saved.default, wanted.default);
     assert_eq!(saved.gesture_threshold, Some(60));
-    assert_eq!(view(&rig).errors, Vec::<String>::new());
+    assert_eq!(device_view(&rig).errors, Vec::<String>::new());
     rig.wait("the import on the mouse", |r| r.as_configured());
     rig.api.undo_import().unwrap();
     assert_eq!(config(&rig), before);
     rig.wait("the undo on the mouse", |r| r.as_configured());
-    assert_eq!(view(&rig).errors, Vec::<String>::new());
+    assert_eq!(device_view(&rig).errors, Vec::<String>::new());
+    rig.unplug();
+}
+
+/// A merge of a file that says little changes little: what it does not write stays.
+#[test]
+fn a_merged_logiops_file_keeps_what_it_does_not_write() {
+    let rig = ready("logid_merge");
+    let config = |rig: &Rig| rig.state.lock().unwrap().config.clone();
+    let mine = r#"{
+        "wheel": {"high_res": false, "inverted": true},
+        "thumbwheel": {"inverted": true, "interval": 7,
+            "left": {"type": "keys", "keys": ["KEY_VOLUMEDOWN"]},
+            "right": {"type": "keys", "keys": ["KEY_VOLUMEUP"]}}
+    }"#;
+    rig.api.set_settings(ID, mine).unwrap();
+    let cfg = r#"devices: ({ name: "MX Master 3S";
+        hiresscroll: true; thumbwheel: { invert: false; }; });"#;
+    let converted = converted_for(&device_view(&rig), cfg);
+    assert_eq!(converted.left_out, []);
+    // The example's profile with values no mouse takes would be cleaned by the import.
+    let mut state = rig.state.lock().unwrap();
+    state.config.devices.get_mut(ID).unwrap().apps.remove(BAD);
+    drop(state);
+    let mut wanted = config(&rig).devices[ID].clone();
+    wanted.default.wheel.as_mut().unwrap().high_res = true;
+    wanted.default.thumbwheel.as_mut().unwrap().inverted = false;
+    let text = export_text(&converted.config).unwrap();
+    rig.api.import_settings(&text, false).unwrap();
+    assert_eq!(config(&rig).devices[ID], wanted);
+    assert_eq!(device_view(&rig).errors, Vec::<String>::new());
+    rig.wait("the merge on the mouse", |r| r.as_configured());
     rig.unplug();
 }

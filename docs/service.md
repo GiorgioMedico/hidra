@@ -134,17 +134,21 @@ The app, the top bar icon and the low-battery notification follow the session's 
 
 ## Importing from logiops
 
-The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists, or a `*.cfg` picked with "Import settings…") into a settings file for the devices here, matched by name, and sends it through `ImportSettings`; the service knows nothing of logiops. With profiles, the one named by `default_profile` is taken. What has no place below is listed before anything is saved.
+The app converts a `logid.cfg` (the menu row, there when `/etc/logid.cfg` exists, or a `*.cfg` picked with "Import settings…") into a settings file for the devices here, matched by name, and sends it through `ImportSettings`; the service knows nothing of logiops. With profiles, the one named by `default_profile` is taken. What has no place below is listed before anything is saved, by device when the file sets more than one.
 
 | `logid.cfg` | in Hidra |
 |---|---|
-| `dpi` | the DPI (the first of a list), the nearest the mouse has |
+| `dpi` | the DPI, the nearest the mouse has; of a list only the first, and the list is said |
 | `smartshift` | on, with its threshold. `on: false` (free spin in logiops) is left out |
-| `hiresscroll` | the wheel's high resolution and direction |
+| `hiresscroll` | `true` or `false`: the wheel's high resolution; a group: that and its direction |
 | `thumbwheel` | its direction; with `divert: true`, the sides that act `OnInterval` or `OnFewPixels` |
-| `Keypress`, `CycleDPI`, `ToggleSmartShift`, `ChangeHost` with a number | the same actions |
-| `Gestures` with `OnRelease` or `OnThreshold` | the gesture button's directions |
-| gesture `threshold` | the gesture distance, when all of them are the same |
+| `Keypress`, `ChangeHost` with a number | the same actions |
+| `CycleDPI` for the first sensor | the same, its values sorted and each once |
+| `ToggleSmartShift` | on the mode button (`0x00C4`), what it does by itself. Left out anywhere else: it switches ratchet and free spin, which no action here does |
+| `Gestures` with `OnRelease` or `OnThreshold` | the gesture button's directions (`OnThreshold` does nothing on `None`) |
+| gesture `threshold` | the gesture distance, when the moves brought over have the same one; none written counts as 50 |
+
+What a `hiresscroll` or `thumbwheel` group does not write, or what of it is left out, stays as the mouse has it. A group that sets nothing Hidra can use changes nothing.
 
 ## Buttons and gestures
 
@@ -223,7 +227,7 @@ Each binding has a `type`:
 | `scroll` | `vertical`, `horizontal` | scrolls that many notches (positive is up/right) |
 | `dpi` | `dpi` | sets the DPI |
 | `dpi_cycle` | `values` | next value above the current DPI, wrapping |
-| `smartshift_toggle` | none | switches SmartShift between ratchet and free spin |
+| `smartshift_toggle` | none | switches between SmartShift with its threshold and a wheel that always ratchets |
 | `host` | `host` | switches to Easy-Switch host 1, 2 or 3 |
 | `sequence` | `steps` (each `delay_ms`, `action`) | runs the steps in order |
 | `gestures` | `preset`, `none`, `up`, `down`, `left`, `right` | swipe actions, see below |

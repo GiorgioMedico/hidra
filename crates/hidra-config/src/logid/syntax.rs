@@ -6,6 +6,8 @@ use std::collections::HashSet;
 
 /// Groups, arrays and lists inside one another.
 const DEPTH_MAX: usize = 32;
+/// This much of a name of the file is quoted in an error.
+const QUOTED_MAX: usize = 60;
 
 #[derive(Debug, PartialEq)]
 pub enum Value {
@@ -142,11 +144,11 @@ impl<'a> Parser<'a> {
             let name = self.name()?;
             self.space()?;
             if !(self.eat(b'=') || self.eat(b':')) {
-                return Err(self.error(format!("no = or : after {name}")));
+                return Err(self.error(format!("no = or : after {}", quoted(name))));
             }
             let value = self.value(depth)?;
             if !seen.insert(name) {
-                return Err(self.error(format!("{name} is there twice")));
+                return Err(self.error(format!("{} is there twice", quoted(name))));
             }
             group.push((name.to_string(), value));
             self.space()?;
@@ -253,6 +255,14 @@ impl<'a> Parser<'a> {
         let digits = self.text.get(self.at + 1..self.at + 3)?;
         let hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
         u8::from_str_radix(digits, 16).ok().filter(|_| hex)
+    }
+}
+
+/// `name`, cut if it is long.
+fn quoted(name: &str) -> String {
+    match name.char_indices().nth(QUOTED_MAX) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_string(),
     }
 }
 
@@ -392,6 +402,15 @@ mod tests {
         assert!(refused("a = 1; a = 2;").why.contains("twice"));
         refused("g = { a = 1; a = 2; };");
         parse("g = { a = 1; }; h = { a = 2; };").unwrap();
+    }
+
+    #[test]
+    fn an_error_cuts_the_name_it_quotes() {
+        let long = "n".repeat(100_000);
+        for text in [format!("{long} 1"), format!("{long}=1; {long}=2;")] {
+            let why = refused(&text).why;
+            assert!(why.chars().count() < 100 && why.contains("nnn…"), "{why}");
+        }
     }
 
     #[test]

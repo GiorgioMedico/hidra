@@ -11,6 +11,18 @@ use crate::model::GESTURE_THRESHOLD_RANGE;
 const KEYS_MAX: usize = 8;
 /// Left and right click, which Hidra never diverts.
 const CLICKS: [u16; 2] = [0x50, 0x51];
+/// The button that switches the wheel's mode by itself.
+const MODE_BUTTON: u16 = 0xC4;
+/// The distance logiops takes for a gesture that writes none.
+const LOGID_THRESHOLD: i64 = 50;
+const MODES: [&str; 6] = [
+    "NoPress",
+    "OnRelease",
+    "OnThreshold",
+    "OnInterval",
+    "OnFewPixels",
+    "Axis",
+];
 const DIRECTIONS: [(&str, Direction); 5] = [
     ("None", Direction::None),
     ("Up", Direction::Up),
@@ -29,7 +41,7 @@ const GESTURE_NAMES: [&str; 7] = [
 ];
 
 impl Convert<'_> {
-    /// `distances` gets every gesture threshold written for a move.
+    /// `distances` gets the threshold of every move brought over.
     pub(super) fn buttons(
         &mut self,
         value: &Value,
@@ -106,7 +118,7 @@ impl Convert<'_> {
             }
             "togglesmartshift" => {
                 self.known(group, place, &["type"]);
-                Some(Action::SmartshiftToggle)
+                self.toggle_smartshift(kind, place)
             }
             "changehost" => {
                 self.known(group, place, &["type", "host"]);
@@ -117,6 +129,20 @@ impl Convert<'_> {
                 None
             }
         }
+    }
+
+    /// logiops switches between ratchet and free spin, which no action of Hidra does; the mode
+    /// button does it by itself.
+    fn toggle_smartshift(&mut self, kind: &str, place: Place) -> Option<Action> {
+        let by_itself = Place::Button {
+            cid: MODE_BUTTON,
+            direction: None,
+        };
+        if place == by_itself {
+            return Some(Action::Default);
+        }
+        self.leave(place, kind);
+        None
     }
 
     /// An unknown key goes by itself, as logiops skips it.
@@ -150,7 +176,13 @@ impl Convert<'_> {
         }
     }
 
+    /// Sorted and each once, as Hidra cycles them. Another sensor than the first is not
+    /// something Hidra can set.
     fn cycle(&mut self, group: &Group, kind: &str, place: Place) -> Option<Action> {
+        if find(group, "sensor").is_some_and(|v| *v != Value::Int(0)) {
+            self.leave(place, kind);
+            return None;
+        }
         let written = self.take(group, "dpis", place, Value::as_list);
         let mut values = Vec::new();
         for value in written.unwrap_or_default() {
@@ -160,6 +192,8 @@ impl Convert<'_> {
                 None => self.leave(place, "dpis"),
             }
         }
+        values.sort_unstable();
+        values.dedup();
         if values.is_empty() {
             self.leave(place, kind);
             return None;
@@ -197,25 +231,52 @@ impl Convert<'_> {
                 self.leave(button, "gestures");
                 continue;
             };
-            let Some(direction) = self.direction(gesture, button) else {
+            let Some((direction, mode)) = self.moved(gesture, cid, &seen) else {
                 continue;
             };
-            if seen.contains(&direction) {
-                continue;
-            }
             seen.push(direction);
-            if direction != Direction::None
-                && let Some(threshold) = find(gesture, "threshold")
-            {
-                distances.push(threshold.as_int());
-            }
             let place = Place::Button {
                 cid,
                 direction: Some(direction),
             };
-            *slot(&mut out, direction) = self.gesture(gesture, place).map(Box::new);
+            let Some(action) = self.gesture(gesture, mode, direction, place) else {
+                continue;
+            };
+            if direction != Direction::None {
+                let threshold = find(gesture, "threshold");
+                distances.push(threshold.map_or(Some(LOGID_THRESHOLD), Value::as_int));
+            }
+            *slot(&mut out, direction) = Some(Box::new(action));
         }
         (out != Gestures::default()).then_some(Action::Gestures(out))
+    }
+
+    /// The direction and mode of an entry, unless one of its direction was taken: logiops
+    /// drops one with a mode it does not know.
+    fn moved<'v>(
+        &mut self,
+        gesture: &'v Group,
+        cid: u16,
+        seen: &[Direction],
+    ) -> Option<(Direction, &'v str)> {
+        let button = Place::Button {
+            cid,
+            direction: None,
+        };
+        let direction = self.direction(gesture, button)?;
+        if seen.contains(&direction) {
+            return None;
+        }
+        let place = Place::Button {
+            cid,
+            direction: Some(direction),
+        };
+        let mode = self.mode(gesture, place)?;
+        if !MODES.iter().any(|m| mode.eq_ignore_ascii_case(m)) {
+            self.leave(place, mode);
+            return None;
+        }
+        Some((direction, mode))
     }
 
     fn direction(&mut self, gesture: &Group, button: Place) -> Option<Direction> {
@@ -243,15 +304,19 @@ impl Convert<'_> {
     }
 
     /// What one direction of a button does, if Hidra does it the same way: once.
-    fn gesture(&mut self, gesture: &Group, place: Place) -> Option<Action> {
-        let mode = self.mode(gesture, place)?;
-        if mode.eq_ignore_ascii_case("NoPress") {
+    fn gesture(
+        &mut self,
+        gesture: &Group,
+        mode: &str,
+        direction: Direction,
+        place: Place,
+    ) -> Option<Action> {
+        let is = |name: &str| mode.eq_ignore_ascii_case(name);
+        // Without a move to pass a threshold, logiops never does the one of `None`.
+        if is("NoPress") || (direction == Direction::None && is("OnThreshold")) {
             return None;
         }
-        let once = ["OnRelease", "OnThreshold"]
-            .iter()
-            .any(|m| mode.eq_ignore_ascii_case(m));
-        if !once {
+        if !(is("OnRelease") || is("OnThreshold")) {
             self.leave(place, mode);
             return None;
         }
@@ -259,7 +324,7 @@ impl Convert<'_> {
         self.action(action, place)
     }
 
-    /// Hidra has one gesture distance for a device: the file's, if all it writes are one.
+    /// Hidra has one gesture distance for a device: the file's, if the moves brought over have one.
     pub(super) fn distance(&mut self, written: &[Option<i64>]) -> Option<u16> {
         let first = *written.first()?;
         let distance = first
