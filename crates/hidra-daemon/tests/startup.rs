@@ -103,7 +103,7 @@ fn a_denied_unsupported_device_is_not_a_problem() {
     state
         .lock()
         .unwrap()
-        .note_open(&unifying, &denied(&unifying));
+        .note_open(&unifying, &denied(&unifying), Duration::ZERO);
     assert!(problems(&state, &temp_dir("unsupported")).is_empty());
 }
 
@@ -112,11 +112,17 @@ fn receiver_problem_lasts_while_a_node_is_denied() {
     let proc = temp_dir("receiver");
     let (a, b) = (node(1, BOLT_PRODUCT_ID), node(2, BOLT_PRODUCT_ID));
     let state = no_state();
-    state.lock().unwrap().note_open(&a, &denied(&a));
-    state.lock().unwrap().note_open(&b, &denied(&b));
+    state
+        .lock()
+        .unwrap()
+        .note_open(&a, &denied(&a), Duration::ZERO);
+    state
+        .lock()
+        .unwrap()
+        .note_open(&b, &denied(&b), Duration::ZERO);
     assert_eq!(problems(&state, &proc), ["receiver-no-access"]);
     // One opens, the other is unplugged.
-    state.lock().unwrap().note_open(&a, &Ok(()));
+    state.lock().unwrap().note_open(&a, &Ok(()), Duration::ZERO);
     assert_eq!(problems(&state, &proc), ["receiver-no-access"]);
     state
         .lock()
@@ -127,7 +133,7 @@ fn receiver_problem_lasts_while_a_node_is_denied() {
     state
         .lock()
         .unwrap()
-        .note_open(&a, &Err::<(), _>(hidpp::Error::Timeout));
+        .note_open(&a, &Err::<(), _>(hidpp::Error::Timeout), Duration::ZERO);
     assert!(problems(&state, &proc).is_empty());
 }
 
@@ -138,28 +144,41 @@ fn bluetooth_node(n: u32, product: u16) -> HidNode {
     }
 }
 
-/// The rights of a Bluetooth node arrive a moment after it: one refusal is not news yet.
+/// The rights of a new node arrive a moment after it: a refusal is not news yet.
 #[test]
-fn a_bluetooth_mouse_counts_as_denied_from_the_second_refusal_in_a_row() {
+fn a_new_node_counts_as_denied_when_the_refusals_go_on() {
+    const GRACE: Duration = Duration::from_millis(500);
+    let proc = temp_dir("grace");
+    for node in [bluetooth_node(3, 0xB034), node(3, BOLT_PRODUCT_ID)] {
+        let state = no_state();
+        let open = |opened: &hidpp::Result<()>| {
+            state.lock().unwrap().note_open(&node, opened, GRACE);
+            problems(&state, &proc)
+        };
+        // However many they are.
+        assert!(open(&denied(&node)).is_empty());
+        assert!(open(&denied(&node)).is_empty());
+        std::thread::sleep(GRACE);
+        assert_eq!(open(&denied(&node)), ["receiver-no-access"]);
+        assert!(open(&Ok(())).is_empty());
+        // The time starts again, also after the node went.
+        assert!(open(&denied(&node)).is_empty());
+        std::thread::sleep(GRACE);
+        state.lock().unwrap().forget_nodes(&[]);
+        assert!(open(&denied(&node)).is_empty());
+    }
+}
+
+#[test]
+fn a_bluetooth_device_that_is_not_covered_is_never_denied() {
     let proc = temp_dir("bluetooth");
-    let mouse = bluetooth_node(3, 0xB034);
     let state = no_state();
-    let open = |opened: &hidpp::Result<()>| {
-        state.lock().unwrap().note_open(&mouse, opened);
-        problems(&state, &proc)
-    };
-    assert!(open(&denied(&mouse)).is_empty());
-    assert_eq!(open(&denied(&mouse)), ["receiver-no-access"]);
-    assert_eq!(open(&denied(&mouse)), ["receiver-no-access"]);
-    assert!(open(&Ok(())).is_empty());
-    // The count starts again, also after the node went.
-    assert!(open(&denied(&mouse)).is_empty());
-    state.lock().unwrap().forget_nodes(&[]);
-    assert!(open(&denied(&mouse)).is_empty());
-    // A Bluetooth device the udev rule does not cover is never counted.
     let other = bluetooth_node(4, 0xB35B);
     for _ in 0..3 {
-        state.lock().unwrap().note_open(&other, &denied(&other));
+        state
+            .lock()
+            .unwrap()
+            .note_open(&other, &denied(&other), Duration::ZERO);
     }
     state.lock().unwrap().forget_nodes(&[other.path]);
     assert!(problems(&state, &proc).is_empty());

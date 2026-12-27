@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+/// How long a new node may be refused before that is a problem: udev gives it its rights.
+const RIGHTS_GRACE: Duration = Duration::from_millis(1500);
 /// Room for every device's undo writes; systemd waits 90 s by default.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -53,11 +55,11 @@ fn main() {
     )));
     lock(&state).config_set_aside = file == ConfigFile::SetAside;
     // The app asks for problems as soon as the name appears, before the first poll is over.
-    // A scan that fails is logged by that poll. Receivers only: a Bluetooth node counts from
-    // its second refusal, which is for the polls to see.
+    // A scan that fails is logged by that poll. Receivers only: a Bluetooth node can be new,
+    // and gets its grace from the polls.
     let receivers = discover::scan().unwrap_or_default().into_iter();
     for node in receivers.filter(|n| n.product == BOLT_PRODUCT_ID) {
-        lock(&state).note_open(&node, &discover::check_access(&node));
+        lock(&state).note_open(&node, &discover::check_access(&node), Duration::ZERO);
     }
     // After the name is ours: a second hidrad must not make an input device at every restart.
     let bus = serve_or_exit(&state, |state| match output::uinput() {
@@ -207,7 +209,7 @@ impl Poller {
     /// (the udev rule may have been installed meanwhile) but logged once.
     fn spawn(&mut self, node: discover::HidNode, state: &Arc<Mutex<State>>) {
         let opened = discover::open(&node);
-        lock(state).note_open(&node, &opened);
+        lock(state).note_open(&node, &opened, RIGHTS_GRACE);
         match opened {
             Ok(channel) => {
                 self.open_failed.remove(&node.path);

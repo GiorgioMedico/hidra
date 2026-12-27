@@ -29,6 +29,10 @@ pub struct WakeOnDrop(pub Sender<()>);
 
 impl Drop for WakeOnDrop {
     fn drop(&mut self) {
+        // One that panics at every start must not start over many times a second.
+        if thread::panicking() {
+            thread::sleep(RETRY);
+        }
         // Fails only when the main loop is gone.
         let _ = self.0.send(());
     }

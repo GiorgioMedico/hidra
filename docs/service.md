@@ -94,7 +94,7 @@ KERNEL=="hidraw*", KERNELS=="0005:046D:B023.*", TAG+="uaccess"
 
 | code | meaning |
 |---|---|
-| `receiver-no-access` | a Logi Bolt receiver, or an MX Master 3S connected by Bluetooth, is there, but hidrad has no permission to open it (by Bluetooth, from the second attempt in a row) |
+| `receiver-no-access` | a Logi Bolt receiver, or an MX Master 3S connected by Bluetooth, is there, but hidrad has no permission to open it (one that has just appeared counts after 1.5 s) |
 | `input-no-access` | hidrad cannot create its virtual input device (`/dev/uinput`), so no button action works; it tries again every second, and the buttons work as soon as it has access |
 | `config-set-aside` | the config file was not valid, so hidrad moved it to `config.toml.bad-<time>` beside it and started with new settings; gone after the next change or start |
 | `conflict:logid`, `conflict:solaar` | that program is running and drives the same mouse |

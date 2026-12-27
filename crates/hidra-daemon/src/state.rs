@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// The bus of a Bluetooth node, and the MX Master 3S there.
 const BUS_BLUETOOTH: u16 = 0x0005;
@@ -100,10 +101,8 @@ pub struct State {
     pub input_no_access: bool,
     /// Carries out the actions, on the virtual input device. Without it nothing is diverted.
     pub exec: Option<Executor>,
-    /// Nodes of the udev rule whose last open was refused for lack of permission.
-    denied_nodes: BTreeSet<PathBuf>,
-    /// Bluetooth nodes refused once: the next refusal in a row counts.
-    refused_once: BTreeSet<PathBuf>,
+    /// Nodes of the udev rule refused for lack of permission, each with when that is news.
+    denied_nodes: BTreeMap<PathBuf, Instant>,
     // shortcut: a worker that ended leaves its (dead) sender here; a failed send skips it. Prune if replugging in a loop ever matters.
     /// One sender per worker, registered when it starts.
     pub workers: Vec<mpsc::Sender<WorkerMsg>>,
@@ -138,8 +137,7 @@ impl State {
             stopping: false,
             input_no_access: false,
             exec: None,
-            denied_nodes: BTreeSet::new(),
-            refused_once: BTreeSet::new(),
+            denied_nodes: BTreeMap::new(),
             workers: Vec::new(),
             receivers: Receivers::default(),
             unsure: BTreeMap::new(),
@@ -366,26 +364,28 @@ impl State {
 
     /// Records how opening `node` went. Only what the udev rule covers counts as denied: a
     /// Bolt receiver and the MX Master 3S by Bluetooth, because Hidra supports no other. The
-    /// rights of a Bluetooth node arrive a moment after it: it counts from the second refusal.
-    pub fn note_open<T>(&mut self, node: &HidNode, opened: &hidpp::Result<T>) {
+    /// rights of a new node arrive a moment after it: it counts when the refusals go on for
+    /// `grace`.
+    pub fn note_open<T>(&mut self, node: &HidNode, opened: &hidpp::Result<T>, grace: Duration) {
         let bluetooth = node.bus == BUS_BLUETOOTH && node.product == MX_MASTER_3S_BLUETOOTH;
         let covered = bluetooth || node.product == BOLT_PRODUCT_ID;
         if !covered || !matches!(opened, Err(hidpp::Error::Access(_))) {
             self.denied_nodes.remove(&node.path);
-            self.refused_once.remove(&node.path);
-        } else if !bluetooth || !self.refused_once.insert(node.path.clone()) {
-            self.denied_nodes.insert(node.path.clone());
+        } else {
+            self.denied_nodes
+                .entry(node.path.clone())
+                .or_insert_with(|| Instant::now() + grace);
         }
     }
 
     /// Forgets the nodes that are no longer there.
     pub fn forget_nodes(&mut self, current: &[PathBuf]) {
-        self.denied_nodes.retain(|path| current.contains(path));
-        self.refused_once.retain(|path| current.contains(path));
+        self.denied_nodes.retain(|path, _| current.contains(path));
     }
 
     pub fn receiver_no_access(&self) -> bool {
-        !self.denied_nodes.is_empty()
+        let now = Instant::now();
+        self.denied_nodes.values().any(|&since| since <= now)
     }
 
     /// Writes the config file, unless read-only.
