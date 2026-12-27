@@ -574,6 +574,11 @@ fn unpairing_at_every_request_of_a_setup() {
             assert!(rig.keys.down().is_empty(), "{what}");
             // The setup that was under way ends by itself, a moment after the unpair.
             thread::sleep(Duration::from_millis(150));
+            rig.wait(&what, |r| {
+                let state = r.state.lock().unwrap();
+                let live = state.live.get(ID);
+                live.is_none_or(|l| !l.online && l.handle.is_none())
+            });
             let state = rig.state.lock().unwrap();
             let live = state.live.get(ID).map(|l| (l.online, l.handle.is_some()));
             assert!(live.is_none_or(|l| l == (false, false)), "{what}: {live:?}");
@@ -619,11 +624,14 @@ fn a_new_device_unpaired_during_its_first_setup_leaves_no_card() {
                         .first()
                         .is_some_and(|rx| rx.devices.iter().all(|d| d.id != ID))
             });
-            // The setup that was under way ends by itself, a moment after the unpair.
+            // The setup that was under way ends by itself, a moment after the unpair: it can
+            // still record the device, and its end takes it away.
             thread::sleep(Duration::from_millis(150));
+            rig.wait(&format!("{what}: a card is left"), |r| {
+                let state = r.state.lock().unwrap();
+                (state.config.devices.get(ID)).is_none_or(|d| d.removed)
+            });
             let state = rig.state.lock().unwrap();
-            let card = state.config.devices.get(ID).is_some_and(|d| !d.removed);
-            assert!(!card, "{what}: a card is left");
             cases += usize::from(state.config.devices.contains_key(ID));
             drop(state);
         }
