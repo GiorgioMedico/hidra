@@ -8,13 +8,11 @@ use zbus::{Connection, Guid, connection};
 /// `(server, client)`: `iface` is served at `path` on the server's side.
 pub async fn pair<I: Interface>(path: &str, iface: I) -> (Connection, Connection) {
     let (a, b) = UnixStream::pair().expect("a socket pair");
-    let server = connection::Builder::async_io_unix_stream(a)
+    let server = connection::Builder::unix_stream(a)
         .server(Guid::generate())
-        .expect("a server")
         .p2p()
-        .serve_at(path, iface)
-        .expect("the object is served");
-    let client = connection::Builder::async_io_unix_stream(b).p2p();
+        .serve_at(path, iface);
+    let client = connection::Builder::unix_stream(b).p2p();
     let both = futures_util::future::try_join(server.build(), client.build());
     both.await.expect("both ends connect")
 }

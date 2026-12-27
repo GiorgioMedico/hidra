@@ -10,7 +10,7 @@ use hidra_config::{
 };
 use std::future::Future;
 use std::time::Duration;
-use zbus::{Connection, Proxy, fdo};
+use zbus::{Connection, DBusError, Proxy, fdo};
 
 /// The daemon answers after a file write; a call that takes longer is a hung daemon, and
 /// zbus waits for ever.
@@ -70,7 +70,7 @@ impl Client {
     pub async fn problems(&self) -> Result<Vec<String>, String> {
         let call = async {
             match self.proxy.call("ListProblems", &()).await {
-                Err(zbus::Error::MethodError(name, ..)) if name == UNKNOWN_METHOD => Ok(Vec::new()),
+                Err(e) if is_unknown_method(&e) => Ok(Vec::new()),
                 codes => codes.map_err(|e| e.to_string()),
             }
         };
@@ -167,7 +167,7 @@ impl Client {
     pub async fn receivers(&self) -> Result<Option<Vec<ReceiverView>>, String> {
         let call = async {
             match self.proxy.call::<_, _, String>("ListReceivers", &()).await {
-                Err(zbus::Error::MethodError(name, ..)) if name == UNKNOWN_METHOD => Ok(None),
+                Err(e) if is_unknown_method(&e) => Ok(None),
                 Err(e) => Err(describe(e)),
                 Ok(json) => serde_json::from_str(&json).map(Some).map_err(bad_reply),
             }
@@ -263,13 +263,29 @@ pub fn classify(name: &str, message: &str) -> Why {
     }
 }
 
-fn refusal(e: zbus::Error) -> Refusal {
-    let (why, said) = match &e {
-        zbus::Error::MethodError(name, msg, _) => {
-            let said = msg.as_deref().unwrap_or_default();
-            (classify(name.as_str(), said), said.to_string())
+/// The D-Bus name and the message of an error reply; `None` for a failure on this side. zbus
+/// gives the errors of the bus itself (`org.freedesktop.DBus.Error.*`) a type of their own.
+pub fn error_reply(e: &zbus::Error) -> Option<(String, Option<String>)> {
+    match e {
+        zbus::Error::MethodError(name, msg, _) => Some((name.to_string(), msg.clone())),
+        zbus::Error::FDO(e) if !matches!(**e, fdo::Error::ZBus(_)) => {
+            Some((e.name().to_string(), e.description().map(String::from)))
         }
-        _ => (Why::Other, String::new()),
+        _ => None,
+    }
+}
+
+fn is_unknown_method(e: &zbus::Error) -> bool {
+    error_reply(e).is_some_and(|(name, _)| name == UNKNOWN_METHOD)
+}
+
+fn refusal(e: zbus::Error) -> Refusal {
+    let (why, said) = match error_reply(&e) {
+        Some((name, msg)) => {
+            let said = msg.unwrap_or_default();
+            (classify(&name, &said), said)
+        }
+        None => (Why::Other, String::new()),
     };
     Refusal {
         why,
@@ -317,17 +333,17 @@ fn log_err<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> Option<T> {
 /// The error in plain words. When all it says is one generic line, the original goes to
 /// stderr.
 fn describe(e: zbus::Error) -> String {
-    match e {
-        zbus::Error::MethodError(name, msg, _) => {
-            let text = msg.as_deref().unwrap_or(name.as_str());
-            let shown = plain(Some(name.as_str()), text);
+    match error_reply(&e) {
+        Some((name, msg)) => {
+            let text = msg.as_deref().unwrap_or(&name);
+            let shown = plain(Some(&name), text);
             if shown == BUS_GENERIC.tr() || shown == REFUSED.tr() {
                 eprintln!("hidra: bus error {name}: {text}");
             }
             shown
         }
-        other => {
-            eprintln!("hidra: bus: {other}");
+        None => {
+            eprintln!("hidra: bus: {e}");
             BUS_GENERIC.tr().to_string()
         }
     }
@@ -411,6 +427,29 @@ mod tests {
         assert_eq!(fdo("ServiceUnknown"), Why::Gone);
         assert_eq!(fdo("NameHasNoOwner"), Why::Gone);
         assert_eq!(classify("", ""), Why::Other);
+    }
+
+    /// A service older than the methods, whose calls fail as the bus itself would make them.
+    struct Old;
+
+    #[zbus::interface(name = "io.github.giorgiomedico.Hidra1")]
+    impl Old {
+        fn get_pairing(&self) -> fdo::Result<String> {
+            Err(fdo::Error::ServiceUnknown("gone".into()))
+        }
+    }
+
+    #[test]
+    fn errors_of_the_bus_are_known_by_name() {
+        crate::p2p::block_on(async {
+            let (_server, conn) = crate::p2p::pair(OBJECT_PATH, Old).await;
+            let client = Client::over(conn).await.unwrap();
+            assert_eq!(client.problems().await, Ok(Vec::new()));
+            assert_eq!(client.receivers().await, Ok(None));
+            let call = client.proxy.call::<_, _, String>("GetPairing", &());
+            let gone = refusal(call.await.unwrap_err());
+            assert_eq!((gone.why, gone.said.as_str()), (Why::Gone, "gone"));
+        });
     }
 
     #[test]

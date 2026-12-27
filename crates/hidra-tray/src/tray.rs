@@ -58,8 +58,8 @@ impl ksni::Tray for HidraTray {
     }
 
     /// Middle click.
-    fn secondary_activate(&mut self, _x: i32, _y: i32) {
-        open_hidra();
+    fn secondary_activate(&mut self, _x: i32, _y: i32, token: Option<String>) {
+        open_hidra(token);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -72,7 +72,7 @@ impl ksni::Tray for HidraTray {
                 StandardItem {
                     label: escape(&line),
                     enabled,
-                    activate: Box::new(|_| open_hidra()),
+                    activate: Box::new(|_, token| open_hidra(token)),
                     ..Default::default()
                 }
                 .into()
@@ -82,7 +82,7 @@ impl ksni::Tray for HidraTray {
         items.push(
             StandardItem {
                 label: model::OPEN_APP.tr().into(),
-                activate: Box::new(|_| open_hidra()),
+                activate: Box::new(|_, token| open_hidra(token)),
                 ..Default::default()
             }
             .into(),
@@ -90,7 +90,7 @@ impl ksni::Tray for HidraTray {
         items.push(
             StandardItem {
                 label: model::QUIT.tr().into(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|_, _| std::process::exit(0)),
                 ..Default::default()
             }
             .into(),
@@ -121,7 +121,7 @@ fn app_program(exe: &Path) -> PathBuf {
 }
 
 /// Starts `hidra` detached. The app is single-instance: a second start raises its window.
-fn open_hidra() {
+fn open_hidra(token: Option<String>) {
     let program = std::env::current_exe()
         .map(|exe| app_program(&exe))
         .unwrap_or_else(|_| PathBuf::from(APP_BINARY));
@@ -132,7 +132,7 @@ fn open_hidra() {
     // Its own process group: closing the tray or its terminal does not close the app.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // Lets the window come to the front on Wayland.
-    if let Some(token) = ksni::current_xdg_activation_token() {
+    if let Some(token) = token {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     }
     match cmd.spawn() {

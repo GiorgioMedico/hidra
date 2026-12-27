@@ -21,7 +21,7 @@ Security problems: do not open an issue. See [SECURITY.md](SECURITY.md).
 
 ## Set up and build
 
-You need Rust 1.88 or newer. On Debian or Ubuntu:
+You need Rust 1.89 or newer. On Debian or Ubuntu:
 
 ```
 sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev
@@ -43,7 +43,7 @@ cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-The code must also build on Rust 1.88, and must not use GTK newer than 4.12 or libadwaita newer than 1.5. The automatic tests never need a device. CI also looks for known vulnerabilities in the libraries.
+The code must also build on Rust 1.89, and must not use GTK newer than 4.12 or libadwaita newer than 1.5. The automatic tests never need a device. CI also looks for known vulnerabilities in the libraries.
 
 ## Rules for the code
 

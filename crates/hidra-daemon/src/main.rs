@@ -104,7 +104,7 @@ fn spawn_signal_thread(mut signals: Signals, state: Arc<Mutex<State>>) {
 }
 
 /// Notices are sent from their own thread: the hook runs under the State lock.
-fn spawn_low_battery_notifier(state: &Arc<Mutex<State>>, bus: zbus::blocking::Connection) {
+fn spawn_low_battery_notifier(state: &Arc<Mutex<State>>, bus: zbus::Connection) {
     let (tx, rx) = mpsc::channel::<(String, u8)>();
     state
         .lock()
@@ -115,16 +115,13 @@ fn spawn_low_battery_notifier(state: &Arc<Mutex<State>>, bus: zbus::blocking::Co
         }));
     thread::spawn(move || {
         for (name, percent) in rx {
-            notify_low(&bus, &name, percent);
+            zbus::block_on(notify_low(&bus, &name, percent));
         }
     });
 }
 
 /// Exits 1 when the bus is unusable, in particular when another hidrad owns the name.
-fn serve_or_exit(
-    state: &Arc<Mutex<State>>,
-    on_owned: impl FnOnce(&mut State),
-) -> zbus::blocking::Connection {
+fn serve_or_exit(state: &Arc<Mutex<State>>, on_owned: impl FnOnce(&mut State)) -> zbus::Connection {
     match dbus::serve(state, BUS_NAME, on_owned) {
         Ok(conn) => conn,
         Err(zbus::Error::NameTaken) => {

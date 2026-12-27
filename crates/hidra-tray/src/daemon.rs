@@ -68,10 +68,10 @@ async fn presence(conn: &Connection) -> zbus::Result<impl Stream<Item = bool> + 
 async fn language_changes(conn: &Connection) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(message::Type::Signal)
-        .path(OBJECT_PATH)?
-        .interface(INTERFACE)?
-        .member(LANGUAGE_CHANGED)?
-        .build();
+        .path(OBJECT_PATH)
+        .interface(INTERFACE)
+        .member(LANGUAGE_CHANGED)
+        .build()?;
     MessageStream::for_match_rule(rule, conn, None).await
 }
 

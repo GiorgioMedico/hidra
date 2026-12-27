@@ -4,7 +4,7 @@ use crate::state::battery_view;
 use hidpp::features::battery::{Battery, BatteryLevel};
 use hidra_config::lang::{load_choice, set_current, set_current_in, tr, trf};
 use hidra_config::{BATTERY_LOW_PERCENT, BATTERY_REARM_PERCENT};
-use zbus::blocking::{Connection, Proxy};
+use zbus::{Connection, Proxy, Variant};
 
 const APP_NAME: &str = "Hidra";
 const APP_ICON: &str = "io.github.giorgiomedico.Hidra";
@@ -57,8 +57,9 @@ fn notice(name: &str, percent: u8) -> (&'static str, String) {
 
 /// The variables of the session, `NAME=value`, as systemd has them now. Those of `hidrad` are
 /// older: it can start before the desktop tells systemd the user's language.
-fn session_env(conn: &Connection) -> zbus::Result<Vec<String>> {
-    Proxy::new(conn, SYSTEMD_DEST, SYSTEMD_PATH, SYSTEMD_MANAGER)?.get_property("Environment")
+async fn session_env(conn: &Connection) -> zbus::Result<Vec<String>> {
+    let systemd = Proxy::new(conn, SYSTEMD_DEST, SYSTEMD_PATH, SYSTEMD_MANAGER).await?;
+    systemd.get_property("Environment").await
 }
 
 fn variable(env: &[String], name: &str) -> Option<String> {
@@ -70,8 +71,8 @@ fn variable(env: &[String], name: &str) -> Option<String> {
 
 /// Shows the low-battery notice in the language chosen in the app, which may have changed
 /// since the last one. Failure is logged, never fatal.
-pub fn notify_low(conn: &Connection, name: &str, percent: u8) {
-    match session_env(conn) {
+pub async fn notify_low(conn: &Connection, name: &str, percent: u8) {
+    match session_env(conn).await {
         Ok(env) => set_current_in(load_choice(), |name| {
             variable(&env, name).or_else(|| std::env::var(name).ok())
         }),
@@ -88,16 +89,18 @@ pub fn notify_low(conn: &Connection, name: &str, percent: u8) {
         summary,
         body,
         Vec::<&str>::new(),
-        std::collections::HashMap::<&str, zbus::zvariant::Value>::new(),
+        std::collections::HashMap::<&str, Variant>::new(),
         EXPIRE_DEFAULT_MS,
     );
-    let sent = conn.call_method(
-        Some(NOTIFY_DEST),
-        NOTIFY_PATH,
-        Some(NOTIFY_DEST),
-        "Notify",
-        &args,
-    );
+    let sent = conn
+        .call_method(
+            Some(NOTIFY_DEST),
+            NOTIFY_PATH,
+            Some(NOTIFY_DEST),
+            "Notify",
+            &args,
+        )
+        .await;
     if let Err(e) = sent {
         eprintln!("hidrad: cannot show the low-battery notice for {name}: {e}");
     }

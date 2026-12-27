@@ -38,8 +38,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          toolchain: "1.88"
-      - run: cargo +1.88 check --workspace --all-targets --locked
+          toolchain: "1.89"
+      - run: cargo +1.89 check --workspace --all-targets --locked
 
   # Known vulnerabilities in the libraries.
   advisories:
