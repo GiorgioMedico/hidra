@@ -16,7 +16,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 - **Buttons and thumb wheel:** shortcuts, media keys, commands, scrolling, DPI, sequences of actions.
 - **Gesture button:** five actions on one button, ready-made presets, pan and zoom.
 - **Pointer and scrolling:** DPI, SmartShift, scroll direction and resolution.
-- **Profiles per application (experimental):** a bar at the top of the Buttons and Pointer pages lets you give the mouse other buttons, speed and scrolling in the applications you choose; the mouse switches by itself when you change window. It works on GNOME only for now, and the app tells you if the extension that follows the window is not turned on yet. The switching has not been tried in daily use yet: please report what does not work.
+- **Profiles per application (GNOME only):** a bar at the top of the Buttons and Pointer pages lets you give the mouse other buttons, speed and scrolling in the applications you choose; the mouse switches by itself when you change window. The app tells you if the extension that follows the window is not turned on yet.
 - **Battery:** the level in the app and in the top bar, and a notification when it is low.
 - **Add and remove devices:** pair a mouse or keyboard with the Logi Bolt receiver and remove one you no longer use, from the app. Tried with a mouse; a keyboard has not been tried yet.
 - **Easy-Switch:** see the computers a mouse is connected to and send it to another one.
@@ -30,7 +30,7 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 
 ## Install
 
-**This is an early version**, tested on one computer only.
+**This is a beta of version 1.0**, tested on one computer only. If you try it, please [say how it went](https://github.com/GiorgioMedico/hidra/issues), also when all is well.
 
 1. Download the file for your system from the [releases page](https://github.com/GiorgioMedico/hidra/releases). For now only 64-bit Intel and AMD computers are supported.
 2. Double-click it to install it with your software centre, or run one command in the folder of the download:

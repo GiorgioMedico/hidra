@@ -1,19 +1,23 @@
 Hidra is an app to set up Logitech mice on Linux by clicking on a picture of the mouse. No configuration files, no commands.
 
-## New in 0.2.0
+**This is a beta of version 1.0.** Everything planned for 1.0 is in, but it was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S. Before 1.0 it needs other people: please try it and [say how it went](https://github.com/GiorgioMedico/hidra/issues), with your distribution and desktop, also when all is well.
 
-- **Bluetooth:** an MX Master 3S connected by Bluetooth in the system settings works too, with the same settings. It is newer and less tried than the receiver.
-- **Add and remove devices** on the Logi Bolt receiver, from the app. Tried with a mouse; a keyboard has not been tried yet.
+The program is the same as 0.2.0. Since then the profiles per application were tried on a real mouse: they switch with the window, but nobody has used them day after day yet.
+
+## What it does
+
+- **Buttons, gestures, thumb wheel, pointer speed and scrolling**, set on a picture of the mouse.
+- **Profiles per application:** other buttons, speed and scrolling in the applications you choose. On GNOME only.
+- **Receiver or Bluetooth:** an MX Master 3S on a Logi Bolt receiver, or connected by Bluetooth in the system settings.
+- **Add and remove devices** on the Logi Bolt receiver, from the app.
 - **Easy-Switch:** see the computers a mouse is connected to and send it to another one.
-- **Profiles per application (experimental):** other buttons, speed and scrolling in the applications you choose. On GNOME only, and the switching has passed the automatic tests but has not been tried in daily use yet.
-- **Settings file:** export all settings and import them on this or another computer.
-- **Coming from logiops?** The menu's Import from logiops brings your settings over and lists what it cannot.
+- **Settings file:** export all settings and import them on this or another computer; Import from logiops brings over a `logid.cfg`.
 
-**This is an early version.** It was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S.
+**Not tried yet:** pairing a keyboard, sending the mouse to another computer from the app, desktops other than GNOME.
 
 If you use profiles per application, or remove a device with Hidra, and then go back to 0.1.0, it starts from new settings, because it cannot read the file; the old file is kept beside it.
 
-**Updating from 0.1.0?** Your settings stay. Close and reopen Hidra after the update.
+**Updating?** Your settings stay. Close and reopen Hidra after the update.
 
 **Importing a settings file:** connect the mouse to this computer once before you import. The settings you had are kept beside the new ones, in `~/.config/hidra/config.toml.before-import-*`.
 
