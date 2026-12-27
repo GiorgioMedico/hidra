@@ -145,6 +145,9 @@ add "$1"
 tools "$python" findutils
 check_files
 check_programs
+if command -v pacman > /dev/null; then
+    [ "$(pacman -Q hidra)" = "hidra $(echo "$want" | tr -d -)-1" ] || fail "the package is $(pacman -Q hidra), not $want"
+fi
 check_picture
 tools desktop-file-utils "$appstream"
 check_data

@@ -21,6 +21,9 @@ cat packaging/copyright LICENSE > "$BIN_DIR/copyright"
 rm -rf dist
 mkdir dist
 for format in deb rpm archlinux; do
+    # nfpm leaves the "beta.1" of "1.0.0-beta.1" out of an Arch package's version; it keeps
+    # "1.0.0beta.1", which pacman takes for older than "1.0.0".
+    [ "$format" != archlinux ] || VERSION=$(echo "$VERSION" | tr -d -)
     nfpm package --config packaging/nfpm.yaml --packager "$format" --target dist/
 done
 # A pre-release has a "~" in its file names, which GitHub turns into ".": the names in
