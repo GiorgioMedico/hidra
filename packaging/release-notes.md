@@ -2,9 +2,11 @@ Hidra is an app to set up Logitech mice on Linux by clicking on a picture of the
 
 **This is a beta of version 1.0.** Everything planned for 1.0 is in, but it was tested on one computer only (Ubuntu with GNOME) with an MX Master 3S. Before 1.0 it needs other people: please try it and [say how it went](https://github.com/GiorgioMedico/hidra/issues), with your distribution and desktop, also when all is well.
 
-**New in beta.2:** the Arch package has the right version. The one of beta.1 called itself 1.0.0, so `pacman` says that this update is a downgrade: go on. Nothing else changes, and on other systems there is no need to update.
+**New in beta.3:** Hidra finds a mouse that wakes up, or a receiver you plug in, in about 0.2 seconds instead of up to one second, and does almost nothing while the mouse is still: the system tells it when a device comes, so it no longer looks every second.
 
-The program is the same as 0.2.0. Since then the profiles per application were tried on a real mouse: they switch with the window, but nobody has used them day after day yet.
+The profiles per application were tried on a real mouse: they switch with the window, but nobody has used them day after day yet.
+
+On Arch, if you have beta.1, `pacman` says that this update is a downgrade: go on. That package called itself 1.0.0.
 
 ## What it does
 

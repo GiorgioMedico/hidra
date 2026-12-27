@@ -3,7 +3,7 @@
 # shellcheck shell=bash disable=SC2034,SC2154,SC2164
 pkgname=hidra
 # The tag; a pkgver has no hyphen.
-_version=1.0.0-beta.2
+_version=1.0.0-beta.3
 pkgver=${_version/-/}
 pkgrel=1
 pkgdesc="Configure Logitech mice (not affiliated with Logitech)"
