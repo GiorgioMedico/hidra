@@ -23,3 +23,8 @@ mkdir dist
 for format in deb rpm archlinux; do
     nfpm package --config packaging/nfpm.yaml --packager "$format" --target dist/
 done
+# A pre-release has a "~" in its file names, which GitHub turns into ".": the names in
+# SHA256SUMS must be those of the downloads.
+for file in dist/*~*; do
+    [ ! -e "$file" ] || mv "$file" "$(echo "$file" | tr '~' .)"
+done

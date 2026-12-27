@@ -102,6 +102,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd dist && sha256sum -- * > SHA256SUMS)
-          case $GITHUB_REF_NAME in v0.*) kind=--prerelease ;; *) kind= ;; esac
+          case $GITHUB_REF_NAME in v0.* | *-*) kind=--prerelease ;; *) kind= ;; esac
           gh release create "$GITHUB_REF_NAME" --draft $kind --verify-tag \
             --title "Hidra ${GITHUB_REF_NAME#v}" --notes-file packaging/release-notes.md dist/*
