@@ -46,11 +46,9 @@ Hidra is a free, open-source desktop app for Logitech mice. You see a picture of
 
 To check a download, put `SHA256SUMS` in the same folder and run `sha256sum --check --ignore-missing SHA256SUMS`. You can also [build Hidra from source](docs/service.md).
 
-Next: more devices (MX Keys S first).
-
 ## Supported devices
 
-The MX Master 3S, on a Logi Bolt receiver or connected by Bluetooth in the system settings. Developed and tested on Ubuntu with GNOME on Wayland, mostly with the receiver: Bluetooth is newer and less tried. Other devices are welcome: the picture and the button positions live in a small folder under `devices/`, and the features are read from the mouse itself.
+The MX Master 3S, on a Logi Bolt receiver or connected by Bluetooth in the system settings. Developed and tested on Ubuntu with GNOME on Wayland, with both. Next comes the MX Keys S. Other devices are welcome: the picture and the button positions live in a small folder under `devices/`, and the features are read from the mouse itself.
 
 ## Good to know
 
