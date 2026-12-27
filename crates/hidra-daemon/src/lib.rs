@@ -9,6 +9,7 @@ pub mod divert;
 pub mod exec;
 #[cfg(test)]
 mod fixture;
+pub mod hotplug;
 pub mod input;
 pub mod output;
 pub mod pairing;

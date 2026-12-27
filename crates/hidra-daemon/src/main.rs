@@ -7,6 +7,7 @@ use hidra_daemon::active_app;
 use hidra_daemon::battery::notify_low;
 use hidra_daemon::dbus;
 use hidra_daemon::exec::Executor;
+use hidra_daemon::hotplug::{self, WakeOnDrop};
 use hidra_daemon::output;
 use hidra_daemon::startup::{
     ConfigFile, PROC_DIR, conflict_warning, conflicting_processes, forget_missing, load_config,
@@ -17,16 +18,14 @@ use hidra_daemon::worker::{self, lock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-/// A Bluetooth mouse is a new node at each wake-up: it has to be found soon.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Room for every device's undo writes; systemd waits 90 s by default.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -71,11 +70,17 @@ fn main() {
     spawn_low_battery_notifier(&state, bus.clone());
     active_app::spawn(state.clone());
     spawn_signal_thread(signals, state.clone());
-    let mut poller = Poller::default();
+    // The watch before the first poll: a node that comes in between is not missed.
+    let (wake, changes) = mpsc::channel();
+    hotplug::spawn(wake.clone());
+    let mut poller = Poller::new(wake);
+    let mut changed_at = Instant::now();
     loop {
         poller.poll(&state);
-        // shortcut: polling instead of udev monitor; switch to netlink/udev when hotplug latency matters.
-        thread::sleep(POLL_INTERVAL);
+        let delay = hotplug::delay(poller.all_well(&state), changed_at.elapsed());
+        if hotplug::wait(&changes, delay) {
+            changed_at = Instant::now();
+        }
     }
 }
 
@@ -147,8 +152,9 @@ fn retry_uinput(state: &Mutex<State>) {
 }
 
 /// What the poll loop remembers between polls, to keep the journal quiet.
-#[derive(Default)]
 struct Poller {
+    /// Wakes the main loop when a worker ends.
+    wake: Sender<()>,
     workers: HashMap<PathBuf, JoinHandle<()>>,
     /// Nodes whose open failure was already logged; they are still retried.
     open_failed: HashSet<PathBuf>,
@@ -156,6 +162,20 @@ struct Poller {
 }
 
 impl Poller {
+    fn new(wake: Sender<()>) -> Self {
+        Self {
+            wake,
+            workers: HashMap::new(),
+            open_failed: HashSet::new(),
+            scan_error: None,
+        }
+    }
+
+    /// False while something has to be tried again soon.
+    fn all_well(&self, state: &Mutex<State>) -> bool {
+        self.open_failed.is_empty() && self.scan_error.is_none() && !lock(state).input_no_access
+    }
+
     fn poll(&mut self, state: &Arc<Mutex<State>>) {
         // No new worker once a stop was requested: it could divert after the undo.
         if state.lock().unwrap_or_else(|e| e.into_inner()).stopping {
@@ -194,7 +214,9 @@ impl Poller {
                 eprintln!("hidrad: opened {} ({})", node.path.display(), node.name);
                 let (channel, state) = (Arc::new(channel), state.clone());
                 let (product, system_wheel) = (node.product, node.system_wheel);
+                let ended = WakeOnDrop(self.wake.clone());
                 let worker = thread::spawn(move || {
+                    let _ended = ended;
                     worker::run_node(channel, product, system_wheel, state);
                 });
                 self.workers.insert(node.path, worker);

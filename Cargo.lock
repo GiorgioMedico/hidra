@@ -842,6 +842,7 @@ dependencies = [
  "evdev",
  "hidpp",
  "hidra-config",
+ "rustix",
  "serde_json",
  "signal-hook",
  "toml 0.9.12+spec-1.1.0",
