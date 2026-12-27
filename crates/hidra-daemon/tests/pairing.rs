@@ -729,7 +729,7 @@ fn easy_switch_goes_where_there_is_a_computer() {
 fn a_waiting_unpair_does_not_hold_the_other_calls() {
     use hidra_config::{INTERFACE, OBJECT_PATH};
     use std::os::unix::net::UnixStream;
-    use zbus::blocking::connection::Builder;
+    use zbus::{block_on, connection::Builder};
 
     let rig = Rig::ready("p2p");
     let id = rig.receiver_id();
@@ -737,16 +737,13 @@ fn a_waiting_unpair_does_not_hold_the_other_calls() {
     let api = HidraApi::new(rig.state.clone());
     let server = thread::spawn(move || {
         let iface = hidra_daemon::dbus::Hidra1(api);
-        Builder::async_io_unix_stream(near)
+        let served = Builder::unix_stream(near)
             .server(zbus::Guid::generate())
-            .unwrap()
             .p2p()
-            .serve_at(OBJECT_PATH, iface)
-            .unwrap()
-            .build()
-            .unwrap()
+            .serve_at(OBJECT_PATH, iface);
+        block_on(served.build()).unwrap()
     });
-    let client = Builder::async_io_unix_stream(far).p2p().build().unwrap();
+    let client = block_on(Builder::unix_stream(far).p2p().build()).unwrap();
     let _server = server.join().unwrap();
     // The receiver says nothing: the unpair waits for its read to give up.
     rig.sim.mouse().receiver.silent = true;
@@ -754,27 +751,26 @@ fn a_waiting_unpair_does_not_hold_the_other_calls() {
         let client = client.clone();
         thread::spawn(move || {
             let begin = Instant::now();
-            let reply = client.call_method(
+            let reply = block_on(client.call_method(
                 None::<&str>,
                 OBJECT_PATH,
                 Some(INTERFACE),
                 "Unpair",
                 &(id, 3u8, "A0000003"),
-            );
+            ));
             (begin.elapsed(), reply.is_err())
         })
     };
     thread::sleep(Duration::from_millis(300)); // the unpair is under way
     let begin = Instant::now();
-    let list = client
-        .call_method(
-            None::<&str>,
-            OBJECT_PATH,
-            Some(INTERFACE),
-            "ListDevices",
-            &(),
-        )
-        .unwrap();
+    let list = block_on(client.call_method(
+        None::<&str>,
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "ListDevices",
+        &(),
+    ))
+    .unwrap();
     let took = begin.elapsed();
     eprintln!("ListDevices while an Unpair waits: {took:?}");
     assert!(list.body().deserialize::<String>().unwrap().contains(ID));

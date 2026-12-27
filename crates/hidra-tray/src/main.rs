@@ -6,7 +6,6 @@ mod model;
 mod sync;
 mod tray;
 
-use async_io::Timer;
 use daemon::{Daemon, Event};
 use futures_util::future::{Either, select};
 use futures_util::{Stream, StreamExt};
@@ -17,6 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 use sync::Tracker;
 use zbus::{Connection, connection::Builder};
+use zruntime::{Shared, SharedRuntime, Sleep};
 
 /// Taking this name makes the tray single-instance.
 const BUS_NAME: &str = "io.github.giorgiomedico.Hidra.Tray";
@@ -38,6 +38,7 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
+    let timers = SharedRuntime::current().map_err(|e| e.to_string())?;
     let Some(conn) = connect().await? else {
         eprintln!("hidra-tray: already running");
         return Ok(());
@@ -56,7 +57,7 @@ async fn run() -> Result<(), String> {
     let mut sync = Tracker::default();
     let mut shown = sync.shown().clone();
     // At most one pending timer, and only while a read is being retried.
-    let mut retry: Option<Timer> = None;
+    let mut retry: Option<Sleep<Shared>> = None;
     while let Some(wake) = next_wake(&mut events, &mut retry).await {
         let mut relabel = false;
         match wake {
@@ -70,9 +71,9 @@ async fn run() -> Result<(), String> {
             }
             Wake::Event(_) => {
                 sync.daemon_active();
-                retry = ask(&daemon, &mut sync).await;
+                retry = ask(&daemon, &mut sync, &timers).await;
             }
-            Wake::Retry => retry = ask(&daemon, &mut sync).await,
+            Wake::Retry => retry = ask(&daemon, &mut sync, &timers).await,
         }
         if relabel || sync.shown() != &shown {
             shown = sync.shown().clone();
@@ -92,11 +93,11 @@ enum Wake {
 /// The next event, or that the retry is due. `None`: the bus connection is gone.
 async fn next_wake(
     events: &mut (impl Stream<Item = Event> + Unpin),
-    retry: &mut Option<Timer>,
+    retry: &mut Option<Sleep<Shared>>,
 ) -> Option<Wake> {
     let timer = async {
         match retry {
-            Some(t) => drop(t.await),
+            Some(t) => t.await,
             None => std::future::pending().await,
         }
     };
@@ -107,24 +108,22 @@ async fn next_wake(
 }
 
 /// Reads the device list into `sync`; the timer for the next try if the read failed.
-async fn ask(daemon: &Daemon, sync: &mut Tracker) -> Option<Timer> {
+async fn ask(daemon: &Daemon, sync: &mut Tracker, timers: &SharedRuntime) -> Option<Sleep<Shared>> {
     let list = daemon.devices().await;
     if let Err(e) = &list {
         eprintln!("hidra-tray: ListDevices: {e}");
     }
-    sync.answer(list).map(Timer::after)
+    sync.answer(list).map(|wait| timers.sleep(wait))
 }
 
 /// The session connection owning `BUS_NAME`, or `None` if another tray already has it.
 async fn connect() -> Result<Option<Connection>, String> {
     // zbus defaults let a second instance take the name over; keep only DoNotQueue.
     let built = Builder::session()
-        .map_err(|e| e.to_string())?
         .method_timeout(CALL_TIMEOUT)
         .allow_name_replacements(false)
         .replace_existing_names(false)
         .name(BUS_NAME)
-        .map_err(|e| e.to_string())?
         .build()
         .await;
     match built {

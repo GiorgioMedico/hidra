@@ -7,17 +7,17 @@ use crate::validate::{self, Caps};
 use crate::worker::{WorkerMsg, lock};
 use hidra_config::{Action, Config, GESTURE_THRESHOLD_RANGE, INTERFACE, OBJECT_PATH, Settings};
 use std::future::Future;
+use std::panic::resume_unwind;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
-use zbus::blocking::Connection;
-use zbus::blocking::connection::Builder;
+use zbus::connection::Builder;
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalEmitter;
-use zbus::{DBusError, interface};
+use zbus::{Connection, DBusError, block_on, interface};
 
 #[derive(Debug, PartialEq, DBusError)]
 #[zbus(prefix = "io.github.giorgiomedico.Hidra1.Error")]
@@ -254,7 +254,7 @@ impl<T> Future for OffThread<T> {
     }
 }
 
-/// Runs `f` on a thread of its own. zbus runs every method as a task on one executor thread
+/// Runs `f` on a thread of its own. zbus runs every method as a task on one thread
 /// and a method that is not `async` blocks it, with every other call: a call that waits for
 /// the receiver awaits this instead.
 fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> OffThread<T> {
@@ -410,13 +410,17 @@ pub fn serve(
     on_owned: impl FnOnce(&mut State),
 ) -> zbus::Result<Connection> {
     let iface = Hidra1(HidraApi::new(state.clone()));
-    let conn = Builder::session()?.serve_at(OBJECT_PATH, iface)?.build()?;
+    // A connection answers calls on the thread that builds it while that is in `block_on`, and on
+    // one of zbus's own once it ended. Built here, a call that comes while the name is asked for
+    // could lock the state on this thread, which already holds it.
+    let built = thread::spawn(|| block_on(Builder::session().serve_at(OBJECT_PATH, iface).build()));
+    let conn = built.join().unwrap_or_else(|p| resume_unwind(p))?;
     let (tx, rx) = mpsc::channel::<Emit>();
     {
         let mut state = lock(state);
         // Without AllowReplacement and ReplaceExisting, zbus's defaults: a second hidrad
         // would take the name over.
-        conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into())?;
+        block_on(conn.request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE))?;
         // The hooks run with the State lock held: they only queue.
         let device = tx.clone();
         state.set_on_change(Box::new(move |id| {
@@ -440,16 +444,15 @@ enum Emit {
 
 fn emit_changes(conn: &Connection, emits: &Receiver<Emit>) {
     for emit in emits {
+        let plain =
+            |name| block_on(conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, name, &()));
         let sent = match &emit {
             Emit::Device(id) => {
-                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "DeviceChanged", id)
+                let name = "DeviceChanged";
+                block_on(conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, name, id))
             }
-            Emit::Signal(Signal::Pairing) => {
-                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "PairingChanged", &())
-            }
-            Emit::Signal(Signal::Receivers) => {
-                conn.emit_signal(None::<()>, OBJECT_PATH, INTERFACE, "ReceiversChanged", &())
-            }
+            Emit::Signal(Signal::Pairing) => plain("PairingChanged"),
+            Emit::Signal(Signal::Receivers) => plain("ReceiversChanged"),
         };
         if let Err(e) = sent {
             let what = match &emit {
@@ -844,6 +847,7 @@ mod tests {
     #[test]
     #[ignore = "needs a private bus that cannot start services: dbus-run-session --config-file=<a session bus config with no servicedir and no standard_session_servicedirs> -- <this test binary> --ignored bus_roundtrip, with a temporary HOME; never the real session bus, where an installed hidrad could be started"]
     fn bus_roundtrip() {
+        use futures_util::StreamExt;
         let f = fixture("bus", false, false);
         seed(
             &f,
@@ -852,23 +856,26 @@ mod tests {
                 ..initial_settings()
             },
         );
-        let client = Connection::session().unwrap();
+        let client = block_on(Connection::session()).unwrap();
         // A call to a name nobody owns would start an installed hidrad, which drives the mouse.
-        let activatable = zbus::blocking::fdo::DBusProxy::new(&client)
-            .unwrap()
-            .list_activatable_names()
-            .unwrap();
+        let activatable = block_on(async {
+            let bus = zbus::fdo::DBusProxy::new(&client).await.unwrap();
+            bus.list_activatable_names().await.unwrap()
+        });
         assert!(
             !activatable.iter().any(|n| n.as_str() == BUS_NAME),
             "this bus can start {BUS_NAME}: use a private bus without service directories"
         );
-        let proxy = zbus::blocking::Proxy::new(&client, BUS_NAME, OBJECT_PATH, INTERFACE).unwrap();
+        let proxy = zbus::Proxy::new(&client, BUS_NAME, OBJECT_PATH, INTERFACE);
+        let proxy = block_on(proxy).unwrap();
         // Asks as soon as the name appears, while `on_owned` still runs.
         let early = proxy.clone();
         let first_answer = thread::spawn(move || {
             loop {
-                let no_start = zbus::proxy::MethodFlags::NoAutoStart.into();
-                match early.call_with_flags::<_, _, Vec<String>>("ListProblems", no_start, &()) {
+                let no_start = zbus::proxy::MethodFlags::NO_AUTO_START;
+                let call =
+                    early.call_with_flags::<_, _, Vec<String>>("ListProblems", no_start, &());
+                match block_on(call) {
                     Ok(Some(problems)) => return problems,
                     // No owner yet: with NoAutoStart that is an error, not a start.
                     Ok(None) | Err(_) => thread::sleep(Duration::from_millis(1)),
@@ -883,15 +890,15 @@ mod tests {
         let problems = first_answer.join().unwrap();
         assert!(problems.contains(&"input-no-access".to_string()));
 
-        let xml = proxy.introspect().unwrap();
+        let xml = block_on(proxy.introspect()).unwrap();
         assert!(xml.contains(r#"<signal name="DeviceChanged">"#), "{xml}");
 
-        let json: String = proxy.call("ListDevices", &()).unwrap();
+        let json: String = block_on(proxy.call("ListDevices", &())).unwrap();
         let views: Vec<DeviceView> = serde_json::from_str(&json).unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].id, ID);
 
-        match proxy.call::<_, _, ()>("SetSettings", &(ID, "{")) {
+        match block_on(proxy.call::<_, _, ()>("SetSettings", &(ID, "{"))) {
             Err(zbus::Error::MethodError(name, _, _)) => {
                 assert_eq!(
                     name.as_str(),
@@ -902,45 +909,39 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel();
-        let mut signals = proxy.receive_signal("DeviceChanged").unwrap();
+        let mut signals = block_on(proxy.receive_signal("DeviceChanged")).unwrap();
         thread::spawn(move || {
-            let msg = signals.next().unwrap();
+            let msg = block_on(signals.next()).unwrap();
             tx.send(msg.body().deserialize::<String>().unwrap())
                 .unwrap();
         });
         // A partial call: `smartshift` must survive.
-        proxy
-            .call::<_, _, ()>("SetSettings", &(ID, r#"{"dpi":1600}"#))
-            .unwrap();
+        block_on(proxy.call::<_, _, ()>("SetSettings", &(ID, r#"{"dpi":1600}"#))).unwrap();
         let signal_wait = std::time::Duration::from_secs(5);
         assert_eq!(rx.recv_timeout(signal_wait).unwrap(), ID);
-        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        let json: String = block_on(proxy.call("GetDevice", &(ID,))).unwrap();
         let view: DeviceView = serde_json::from_str(&json).unwrap();
         assert_eq!(view.settings.dpi, Some(1600));
         assert_eq!(view.settings.smartshift, smartshift(10));
 
-        let exported: String = proxy.call("ExportSettings", &()).unwrap();
+        let exported: String = block_on(proxy.call("ExportSettings", &())).unwrap();
         let file = hidra_config::parse_import(&exported).unwrap();
         assert_eq!(file.devices[ID].default.dpi, Some(1600));
-        proxy
-            .call::<_, _, ()>("ImportSettings", &(exported.as_str(), true))
-            .unwrap();
+        block_on(proxy.call::<_, _, ()>("ImportSettings", &(exported.as_str(), true))).unwrap();
         let other = exported.replace("dpi = 1600", "dpi = 1200");
-        proxy
-            .call::<_, _, ()>("ImportSettings", &(other.as_str(), false))
-            .unwrap();
-        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        block_on(proxy.call::<_, _, ()>("ImportSettings", &(other.as_str(), false))).unwrap();
+        let json: String = block_on(proxy.call("GetDevice", &(ID,))).unwrap();
         let view: DeviceView = serde_json::from_str(&json).unwrap();
         assert_eq!(view.settings.dpi, Some(1200));
-        proxy.call::<_, _, ()>("UndoImport", &()).unwrap();
-        let json: String = proxy.call("GetDevice", &(ID,)).unwrap();
+        block_on(proxy.call::<_, _, ()>("UndoImport", &())).unwrap();
+        let json: String = block_on(proxy.call("GetDevice", &(ID,))).unwrap();
         let view: DeviceView = serde_json::from_str(&json).unwrap();
         assert_eq!(view.settings.dpi, Some(1600));
         assert!(
-            proxy.call::<_, _, ()>("UndoImport", &()).is_err(),
+            block_on(proxy.call::<_, _, ()>("UndoImport", &())).is_err(),
             "once only"
         );
-        match proxy.call::<_, _, ()>("ImportSettings", &("version = 2\n", true)) {
+        match block_on(proxy.call::<_, _, ()>("ImportSettings", &("version = 2\n", true))) {
             Err(zbus::Error::MethodError(name, _, _)) => {
                 assert_eq!(
                     name.as_str(),

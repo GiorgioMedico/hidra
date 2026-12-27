@@ -9,8 +9,7 @@ use futures_util::{Stream, StreamExt, stream};
 use hidra_config::lang::{Text, txt};
 use std::collections::HashMap;
 use zbus::proxy::{Builder, CacheProperties};
-use zbus::zvariant::OwnedValue;
-use zbus::{Connection, Proxy, fdo};
+use zbus::{Connection, OwnedVariant, Proxy, fdo};
 
 /// The uuid of `gnome-extension/`.
 pub const UUID: &str = "hidra@hidra-project";
@@ -120,7 +119,7 @@ pub fn judge(r: &Reading) -> Switching {
     }
 }
 
-fn number(value: &OwnedValue) -> Option<f64> {
+fn number(value: &OwnedVariant) -> Option<f64> {
     f64::try_from(value)
         .ok()
         .or_else(|| u32::try_from(value).ok().map(f64::from))
@@ -129,7 +128,7 @@ fn number(value: &OwnedValue) -> Option<f64> {
 
 /// The state in an answer of `GetExtensionInfo`; an empty one is an extension the shell does
 /// not know.
-fn state_of(info: &HashMap<String, OwnedValue>) -> Result<Option<ExtState>, String> {
+fn state_of(info: &HashMap<String, OwnedVariant>) -> Result<Option<ExtState>, String> {
     match info.get("state") {
         None if info.is_empty() => Ok(None),
         None => Err("the extension's info has no state".into()),
@@ -141,9 +140,9 @@ fn state_of(info: &HashMap<String, OwnedValue>) -> Result<Option<ExtState>, Stri
 
 async fn proxy<'c>(conn: &'c Connection) -> zbus::Result<Proxy<'c>> {
     Builder::new(conn)
-        .destination(SHELL)?
-        .path(PATH)?
-        .interface(INTERFACE)?
+        .destination(SHELL)
+        .path(PATH)
+        .interface(INTERFACE)
         // Read afresh each time: a cached value would be the one before the change.
         .cache_properties(CacheProperties::No)
         .build()
@@ -153,7 +152,7 @@ async fn proxy<'c>(conn: &'c Connection) -> zbus::Result<Proxy<'c>> {
 /// The extension's state in the shell `proxy` talks to.
 async fn read_from(proxy: &Proxy<'_>) -> Result<Reading, String> {
     let call = async {
-        let info: HashMap<String, OwnedValue> = proxy
+        let info: HashMap<String, OwnedVariant> = proxy
             .call("GetExtensionInfo", &(UUID,))
             .await
             .map_err(|e| e.to_string())?;
@@ -227,8 +226,8 @@ pub async fn changes(conn: &Connection) -> zbus::Result<impl Stream<Item = ()> +
     let extension = proxy(conn).await?;
     let states = extension.receive_signal("ExtensionStateChanged").await?;
     let properties = fdo::PropertiesProxy::builder(conn)
-        .destination(SHELL)?
-        .path(PATH)?
+        .destination(SHELL)
+        .path(PATH)
         .build()
         .await?;
     let properties = properties.receive_properties_changed().await?;
@@ -241,8 +240,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use zbus::interface;
-    use zbus::zvariant::{Str, Value};
+    use zbus::{Str, Variant, interface};
 
     /// Written out, not taken from the code: a wrong path in both would pass (a real GNOME
     /// Shell serves the extensions interface on `/org/gnome/Shell`).
@@ -342,13 +340,16 @@ mod tests {
 
     #[interface(name = "org.gnome.Shell.Extensions")]
     impl FakeShell {
-        fn get_extension_info(&self, uuid: String) -> HashMap<String, OwnedValue> {
+        fn get_extension_info(&self, uuid: String) -> HashMap<String, OwnedVariant> {
             self.asked.lock().unwrap().push(format!("info {uuid}"));
             let mut info = HashMap::new();
             if let Some(state) = *self.state.lock().unwrap() {
-                let text = |s: &str| Value::from(Str::from(s.to_string())).try_into().unwrap();
+                let text = |s: &str| Variant::from(Str::from(s.to_string())).try_into().unwrap();
                 info.insert("uuid".to_string(), text(&uuid));
-                info.insert("state".to_string(), Value::from(state).try_into().unwrap());
+                info.insert(
+                    "state".to_string(),
+                    Variant::from(state).try_into().unwrap(),
+                );
             }
             info
         }

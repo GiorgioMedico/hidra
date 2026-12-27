@@ -3,7 +3,7 @@
 //! installation from source may not have its unit. The user never sees systemd's own messages:
 //! they name the unit and its paths.
 
-use crate::client::CALL_TIMEOUT;
+use crate::client::{CALL_TIMEOUT, error_reply};
 use crate::login_files;
 use adw::glib;
 use hidra_config::lang::{Text, tr, txt};
@@ -104,13 +104,13 @@ fn classify(name: &str) -> Failure {
 }
 
 fn failure(e: zbus::Error) -> Failure {
-    match e {
-        zbus::Error::MethodError(name, msg, _) => {
+    match error_reply(&e) {
+        Some((name, msg)) => {
             eprintln!("hidra: systemd: {name}: {}", msg.unwrap_or_default());
-            classify(name.as_str())
+            classify(&name)
         }
-        other => {
-            eprintln!("hidra: systemd: {other}");
+        None => {
+            eprintln!("hidra: systemd: {e}");
             Failure::Refused
         }
     }
