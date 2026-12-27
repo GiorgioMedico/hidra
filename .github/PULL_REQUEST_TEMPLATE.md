@@ -11,7 +11,7 @@ Closes #
 
 ## Checklist
 
-- [ ] `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --all-features` pass
+- [ ] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings` and `cargo test --workspace --all-features` pass
 - [ ] The change is about one thing
 - [ ] New user-facing texts are translated in every catalogue
 - [ ] Commit messages follow `type: description`
