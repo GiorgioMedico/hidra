@@ -28,7 +28,7 @@ thiserror = "2"
 toml = "1.2"
 zbus = "6.9"
 # Already linked by zbus.
-zruntime = { version = "0.2", features = ["helper"] }
+zruntime = { version = "0.3", features = ["helper"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
